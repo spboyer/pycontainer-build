@@ -1007,6 +1007,14 @@ misspelled `[biuld]`) is an error, not a silent fall-back to defaults. Poetry-on
 `pycontainer build`; use `--push` instead. See
 [Dockerfile import](docs/dockerfile-import.md).
 
+```bash
+pycontainer import Dockerfile --format toml > imported.toml
+pycontainer import Dockerfile --strict --output pyproject.toml
+```
+
+TOML mode keeps the report on stderr. `--strict` rejects recorded warnings
+before writing `--output`; it does not prove complete Dockerfile equivalence.
+
 Optional `[build.security.kubernetes]` and `[build.security.oci]` tables
 (`[tool.pycontainer.security.*]` in `pyproject.toml`) write deployment
 fragments to `<output_dir>/security/` without changing the image. They are
