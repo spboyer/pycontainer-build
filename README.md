@@ -641,7 +641,9 @@ narrower set:
 - an unknown extra (the error lists the declared extras), dynamic
   `optional-dependencies`, or two declared extras that canonicalize to the
   same name;
-- a stale lock, or a lock without the selected extra's root edges.
+- a stale lock, or a lock whose selected graph does not contain a matching
+  locked version of each selected extra requirement for the target (the same
+  completeness rule applied to default dependencies).
 
 Extras of dependencies are taken from the lock as recorded. Dependency groups,
 `--all-extras`, build isolation ([#22](https://github.com/spboyer/pycontainer-build/issues/22))
