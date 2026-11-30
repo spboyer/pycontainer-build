@@ -26,12 +26,19 @@ from .dependencies import (
 from .lockfiles import LockedFile, LockedPackage, LockfileError
 from .registry_client import NoRedirect
 
+# The core has no runtime dependencies: importing this module (via the builder) must work
+# without packaging or pip. Static-URL installs then fail explicitly before any download.
 try:
     from packaging.tags import compatible_tags, cpython_tags
     from packaging.utils import parse_wheel_filename
 except ImportError:  # pragma: no cover - exercised when only pip is installed
-    from pip._vendor.packaging.tags import compatible_tags, cpython_tags
-    from pip._vendor.packaging.utils import parse_wheel_filename
+    try:
+        from pip._vendor.packaging.tags import compatible_tags, cpython_tags
+        from pip._vendor.packaging.utils import parse_wheel_filename
+    except ImportError:
+        compatible_tags = cpython_tags = parse_wheel_filename = None
+
+_REQUIRES_PIP = "Lockfile staging requires pip in the Python interpreter running pycontainer."
 
 DOWNLOAD_TIMEOUT_SECONDS = 60
 _CHUNK_SIZE = 1024 * 1024
@@ -144,6 +151,8 @@ def install_locked_artifacts(
     environment_snapshot: Optional[Mapping[str, str]] = None,
 ) -> Tuple[LockedFile, ...]:
     """Fetch and verify each package's recorded wheel, then install only those wheels."""
+    if cpython_tags is None:
+        raise LockfileError(_REQUIRES_PIP)
     packages = list(packages)
     platforms = target_wheel_platforms(
         os_name, arch, base_image, base_config,

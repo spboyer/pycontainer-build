@@ -3,6 +3,7 @@ import hashlib
 import json
 import ssl
 import subprocess
+import sys
 import threading
 import tomllib
 from contextlib import contextmanager
@@ -372,6 +373,63 @@ def test_static_strategy_marks_an_empty_selection_static(tmp_path):
     selection = load_lockfile(context, Path("pdm.lock"), PY311)
 
     assert selection.packages == () and selection.static_urls
+
+
+_WITHOUT_PIP = r"""
+import runpy, sys
+sys.path.insert(0, sys.argv.pop(1))
+
+class _Blocked:
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in {"pip", "packaging"}:
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+
+sys.meta_path.insert(0, _Blocked())
+mode = sys.argv.pop(1)
+if mode == "install":
+    from pycontainer.locked_artifacts import install_locked_artifacts
+    from pycontainer.lockfiles import LockfileError
+    try:
+        install_locked_artifacts([], None, None, "linux", "amd64", "3.11", "python:3.11", None)
+    except LockfileError as error:
+        print(error)
+else:
+    sys.argv[0] = "pycontainer"
+    runpy.run_module("pycontainer.cli", run_name="__main__")
+"""
+
+
+def _run_without_pip(*args):
+    source = str(Path(locked_artifacts.__file__).parents[1])
+    return subprocess.run(
+        [sys.executable, "-c", _WITHOUT_PIP, source, *args],
+        capture_output=True, text=True, timeout=120,
+    )
+
+
+def test_cli_and_plain_builds_work_without_pip_or_packaging(tmp_path):
+    (tmp_path / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+    help_result = _run_without_pip("cli", "--help")
+    build = _run_without_pip("cli", "build", "--dry-run", "--tag", "audit:local", "--context", str(tmp_path))
+
+    assert help_result.returncode == 0, help_result.stderr
+    assert build.returncode == 0, build.stderr + build.stdout
+
+
+def test_static_url_build_without_pip_fails_explicitly(tmp_path):
+    url = "https://files.example.invalid/fixture_one-1.0-py3-none-any.whl"
+    context = _write_static_project(tmp_path, [_url_entry(url, "sha256:" + "1" * 64)])
+
+    build = _run_without_pip(
+        "cli", "build", "--dry-run", "--tag", "audit:local", "--context", str(context),
+        "--include-deps", "--lockfile", "pdm.lock",
+    )
+    install = _run_without_pip("install")
+
+    assert build.returncode != 0
+    assert "requires pip" in build.stderr + build.stdout
+    assert "requires pip" in install.stdout, install.stderr
 
 
 def test_wheelhouse_installs_require_locked_mode(tmp_path):
