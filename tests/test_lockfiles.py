@@ -3135,6 +3135,51 @@ def test_uv_root_extras_require_locked_root_edges(tmp_path):
         load_lockfile(context, Path("uv.lock"), PY311, root_extras=("web-api",))
 
 
+def test_uv_root_extras_require_own_edge_when_reached_elsewhere(tmp_path):
+    context = _write_uv_extras_project(tmp_path / "ctx")
+    lock = context / "uv.lock"
+    text = lock.read_text(encoding="utf-8")
+    lock.write_text(text.replace('    { name = "shared-dep" },\n    { name = "web-dep" },\n', '    { name = "web-dep" },\n'), encoding="utf-8")
+
+    assert set(_selected(load_lockfile(context, Path("uv.lock"), PY311, root_extras=("cli",)))) == {
+        "base-dep", "shared-dep",
+    }
+    with pytest.raises(LockfileError, match=r"does not lock shared-dep==1.0 for root extra 'web-api'"):
+        load_lockfile(context, Path("uv.lock"), PY311, root_extras=("cli", "web-api"))
+
+
+def test_uv_root_extras_require_own_edge_extras(tmp_path):
+    context = _write_uv_extras_project(tmp_path / "ctx")
+    pyproject = context / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace('"shared-dep==1.0"]\ncli', '"shared-dep==1.0", "proxy-dep==1.0"]\ncli'),
+        encoding="utf-8",
+    )
+    lock = context / "uv.lock"
+    text = lock.read_text(encoding="utf-8")
+    text = text.replace(
+        'web-api = [\n    { name = "shared-dep" },',
+        'web-api = [\n    { name = "proxy-dep" },\n    { name = "shared-dep" },',
+    ).replace(
+        '    { name = "shared-dep", marker = "extra == \'web-api\'", specifier = "==1.0" },\n',
+        '    { name = "proxy-dep", marker = "extra == \'web-api\'", specifier = "==1.0" },\n'
+        '    { name = "shared-dep", marker = "extra == \'web-api\'", specifier = "==1.0" },\n',
+    )
+    lock.write_text(text, encoding="utf-8")
+    load_lockfile(context, Path("uv.lock"), PY311, root_extras=("socks", "web-api"))
+
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace('"proxy-dep==1.0"]\ncli', '"proxy-dep[socks]==1.0"]\ncli'),
+        encoding="utf-8",
+    )
+    lock.write_text(text.replace(
+        '{ name = "proxy-dep", marker = "extra == \'web-api\'", specifier = "==1.0" }',
+        '{ name = "proxy-dep", extras = ["socks"], marker = "extra == \'web-api\'", specifier = "==1.0" }',
+    ), encoding="utf-8")
+    with pytest.raises(LockfileError, match=r"does not lock proxy-dep\[socks\]==1.0 for root extra 'web-api'"):
+        load_lockfile(context, Path("uv.lock"), PY311, root_extras=("socks", "web-api"))
+
+
 @pytest.mark.parametrize("kind", ["pdm", "poetry", "pipenv"])
 def test_root_extras_are_rejected_for_non_uv_locks(tmp_path, kind):
     context = _copy(tmp_path, kind)

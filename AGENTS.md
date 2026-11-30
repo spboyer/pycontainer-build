@@ -440,7 +440,9 @@ Selected project extras (`root_extras`, `--extra`/`--no-extras`) are
 PEP 685-canonical and supported only for `uv.lock` (#25); the builder rejects
 other sources before pulling the base image. `_load_uv` seeds traversal with
 the selected extras' root edges and the verification roots include their
-manifest requirements; an empty selection must keep no-extra behavior and
+manifest requirements; each applicable extra requirement must match one of
+that extra's own resolved root edges (a package reached elsewhere does not
+count). An empty selection must keep no-extra behavior and
 cache keys unchanged (the key adds `extras` only when nonempty).
 
 Read [the evidence and design](docs/plans/2026-11-19-performance-maintenance-design.md)

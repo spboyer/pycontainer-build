@@ -1329,8 +1329,12 @@ def _check_uv_fresh(lock: dict, root: dict, pyproject: dict, environment) -> Non
         raise _stale("uv.lock", "uv lock")
 
 
-def _check_uv_complete(pyproject: dict, environment, selected, visited, root_extras=()) -> None:
-    """Fail when the locked root graph omits a manifest dependency for the target."""
+def _check_uv_complete(pyproject: dict, environment, selected, visited, root_extras=(), extra_edges=None) -> None:
+    """Fail when the locked root graph omits a manifest dependency for the target.
+
+    Selected root-extra requirements must be satisfied by that extra's own locked
+    root edges, not merely by a package reached through another dependency.
+    """
     versions: Dict[str, List[str]] = {}
     for name, version in selected:
         versions.setdefault(name, []).append(version)
@@ -1366,6 +1370,17 @@ def _check_uv_complete(pyproject: dict, environment, selected, visited, root_ext
             raise LockfileError(
                 f"uv.lock does not lock {requirement} for the target environment; run `uv lock`."
             )
+        if root_extra:
+            edges = [
+                edge for edge in (extra_edges or {}).get(root_extra, ())
+                if edge[0] == name and edge[1] in matches
+            ]
+            edge_extras = {canonical_name(extra) for edge in edges for extra in edge[2]}
+            if not edges or not (extras & nonempty_extras) <= edge_extras:
+                raise LockfileError(
+                    f"uv.lock does not lock {requirement} for root extra {root_extra!r} "
+                    "for the target environment; run `uv lock`."
+                )
 
 
 def _uv_environment_markers(values, source: str) -> set[str]:
@@ -1475,12 +1490,16 @@ def _load_uv(path: Path, environment, context_dir: Path, manifest=None, *, root_
 
     selected: Dict[Tuple[str, str], dict] = {}
     root_name = root.get("name")
-    pending = [(dependency, root_name) for dependency in root.get("dependencies", [])]
+    pending = [(dependency, root_name, None) for dependency in root.get("dependencies", [])]
     for extra in root_extras:
-        pending.extend((dependency, f"{root_name}[{extra}]") for dependency in root_optional.get(extra, ()))
+        pending.extend(
+            (dependency, f"{root_name}[{extra}]", extra) for dependency in root_optional.get(extra, ())
+        )
     visited = set()
+    # Each selected extra's own resolved root edges; reaching a package elsewhere is not enough.
+    extra_edges: Dict[str, List[Tuple[str, str, Tuple[str, ...]]]] = {extra: [] for extra in root_extras}
     while pending:
-        dependency, parent = pending.pop()
+        dependency, parent, root_extra = pending.pop()
         name = canonical_name(dependency.get("name", ""))
         if not _marker_applies(dependency.get("marker"), environment, f"uv.lock dependency of {parent}"):
             continue
@@ -1503,15 +1522,17 @@ def _load_uv(path: Path, environment, context_dir: Path, manifest=None, *, root_
         entry = candidates[0]
         extras = tuple(sorted(dependency.get("extra", [])))
         state = (name, entry.get("version"), extras)
+        if root_extra is not None:
+            extra_edges[root_extra].append(state)
         if state in visited:
             continue
         visited.add(state)
         selected[(name, entry.get("version"))] = entry
-        pending.extend((child, name) for child in entry.get("dependencies", []))
+        pending.extend((child, name, None) for child in entry.get("dependencies", []))
         optional = entry.get("optional-dependencies", {})
         for extra in extras:
-            pending.extend((child, name) for child in optional.get(extra, ()))
-    _check_uv_complete(pyproject, environment, selected, visited, root_extras)
+            pending.extend((child, name, None) for child in optional.get(extra, ()))
+    _check_uv_complete(pyproject, environment, selected, visited, root_extras, extra_edges)
 
     packages = []
     for (name, _), entry in sorted(selected.items()):
