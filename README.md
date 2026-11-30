@@ -614,10 +614,25 @@ PDM lock_version 4 with `inherit_metadata` (Python-only targets), and uv lock
 version 1 for a single project. Git, path, URL, and editable packages, uv
 workspaces, sources, overrides and constraints, and PDM `find_links` fail with
 an explicit error rather than falling back to an unconstrained install.
-PDM locks with the `static_urls` strategy or recorded package/file artifact
-URLs are rejected, including for inactive groups, until those origins can be
-installed faithfully (#59); relock without `static_urls`. The error never
-echoes the URL.
+PDM locks with the `static_urls` strategy install each selected package only
+from a target-compatible wheel at its recorded URL (#59, partial support).
+Every file entry must record exactly a `url` and `hash`; each URL must be
+plain HTTPS whose last path segment is the artifact filename, with no
+credentials, `${VARIABLE}` placeholders, query or fragment. The builder picks
+the most specific wheel for the target's tags, downloads it without following
+redirects or trying any other source, verifies the locked hash in host temp
+space and installs it by name and version from that private wheelhouse with
+`--isolated --no-deps --require-hashes --no-index`. `PIP_*` settings, pip
+config files and other indexes cannot substitute an artifact. HTTP(S) proxy
+environment variables are honored for the download because TLS and the
+hash still verify the bytes. Unsupported and rejected:
+authenticated or signed URLs, redirects, packages that record only sdists
+(source builds), package-level `url` (direct references), `url` entries without
+the `static_urls` strategy, and mixed locks that combine `url` and `file`
+entries. These checks also apply to inactive groups. Diagnostics never echo a
+URL. Static locks bypass the dependency-layer cache (see below). Only synthetic
+static locks have been tested; no real PDM-generated static fixture or
+container runtime evidence exists for this path yet.
 PDM and uv projects with dynamic dependencies are unsupported. Poetry dynamic
 dependencies must be declared in `tool.poetry.dependencies`.
 Poetry's Python and dependency ranges support PEP 440 constraints, exact
@@ -836,7 +851,9 @@ The cache automatically:
 - Evicts old entries using LRU when size limit reached (default: 5GB)
 
 **Dependency layer reuse.** A whole staged dependency layer is reused only when
-its complete target closure is provably hash-pinned: a lockfile selection, or
+its complete target closure is provably hash-pinned: a lockfile selection
+(except PDM `static_urls` locks, which bypass cache reads and writes because
+the key does not yet record their artifact URLs), or
 requirements (including nested `-r`/`-c` files) where every requirement is
 `==`-pinned with `--hash`. A hit runs no pip install and makes no index requests,
 and yields the same layer digest, DiffID and SBOM inventory as a fresh build.

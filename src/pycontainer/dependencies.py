@@ -479,8 +479,14 @@ def install_requirements(
     requirements_context: Optional[Path] = None,
     environment_snapshot: Optional[Mapping[str, str]] = None,
     pip_configuration: Optional[dict] = None,
+    wheelhouse: Optional[Path] = None,
 ) -> List[Path]:
-    """Install target wheels and return the validated requirements files."""
+    """Install target wheels and return the validated requirements files.
+
+    ``wheelhouse`` (locked mode only) restricts pip to already-verified local wheels.
+    """
+    if wheelhouse is not None and not locked:
+        raise ValueError("A verified wheelhouse is only supported for locked installs.")
     target_options = _target_options(
         os_name, arch, python_version, base_image, base_config,
         base_image_tag_verified=base_image_tag_verified,
@@ -503,6 +509,7 @@ def install_requirements(
     locked_options = ["--isolated", "--no-deps"] if locked else []
     # Explicit hash-checking mode makes pip reject any unpinned transitive dependency.
     hash_options = ["--require-hashes"] if locked or hash_pinned else []
+    wheelhouse_options = ["--no-index", "--find-links", str(wheelhouse)] if wheelhouse is not None else []
     error_file = destination.parent / _MARKER_ERROR_FILE
     marker_config = {
         "environment": _target_marker_environment(
@@ -526,6 +533,7 @@ def install_requirements(
         "--no-compile",
         *locked_options,
         *hash_options,
+        *wheelhouse_options,
         # pip's conflict check evaluates markers of the host's installed packages.
         "--no-warn-conflicts",
         "--target",
