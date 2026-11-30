@@ -174,6 +174,9 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
     b.add_argument("--requirements",dest="requirements_file",help="Requirements file for dependency layer (takes precedence over auto-detected lockfiles and venvs)")
     b.add_argument("--lockfile",help="poetry.lock, Pipfile.lock, pdm.lock or uv.lock to stage dependencies from")
     b.add_argument("--no-lockfile",dest="use_lockfile",action="store_false",default=None,help="Ignore auto-detected lockfiles")
+    extra_options=b.add_mutually_exclusive_group()
+    extra_options.add_argument("--extra",dest="root_extras",action="append",default=None,metavar="NAME",help="Stage a root project extra from uv.lock (repeatable; replaces [build].root_extras)")
+    extra_options.add_argument("--no-extras",dest="root_extras",action="store_const",const=[],help="Clear [build].root_extras")
     b.add_argument("--strip-type-stubs",action="store_true",default=None,help="Remove .pyi files and stub-only distributions (types-*, *-stubs) from the dependency layer")
     if not validation:
         b.add_argument("--verbose","-v",action="store_true",default=None,help="Verbose output with detailed logging")
@@ -404,6 +407,7 @@ def main():
         'requirements_file': args.requirements_file,
         'lockfile': args.lockfile,
         'use_lockfile': args.use_lockfile,
+        'root_extras': args.root_extras,
         'strip_type_stubs': args.strip_type_stubs,
         'verbose': args.verbose,
         'dry_run': getattr(args,"dry_run",None),

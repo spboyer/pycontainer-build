@@ -436,6 +436,12 @@ mutually exclusive. Non-registry sources fail; never add an
 unconstrained fallback. Real lock fixtures live in `tests/fixtures/lockfiles`
 and are validated with `poetry check --lock`, `pipenv verify`,
 `pdm lock --check` and `uv lock --check`.
+Selected project extras (`root_extras`, `--extra`/`--no-extras`) are
+PEP 685-canonical and supported only for `uv.lock` (#25); the builder rejects
+other sources before pulling the base image. `_load_uv` seeds traversal with
+the selected extras' root edges and the verification roots include their
+manifest requirements; an empty selection must keep no-extra behavior and
+cache keys unchanged (the key adds `extras` only when nonempty).
 
 Read [the evidence and design](docs/plans/2026-11-19-performance-maintenance-design.md)
 and [the dependency-ordered plan](docs/plans/2026-11-19-maintenance-plan.md).

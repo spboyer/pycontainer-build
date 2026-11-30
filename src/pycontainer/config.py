@@ -166,6 +166,21 @@ def validate_volume(path: str) -> str:
     return path
 
 
+_EXTRA_NAME = re.compile(r"^([a-z0-9]|[a-z0-9][a-z0-9._-]*[a-z0-9])$", re.IGNORECASE)
+
+
+def validate_root_extra_names(extras) -> List[str]:
+    """Return sorted, deduplicated PEP 685 canonical extra names."""
+    if not isinstance(extras, list):
+        raise ValueError("root_extras must be a list of extra names.")
+    canonical = set()
+    for name in extras:
+        if not isinstance(name, str) or not _EXTRA_NAME.fullmatch(name):
+            raise ValueError(f"root_extras entry {name!r} is not a valid extra name.")
+        canonical.add(re.sub(r"[-_.]+", "-", name).lower())
+    return sorted(canonical)
+
+
 @dataclass
 class BuildConfig:
     tag: str = "local/test:latest"
@@ -189,6 +204,7 @@ class BuildConfig:
     requirements_file: Optional[str] = None
     lockfile: Optional[str] = None
     use_lockfile: bool = True
+    root_extras: List[str] = field(default_factory=list)
     strip_type_stubs: bool = False
     verbose: bool = False
     dry_run: bool = False
@@ -286,6 +302,9 @@ class BuildConfig:
             raise ValueError("lockfile and requirements_file are mutually exclusive.")
         if self.lockfile and not self.use_lockfile:
             raise ValueError("lockfile cannot be combined with use_lockfile = false.")
+        self.root_extras = validate_root_extra_names(self.root_extras)
+        if self.root_extras and not self.include_deps:
+            raise ValueError("root_extras requires include_deps (--include-deps).")
         if self.tags or self.semver_tags or self.latest_tag:
             from .tags import resolve_tags
 

@@ -38,6 +38,7 @@ CLI_FLAGS = {
     "cache_dir": "--cache-dir",
     "include_deps": "--include-deps",
     "requirements_file": "--requirements",
+    "root_extras": "--extra",
     "verbose": "--verbose",
     "dry_run": "--dry-run",
     "platform": "--platform",
@@ -69,6 +70,7 @@ CONSTRUCTOR_GROUPS = (
     ("generate_sbom",),
     ("tag", "tags", "semver_tags", "latest_tag"),
     ("platform",),
+    ("root_extras", "include_deps"),
 )
 
 

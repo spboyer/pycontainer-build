@@ -546,6 +546,10 @@ pycontainer build \
 - `--lockfile FILE` — Stage dependencies from `poetry.lock`, `Pipfile.lock`,
   `pdm.lock`, or `uv.lock` (`[build] lockfile`). `--no-lockfile`
   (`use-lockfile = false`) ignores auto-detected lockfiles.
+- `--extra NAME` — Also stage the project's `NAME` optional-dependency extra
+  from `uv.lock` (`[build] root-extras = ["NAME"]`). Repeat it to select
+  several extras; CLI values replace the TOML list, and `--no-extras` clears
+  it. Requires `--include-deps`. See [root extras](#uv-root-extras).
 - `--strip-type-stubs` — Opt in (`[build] strip-type-stubs = true`) to drop
   typing-only files from the dependency layer. Off by default; the default
   layer is unchanged. It deletes every staged `*.pyi` file and removes
@@ -608,8 +612,8 @@ without pulling the base image. Target markers (including uv marker
 freshness), Python compatibility and wheel availability are checked during
 the build, not the dry run.
 
-Only the default/main dependencies are staged; dev groups and project extras
-are not. Supported formats: Poetry lock-version 2.1+, Pipenv pipfile-spec 6,
+Only the default/main dependencies are staged by default; dev groups and
+project extras are not. Supported formats: Poetry lock-version 2.1+, Pipenv pipfile-spec 6,
 PDM lock_version 4 with `inherit_metadata` (Python-only targets), and uv lock
 version 1 for a single project. Git, path, URL, and editable packages, uv
 workspaces, sources, overrides and constraints, and PDM `find_links` fail with
@@ -618,6 +622,30 @@ PDM locks with the `static_urls` strategy or recorded package/file artifact
 URLs are rejected, including for inactive groups, until those origins can be
 installed faithfully (#59); relock without `static_urls`. The error never
 echoes the URL.
+
+<a id="uv-root-extras"></a>
+**uv root extras**: `--extra NAME` (or `[build] root-extras`) adds the
+project's own `[project.optional-dependencies]` extras to a `uv.lock`
+selection. Names are canonicalized per PEP 685 (`Web_API` selects `web-api`),
+deduplicated and sorted. The selected extras' locked edges are followed for
+each target image, evaluating root and transitive markers (including
+`extra == ...` markers) for that target, and their manifest requirements are
+added to the post-install metadata verification roots. The dependency-cache
+key includes the selected extras; builds without extras keep their existing
+keys. The following fail explicitly instead of installing a broader or
+narrower set:
+
+- extras with Poetry, Pipenv or PDM locks, or with a requirements-file,
+  virtualenv or `requirements.txt` source (checked before the base image is
+  pulled, including in `--dry-run`);
+- an unknown extra (the error lists the declared extras), dynamic
+  `optional-dependencies`, or two declared extras that canonicalize to the
+  same name;
+- a stale lock, or a lock without the selected extra's root edges.
+
+Extras of dependencies are taken from the lock as recorded. Dependency groups,
+`--all-extras`, build isolation ([#22](https://github.com/spboyer/pycontainer-build/issues/22))
+and native compilation are not part of this option.
 PDM and uv projects with dynamic dependencies are unsupported. Poetry dynamic
 dependencies must be declared in `tool.poetry.dependencies`.
 Poetry's Python and dependency ranges support PEP 440 constraints, exact
