@@ -395,6 +395,7 @@ def _verify_image_index(
 
 class ImageBuilder:
     def __init__(self, config: BuildConfig):
+        config.validate_build_platforms()
         config.validate_metadata()
         self._history = (
             BuildHistory(config.history_dir)
@@ -488,6 +489,7 @@ class ImageBuilder:
         return timing.phase(name) if timing else nullcontext()
 
     def build(self):
+        self.config.validate_build_platforms()
         validate_exposed_ports(self.config.exposed_ports)
         self.config.validate_metadata()
         self._conda_warning_emitted = False
@@ -1112,6 +1114,7 @@ class ImageBuilder:
         """Push built image to registry."""
         if not hasattr(self, 'manifest_digest'):
             raise RuntimeError("Must call build() before push()")
+        self.config.validate_build_platforms()
         if self.config.scan:
             if getattr(self, "index_digest", None):
                 raise ValueError(MULTI_PLATFORM_SCAN_ERROR)
