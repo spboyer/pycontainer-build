@@ -396,6 +396,7 @@ def _verify_image_index(
 class ImageBuilder:
     def __init__(self, config: BuildConfig):
         config.validate_metadata()
+        config.validate_healthcheck()
         self._history = (
             BuildHistory(config.history_dir)
             if config.record_history and not config.dry_run
@@ -490,6 +491,7 @@ class ImageBuilder:
     def build(self):
         validate_exposed_ports(self.config.exposed_ports)
         self.config.validate_metadata()
+        self.config.validate_healthcheck()
         self._conda_warning_emitted = False
         self._dependency_source_cache = None
         if self.config.scan and len(self.config.target_platforms()) > 1:
@@ -770,7 +772,8 @@ class ImageBuilder:
                                 labels=self.config.labels,user=self.config.user,cmd=self.config.cmd,base_config=base_config,
                                 layer_diff_ids=[layer.digest for layer in app_layers],
                                 stop_signal=self.config.stop_signal,volumes=self.config.volumes,
-                                generated_labels=self.release_notes_labels)
+                                generated_labels=self.release_notes_labels,
+                                healthcheck=self.config.healthcheck)
         if squash_stats is not None:
             _append_squash_history(cfg, len(base_layers), len(source_layers))
         if variant:
@@ -1257,6 +1260,12 @@ class ImageBuilder:
             self._print(f"  Stop Signal: {self.config.stop_signal}")
         if self.config.volumes:
             self._print(f"  Volumes (metadata, merged with base): {', '.join(self.config.volumes)}")
+        if self.config.healthcheck is not None:
+            hc = self.config.healthcheck
+            detail = f" {json.dumps(hc['command'])}" if hc["mode"] == "exec" else ""
+            timings = ", ".join(f"{k}={v}" for k, v in hc.items() if k not in ("mode", "command"))
+            self._print(f"  Health Check (Docker metadata): {hc['mode']}{detail}"
+                        + (f" ({timings})" if timings else ""))
         self._print(f"  Include Dependencies: {self.config.include_deps}")
         if self.config.squash:
             self._print("  Squash: builder-created layers flattened into one (base layers unchanged)")

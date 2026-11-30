@@ -69,6 +69,7 @@ CONSTRUCTOR_GROUPS = (
     ("generate_sbom",),
     ("tag", "tags", "semver_tags", "latest_tag"),
     ("platform",),
+    ("healthcheck",),
 )
 
 
