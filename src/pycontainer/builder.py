@@ -1112,9 +1112,9 @@ class ImageBuilder:
     
     def push(self, registry_url: Optional[str]=None, auth_token: Optional[str]=None, username: Optional[str]=None, password: Optional[str]=None, show_progress: bool=True, *, _output_locked: bool=False):
         """Push built image to registry."""
+        self.config.validate_build_platforms()
         if not hasattr(self, 'manifest_digest'):
             raise RuntimeError("Must call build() before push()")
-        self.config.validate_build_platforms()
         if self.config.scan:
             if getattr(self, "index_digest", None):
                 raise ValueError(MULTI_PLATFORM_SCAN_ERROR)

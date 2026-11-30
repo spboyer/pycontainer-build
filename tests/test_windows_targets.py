@@ -124,6 +124,14 @@ def test_mutation_before_push_is_rejected(sentinels):
         image_builder.push("registry.example/app:1")
 
 
+def test_unbuilt_push_reports_windows_target_first(sentinels):
+    image_builder = ImageBuilder(_config(sentinels, use_cache=False, record_history=False))
+    image_builder.config.platform = "windows/amd64"
+    with pytest.raises(ValueError, match=WINDOWS_ERROR):
+        image_builder.push("registry.example/app:1")
+    _no_side_effects(sentinels)
+
+
 def _run(monkeypatch, argv):
     monkeypatch.setattr(sys, "argv", ["pycontainer", *argv])
     try:
