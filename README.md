@@ -777,7 +777,7 @@ error handling, and custom-directory inspection.
   `linux/arm64` or `linux/arm/v7`), or a comma-separated subset of
   `linux/amd64,linux/arm64,linux/arm/v7` to build an OCI image index.
   Windows targets (any `windows/...` case or architecture) are rejected; see
-  [Current Limitations](#-current-limitations)
+  [Current Limitations](README.md#-current-limitations)
 - `--stop-signal SIGNAL` — Image `StopSignal`, as a canonical Linux name such
   as `SIGTERM`, `SIGINT` or `SIGRTMIN+3`
 - `--volume PATH` — Declare an image volume (repeatable; absolute Linux path)
