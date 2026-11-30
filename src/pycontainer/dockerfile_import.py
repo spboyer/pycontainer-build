@@ -260,7 +260,7 @@ def import_dockerfile(
     shell: Optional[List[str]] = None,
 ) -> ImportResult:
     """Map a Dockerfile to [tool.pycontainer] settings plus explicit warnings."""
-    from .config import validate_volume
+    from .config import validate_user, validate_volume
 
     current_shell = validate_shell(shell, "shell") if shell is not None else list(DEFAULT_SHELL)
     parsed = parse_dockerfile(text)
@@ -423,7 +423,19 @@ def import_dockerfile(
                 f"Line {ins.line}: VOLUME imported as image metadata only; no mount is created."
             )
         elif name == "USER":
-            config["user"] = expand(ins, ins.args).strip()
+            value, unresolved = substitute(ins.args, variables)
+            if unresolved:
+                raise ValueError(
+                    f"Line {ins.line}: USER references undefined variable(s) "
+                    f"{', '.join(sorted(set(unresolved)))}; declare them with ARG or ENV."
+                )
+            if not value.strip():
+                raise ValueError(f"Line {ins.line}: USER expands to an empty value.")
+            try:
+                validate_user(value)
+            except ValueError as exc:
+                raise ValueError(f"Line {ins.line}: USER is invalid: {exc}") from None
+            config["user"] = value
         elif name == "MAINTAINER":
             warnings.append(f"Line {ins.line}: MAINTAINER unsupported: {UNSUPPORTED_ADVICE[name]}.")
         elif name in UNSUPPORTED_ADVICE:

@@ -147,6 +147,40 @@ def validate_stop_signal(value: str) -> str:
     return value
 
 
+def _identity_defect(component: str, name: str) -> Optional[str]:
+    if not component:
+        return f"{name} is empty"
+    if component != component.strip():
+        return f"{name} has surrounding whitespace"
+    if any(unicodedata.category(ch).startswith("C") for ch in component):
+        return f"{name} contains a control or format character"
+    return None
+
+
+def validate_user(value: object) -> object:
+    """Validate an OCI Linux User value; None or "" inherits the base image's User.
+
+    Diagnostics describe the defect without echoing the value, which may come
+    from build arguments.
+    """
+    if value is None or value == "":
+        return value
+    if not isinstance(value, str):
+        raise ValueError("user must be a string such as app, 1000, app:staff or 1000:1001.")
+    user, colon, group = value.partition(":")
+    defect = _identity_defect(user, "the user component")
+    if defect is None and colon:
+        if ":" in group:
+            defect = "it contains more than one ':'"
+        else:
+            defect = _identity_defect(group, "the group component")
+    if defect is not None:
+        raise ValueError(
+            f"user must be user, uid, user:group, uid:gid, uid:group or user:gid; {defect}."
+        )
+    return value
+
+
 def validate_volume(path: str) -> str:
     """Return path if it is a normalized absolute container path, else raise ValueError."""
     if (
@@ -337,6 +371,7 @@ class BuildConfig:
                 name,
                 protect_reference=name != "labels",
             )
+        validate_user(self.user)
 
     def all_tags(self) -> List[str]:
         """Return every full image reference this build is tagged with."""

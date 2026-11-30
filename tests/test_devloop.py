@@ -591,13 +591,14 @@ def test_devloop_cli_runtime_metadata_overrides(tmp_path, monkeypatch, recording
 
     run_cli(
         monkeypatch, command, "--config", str(config), "--stop-signal", "SIGTERM",
-        "--volume", "/data", "--volume", "/cache",
+        "--volume", "/data", "--volume", "/cache", "--image-user", "1000:1001",
         "--insecure-registry", "localhost:5000", "--registry-ca-file", str(ca_file),
         "--record-history", "--history-dir", str(tmp_path / "history"),
     )
     (builder,) = recording
     assert builder.config.stop_signal == "SIGTERM"
     assert builder.config.volumes == ["/data", "/cache"]
+    assert builder.config.user == "1000:1001"
     assert builder.config.insecure_registries == ["localhost:5000"]
     assert builder.config.registry_ca_file == str(ca_file)
     assert builder.config.record_history is True

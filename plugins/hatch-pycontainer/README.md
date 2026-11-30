@@ -124,6 +124,10 @@ no-cache = false
 # Preview without building
 dry-run = false
 
+# Image User (user, uid, user:group, uid:gid, uid:group or user:gid);
+# unset inherits the base image's user. Metadata only.
+user = "1000:1000"
+
 # Environment variables
 [tool.hatch.build.hooks.pycontainer.env]
 ENV = "production"
