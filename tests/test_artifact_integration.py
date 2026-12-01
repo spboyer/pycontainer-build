@@ -1,4 +1,5 @@
 """Opt-in generic OCI artifact round trip against a disposable real registry."""
+import io
 import json
 import os
 import shutil
@@ -18,8 +19,6 @@ from pycontainer.auth import get_registry_auth
 from pycontainer.registry_client import RegistryClient, parse_image_reference
 
 
-pytestmark = pytest.mark.registry_integration
-
 ARTIFACT_TYPE = "application/vnd.pycontainer.test.artifact.v1"
 PAYLOAD_TYPE = "application/vnd.pycontainer.test.payload.v1+json"
 
@@ -30,8 +29,9 @@ def _client():
         pytest.skip("Set PYCONTAINER_ARTIFACT_TEST_REPOSITORY to run this real-registry artifact test.")
     registry, repo, _ = parse_image_reference(repository + ":unused")
     if os.getenv("PYCONTAINER_ARTIFACT_TEST_PLAIN_HTTP_LOOPBACK") == "1":
-        client = RegistryClient(registry, repo, timeout=60)
-        client.base_url = f"http://{registry}/v2"
+        client = RegistryClient(registry, repo, insecure=True, timeout=60)
+        if not client._is_loopback_registry():
+            raise ValueError("Plain HTTP artifact integration tests require a loopback registry.")
         return f"{registry}/{repo}", client
     auth = get_registry_auth(registry)
     client = RegistryClient(
@@ -41,6 +41,34 @@ def _client():
     return f"{registry}/{repo}", client
 
 
+def test_plain_http_test_client_uses_loopback_transport(monkeypatch):
+    monkeypatch.setenv("PYCONTAINER_ARTIFACT_TEST_REPOSITORY", "127.0.0.1:5000/test")
+    monkeypatch.setenv("PYCONTAINER_ARTIFACT_TEST_PLAIN_HTTP_LOOPBACK", "1")
+    _, client = _client()
+    requests = []
+
+    def open_request(request, timeout):
+        requests.append(request)
+        response = io.BytesIO(b"{}")
+        response.status = 200
+        response.headers = {}
+        return response
+
+    monkeypatch.setattr(client._opener, "open", open_request)
+    status, _, _ = client.get_referrers(f"{client.base_url}/test/referrers/sha256:abc", 4096)
+    assert status == 200
+    assert requests[0].full_url.startswith("http://127.0.0.1:5000/")
+    assert requests[0].get_header("Authorization") is None
+
+
+def test_plain_http_test_client_rejects_non_loopback(monkeypatch):
+    monkeypatch.setenv("PYCONTAINER_ARTIFACT_TEST_REPOSITORY", "registry.example/test")
+    monkeypatch.setenv("PYCONTAINER_ARTIFACT_TEST_PLAIN_HTTP_LOOPBACK", "1")
+    with pytest.raises(ValueError, match="loopback"):
+        _client()
+
+
+@pytest.mark.registry_integration
 def test_real_registry_artifact_round_trip_and_referrers(tmp_path):
     repository, client = _client()
     unique = uuid.uuid4().hex

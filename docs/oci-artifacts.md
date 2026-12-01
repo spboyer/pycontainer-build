@@ -189,11 +189,12 @@ this project. Their behavior, including whether they accept unknown
 
 ## Real-registry tests
 
-`tests/test_artifact_integration.py` is marked `registry_integration` and is
-excluded by default. It needs a disposable repository, and it pushes a subject
-artifact and a referring artifact with unique tags. It then pulls the referrer,
-verifies it, and lists referrers. If `oras` is on `PATH`, it also checks that
-ORAS can fetch and discover the artifact independently.
+The real-registry test in `tests/test_artifact_integration.py` is marked
+`registry_integration` and excluded by default. It needs a disposable
+repository, and it pushes a subject artifact and a referring artifact with
+unique tags. It then pulls the referrer, verifies it, and lists referrers. If
+`oras` is on `PATH`, it also checks that ORAS can fetch and discover the
+artifact independently. The test client's transport checks run by default.
 
 ```powershell
 $env:PYCONTAINER_ARTIFACT_TEST_REPOSITORY = "registry.example.com/team/pycontainer-artifacts"
