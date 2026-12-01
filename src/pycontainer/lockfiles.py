@@ -12,11 +12,11 @@ import re
 import sys
 import tokenize
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib import metadata
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from .credentials import url_has_credentials
 from ._venv_closure import (
@@ -32,16 +32,19 @@ try:
     from packaging.markers import InvalidMarker, Marker, UndefinedComparison
     from packaging.requirements import InvalidRequirement, Requirement
     from packaging.specifiers import InvalidSpecifier, SpecifierSet
+    from packaging.utils import InvalidWheelFilename, parse_wheel_filename
     from packaging.version import InvalidVersion, Version
 except ImportError:  # pragma: no cover - exercised when only pip is installed
     try:
         from pip._vendor.packaging.markers import InvalidMarker, Marker, UndefinedComparison
         from pip._vendor.packaging.requirements import InvalidRequirement, Requirement
         from pip._vendor.packaging.specifiers import InvalidSpecifier, SpecifierSet
+        from pip._vendor.packaging.utils import InvalidWheelFilename, parse_wheel_filename
         from pip._vendor.packaging.version import InvalidVersion, Version
     except ImportError:
-        Marker = Requirement = SpecifierSet = Version = None
+        Marker = Requirement = SpecifierSet = Version = parse_wheel_filename = None
         InvalidMarker = InvalidRequirement = InvalidSpecifier = InvalidVersion = UndefinedComparison = ValueError
+        InvalidWheelFilename = ValueError
 
 
 LOCKFILE_KINDS = {
@@ -70,11 +73,21 @@ class LockfileError(ValueError):
 
 
 @dataclass(frozen=True)
+class LockedFile:
+    """A recorded wheel artifact; its URL is never shown in diagnostics."""
+    filename: str
+    url: str = field(repr=False)
+    hash: str = ""
+
+
+@dataclass(frozen=True)
 class LockedPackage:
     name: str
     version: str
     hashes: Tuple[str, ...]
     index: Optional[str] = None  # None is the public PyPI index.
+    # Recorded wheel URLs (PDM static_urls); installs use only these artifacts.
+    files: Tuple[LockedFile, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -84,6 +97,7 @@ class LockSelection:
     packages: Tuple[LockedPackage, ...]
     # Roots belong to the same parsed manifest that selected these packages.
     verification_roots: Optional[Tuple[Tuple[str, ...], str]] = field(default=None, repr=False)
+    static_urls: bool = False
 
     @property
     def index_urls(self) -> Tuple[str, ...]:
@@ -92,6 +106,10 @@ class LockSelection:
 
     def requirement_sets(self) -> Tuple[Tuple[str, str], ...]:
         """One ``(index, requirements text)`` per recorded source; each installs only from its index."""
+        if self.static_urls:
+            raise LockfileError(
+                f"{self.path.name} records artifact URLs; install it from those artifacts, not an index."
+            )
         groups: Dict[Optional[str], List[LockedPackage]] = {}
         for package in self.packages:
             groups.setdefault(package.index, []).append(package)
@@ -167,7 +185,10 @@ def load_lockfile(
     manifest = _read_toml(_manifest(path, manifest_name, context_dir))
     packages = reader(path, environment, context_dir, manifest)
     roots = _verification_roots_from_manifest(kind, manifest, environment)
-    return LockSelection(kind, Path(relative), _finalize(packages, path.name), roots)
+    # Decided by the lock strategy, not the target's selection, so an empty selection still
+    # bypasses the dependency cache.
+    static_urls = kind == "pdm" and "static_urls" in _read_toml(path).get("metadata", {}).get("strategy", [])
+    return LockSelection(kind, Path(relative), _finalize(packages, path.name), roots, static_urls)
 
 
 def preflight_lockfile(context_dir: Path, relative: Path) -> None:
@@ -216,6 +237,7 @@ def _finalize(packages: Iterable[LockedPackage], source: str) -> Tuple[LockedPac
                 package.version,
                 tuple(sorted(set(existing.hashes) | set(package.hashes))),
                 package.index,
+                tuple(dict.fromkeys(existing.files + package.files)),
             )
         selected[package.name] = package
     return tuple(selected[name] for name in sorted(selected))
@@ -878,25 +900,98 @@ def pdm_content_hash(pyproject: dict) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _reject_pdm_recorded_urls(lock: dict, strategy: list) -> None:
-    """Recorded artifact URLs are not honored yet (#59), so they must not be replaced by an index."""
-    unsupported = (
-        "pdm.lock records artifact URLs ({}), which are not honored yet (#59); "
-        "relock without `static_urls` so packages resolve from the project index."
-    )
-    if "static_urls" in strategy:
-        raise LockfileError(unsupported.format("static_urls strategy"))
+_MAX_ARTIFACT_URL_CHARS = 2048
+
+
+def _artifact_filename(url, label: str) -> str:
+    """Validate a recorded HTTPS artifact URL and return its plain filename; never echo the URL."""
+    if (
+        not isinstance(url, str)
+        or len(url) > _MAX_ARTIFACT_URL_CHARS
+        or any(ord(char) < 0x21 or ord(char) >= 0x7F for char in url)
+    ):
+        raise LockfileError(f"{label} has an invalid artifact URL; relock with PDM.")
+    try:
+        parts = urlsplit(url)
+        parts.port
+    except ValueError:
+        raise LockfileError(f"{label} has an invalid artifact URL; relock with PDM.") from None
+    if parts.scheme != "https" or not parts.hostname:
+        raise LockfileError(f"{label} artifact URL must use HTTPS; relock with PDM.")
+    if (
+        "@" in parts.netloc
+        or "?" in url
+        or "#" in url
+        or "$" in url
+        or "%24" in url.lower()
+        or url_has_credentials(url)
+    ):
+        raise LockfileError(
+            f"{label} artifact URL contains credentials, a query, a fragment or a placeholder, "
+            "which are unsupported; record plain HTTPS artifact URLs."
+        )
+    filename = unquote(parts.path.rsplit("/", 1)[-1])
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+!-]*", filename):
+        raise LockfileError(f"{label} artifact URL does not end in a plain filename; relock with PDM.")
+    return filename
+
+
+def _pdm_recorded_artifacts(lock: dict, strategy: list) -> Optional[List[Tuple[LockedFile, ...]]]:
+    """Validate every recorded artifact URL; return each package's wheels for ``static_urls`` locks.
+
+    Filename-only locks return ``None`` and keep the single-index behavior. Diagnostics name
+    entry positions, never package names or URLs.
+    """
+    static = "static_urls" in strategy
     packages = lock.get("package", [])
     if not isinstance(packages, list) or any(not isinstance(entry, dict) for entry in packages):
         raise LockfileError("pdm.lock package entries are invalid; relock with PDM.")
-    for entry in packages:
+    recorded = []
+    for number, entry in enumerate(packages, 1):
         if "url" in entry:
-            raise LockfileError(unsupported.format("a package"))
+            raise LockfileError(
+                f"pdm.lock package entry {number} is a direct URL reference; only registry packages "
+                "and artifact URLs on package files are supported."
+            )
         files = entry.get("files", [])
         if not isinstance(files, list) or any(not isinstance(item, dict) for item in files):
             raise LockfileError("pdm.lock has invalid package files entries; relock with PDM.")
-        if any("url" in item for item in files):
-            raise LockfileError(unsupported.format("package files"))
+        wheels = []
+        for position, item in enumerate(files, 1):
+            label = f"pdm.lock package entry {number} file {position}"
+            if not static:
+                if "url" in item:
+                    raise LockfileError(
+                        f"{label} records artifact URLs without the static_urls strategy; relock with PDM."
+                    )
+                continue
+            if set(item) != {"url", "hash"}:
+                raise LockfileError(
+                    f"{label} must record exactly a url and hash under the static_urls strategy "
+                    "(artifact URLs); relock with PDM."
+                )
+            filename = _artifact_filename(item["url"], label)
+            digest = _hashes([item["hash"]], label)[0]
+            if not filename.endswith(".whl"):
+                continue
+            try:
+                wheel_name, wheel_version, _, _ = parse_wheel_filename(filename)
+                matches = (
+                    wheel_name == canonical_name(str(entry.get("name", "")))
+                    and wheel_version == Version(str(entry.get("version", "")))
+                )
+            except (InvalidWheelFilename, InvalidVersion):
+                matches = False
+            if not matches:
+                raise LockfileError(f"{label} wheel does not match its package name and version.")
+            wheels.append(LockedFile(filename, item["url"], digest))
+        if static and not wheels:
+            raise LockfileError(
+                f"pdm.lock package entry {number} records no wheel URL; "
+                "sdists and other source builds are unsupported."
+            )
+        recorded.append(tuple(wheels))
+    return recorded if static else None
 
 
 def _load_pdm(path: Path, environment, context_dir: Path, manifest=None):
@@ -915,14 +1010,15 @@ def _load_pdm(path: Path, environment, context_dir: Path, manifest=None):
             "pdm.lock was created without the inherit_metadata strategy, so target "
             "markers are not recorded; relock with `pdm lock --strategy inherit_metadata`."
         )
-    _reject_pdm_recorded_urls(lock, strategy)
+    recorded = _pdm_recorded_artifacts(lock, strategy)
     algorithm, _, expected = str(metadata.get("content_hash", "")).partition(":")
     if algorithm != "sha256" or expected != pdm_content_hash(pyproject):
         raise _stale("pdm.lock", "pdm lock")
     targets = metadata.get("targets", [])
     if any(set(target) - {"requires_python"} for target in targets):
         raise LockfileError("pdm.lock platform-specific targets are unsupported; lock for requires-python only.")
-    index = _pdm_index(path, pyproject, context_dir)
+    # static_urls locks name each artifact's origin, so no project index is consulted.
+    index = None if recorded is not None else _pdm_index(path, pyproject, context_dir)
     if environment is None:
         return []
     _require_python(pyproject.get("project", {}).get("requires-python"), environment, "pyproject.toml")
@@ -938,7 +1034,7 @@ def _load_pdm(path: Path, environment, context_dir: Path, manifest=None):
         )
 
     packages, selected_entries = [], []
-    for entry in lock.get("package", []):
+    for number, entry in enumerate(lock.get("package", [])):
         name = entry.get("name", "<unnamed>")
         unsupported = sorted({"path", "url", "git", "editable", "revision"} & set(entry))
         if unsupported:
@@ -951,12 +1047,13 @@ def _load_pdm(path: Path, environment, context_dir: Path, manifest=None):
         if not _marker_applies(entry.get("marker"), environment, f"pdm.lock package {name}"):
             continue
         _require_python(entry.get("requires_python"), environment, f"pdm.lock package {name}")
-        packages.append(
-            _package(
-                name, entry.get("version"), [item.get("hash") for item in entry.get("files", [])],
-                "pdm.lock", index,
-            )
+        package = _package(
+            name, entry.get("version"), [item.get("hash") for item in entry.get("files", [])],
+            "pdm.lock", index,
         )
+        if recorded is not None:
+            package = replace(package, files=recorded[number])
+        packages.append(package)
         selected_entries.append(entry)
     by_name = _packages_by_name(packages)
     for requirement in _project_requirements(pyproject, "pyproject.toml"):

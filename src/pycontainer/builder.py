@@ -244,6 +244,7 @@ from .dependencies import (
     target_wheel_platform,
     validate_target_platform,
 )
+from .locked_artifacts import install_locked_artifacts
 from .lockfiles import (
     _locked_verification_backend,
     _locked_verification_roots,
@@ -1472,7 +1473,17 @@ class ImageBuilder:
         layers_dir=Path(layers_dir)
         cache_key = None
         verification_roots = None
-        if self.cache:
+        static_lock = source_kind == "lock" and self._lock_selection(
+            base_config, os_name, arch, variant=variant,
+            base_image_tag_verified=base_image_tag_verified,
+        ).static_urls
+        if self.cache and static_lock:
+            # The cache key does not yet cover recorded artifact URLs, so never read or store.
+            self._print(
+                "Dependency layer cache bypassed: the lockfile records artifact URLs, "
+                "which the dependency cache does not key yet."
+            )
+        elif self.cache:
             try:
                 cache_key, verification_roots = self._dependency_cache_key(
                     source_kind, source_value, base_config, os_name, arch, version,
@@ -1514,19 +1525,33 @@ class ImageBuilder:
                     f"Staging {len(selection.packages)} locked packages from "
                     f"{selection.path.as_posix()}..."
                 )
-                install_locked_requirements(
-                    selection.requirement_sets(),
-                    site_packages,
-                    ctx,
-                    os_name,
-                    arch,
-                    version,
-                    base_image_name,
-                    base_config,
-                    variant=variant,
-                    base_image_tag_verified=base_image_tag_verified,
-                    environment_snapshot=cache_key.environment if cache_key else None,
-                )
+                if selection.static_urls:
+                    install_locked_artifacts(
+                        selection.packages,
+                        site_packages,
+                        ctx,
+                        os_name,
+                        arch,
+                        version,
+                        base_image_name,
+                        base_config,
+                        variant=variant,
+                        base_image_tag_verified=base_image_tag_verified,
+                    )
+                else:
+                    install_locked_requirements(
+                        selection.requirement_sets(),
+                        site_packages,
+                        ctx,
+                        os_name,
+                        arch,
+                        version,
+                        base_image_name,
+                        base_config,
+                        variant=variant,
+                        base_image_tag_verified=base_image_tag_verified,
+                        environment_snapshot=cache_key.environment if cache_key else None,
+                    )
                 verify_locked_installation(
                     selection,
                     ctx,
