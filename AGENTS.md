@@ -414,8 +414,15 @@ markers for the target (never the host) and installs the selection through
 index (`--isolated --no-deps --require-hashes`, `PIP_*` and pip config
 ignored), merged only when files are byte-identical. A format that cannot
 establish a package's index fails closed (PDM allows one effective index).
-PDM `static_urls` locks and any package/file `url` rows (active or inactive)
-fail with `LockfileError` before selection, cache lookup or staging (#59, open).
+PDM `static_urls` locks (#59, partial) install through `locked_artifacts.py`:
+the most specific target-compatible wheel per package is fetched from its
+recorded plain-HTTPS URL (no credentials, placeholders, query, fragment or
+redirects; no other source), hash-verified in host temp space and installed
+by name with `--isolated --no-deps --require-hashes --no-index --find-links`.
+Package-level `url`, file `url` without `static_urls`, mixed `url`/`file` rows,
+sdist-only packages and unsafe URLs fail with `LockfileError` before staging
+(active or inactive); diagnostics never echo URLs. Static locks bypass
+dependency-cache reads and writes until the key records their artifact URLs.
 For `linux/arm/v7`, lock selection and staged-wheel closure use the
 `platform_machine=armv7l` marker and the same variant-specific wheel tags as
 ordinary requirements.
