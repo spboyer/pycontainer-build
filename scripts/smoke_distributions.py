@@ -3,6 +3,7 @@ import argparse
 from email.parser import Parser
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -104,6 +105,47 @@ def _isolated_environment():
     return environment
 
 
+CONSOLE_SCRIPTS = ("pycontainer", "pycontainer-build")
+
+
+def _script_in(bin_dir: Path, name: str) -> Path:
+    return bin_dir / f"{name}.exe" if os.name == "nt" else bin_dir / name
+
+
+def _check_wheel_entry_points(wheel: Path) -> None:
+    with zipfile.ZipFile(wheel) as archive:
+        name = next(item for item in archive.namelist() if item.endswith(".dist-info/entry_points.txt"))
+        entry_points = archive.read(name).decode("utf-8")
+    missing = [script for script in CONSOLE_SCRIPTS if f"{script} = pycontainer.cli:main" not in entry_points]
+    if missing:
+        raise RuntimeError(f"{wheel.name} is missing console scripts: {', '.join(missing)}")
+
+
+def _check_uv_tool_install(wheel: Path, temp: Path) -> None:
+    uv = shutil.which("uv")
+    if uv is None:
+        print("SKIP: uv tool install check (uv not found on PATH)")
+        return
+    tool_dir = temp / "uv-tools"
+    bin_dir = temp / "uv-bin"
+    environment = _isolated_environment()
+    environment["UV_TOOL_DIR"] = str(tool_dir)
+    environment["UV_TOOL_BIN_DIR"] = str(bin_dir)
+    subprocess.run(
+        [uv, "tool", "install", "--python", sys.executable, str(wheel)],
+        check=True,
+        env=environment,
+    )
+    for script in CONSOLE_SCRIPTS:
+        subprocess.run(
+            [str(_script_in(bin_dir, script)), "--help"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            env=environment,
+        )
+    print(f"PASS: uv tool install exposes {', '.join(CONSOLE_SCRIPTS)} ({wheel.name})")
+
+
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist-dir", type=Path, help="Smoke existing artifacts without rebuilding")
@@ -129,6 +171,7 @@ def main(argv=None) -> None:
         wheel, sdist = _artifacts(distributions)
 
         _check_lockfile_fixtures(sdist)
+        _check_wheel_entry_points(wheel)
 
         for artifact in (wheel, sdist):
             environment = temp / artifact.name.replace(".", "-")
@@ -153,13 +196,17 @@ def main(argv=None) -> None:
             if environment.resolve() not in Path(module_path).resolve().parents:
                 raise RuntimeError(f"{artifact.name} imported pycontainer outside its isolated environment")
 
-            executable = (
-                environment / "Scripts" / "pycontainer.exe"
-                if os.name == "nt"
-                else environment / "bin" / "pycontainer"
-            )
+            bin_dir = environment / ("Scripts" if os.name == "nt" else "bin")
+            executable = _script_in(bin_dir, "pycontainer")
+            for script in CONSOLE_SCRIPTS:
+                subprocess.run(
+                    [str(_script_in(bin_dir, script)), "--help"],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    env=_isolated_environment(),
+                )
             subprocess.run(
-                [str(executable), "--help"],
+                [str(python), "-m", "pycontainer", "--help"],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 env=_isolated_environment(),
@@ -209,6 +256,8 @@ def main(argv=None) -> None:
             )
             print(f"PASS: isolated {package_type} install ({artifact.name})")
             print(f"PASS: installed version in {package_type} SBOM metadata")
+
+        _check_uv_tool_install(wheel, temp)
 
 
 if __name__ == "__main__":

@@ -17,8 +17,10 @@ from email.message import Message
 
 import pytest
 
+from pycontainer import registry_client as registry_module
 from pycontainer.blob_store import BlobIntegrityError
 from pycontainer.registry_client import (
+    MAX_ARTIFACT_CONTROL_RESPONSE_BYTES,
     MAX_REQUEST_RETRIES,
     TRANSFER_CHUNK_SIZE,
     RegistryAuthenticationError,
@@ -243,6 +245,97 @@ def test_pull_manifest_verifies_digest_and_size(monkeypatch):
         client.pull_manifest("sha256:" + "b" * 64, expected_digest="sha256:" + "b" * 64)
 
 
+def test_pull_manifest_bounds_read_to_expected_size(monkeypatch):
+    client = RegistryClient("registry.example", "team/app")
+    response = _Response(b"{}" + b" " * 4096)
+    monkeypatch.setattr(client._opener, "open", lambda request, timeout: response)
+    with pytest.raises(RegistryRequestError, match="exceeds 2 bytes"):
+        client.pull_manifest("sha256:" + "a" * 64, expected_size=2)
+    assert response.read_sizes == [3]
+
+
+@pytest.mark.parametrize("operation", ["image", "artifact", "referrers"])
+def test_manifest_bound_survives_bearer_auth_retry(monkeypatch, operation):
+    client = RegistryClient("registry.example", "team/app")
+    response = _Response(b"{}extra")
+
+    def handler(request, _count):
+        if not request.full_url.startswith(client.base_url):
+            return _Response(b'{"token": "synthetic-token"}')
+        if not request.get_header("Authorization"):
+            raise _http_error(
+                request.full_url,
+                401,
+                {"Www-Authenticate": 'Bearer realm="https://auth.example/token"'},
+            )
+        return response
+
+    _patch_urlopen(monkeypatch, handler)
+    with pytest.raises(RegistryRequestError, match="exceeds 2 bytes"):
+        if operation == "image":
+            client.pull_manifest("latest", expected_size=2)
+        elif operation == "artifact":
+            client.fetch_manifest_bytes("latest", "application/test", 2)
+        else:
+            client.get_referrers(f"{client.base_url}/team/app/referrers/sha256:abc", 2)
+    assert response.read_sizes == [3]
+
+
+def test_artifact_put_bound_does_not_change_image_push(monkeypatch):
+    client = RegistryClient("registry.example", "team/app")
+    responses = []
+
+    def open_request(request, timeout):
+        response = _Response(b" " * (MAX_ARTIFACT_CONTROL_RESPONSE_BYTES + 1), status=201)
+        responses.append(response)
+        return response
+
+    monkeypatch.setattr(client._opener, "open", open_request)
+
+    assert client.push_manifest("latest", b"{}")
+    assert responses[0].read_sizes == [-1]
+    with pytest.raises(RegistryRequestError, match="exceeds"):
+        client.put_manifest("artifact", b"{}", "application/test")
+    assert responses[1].read_sizes == [MAX_ARTIFACT_CONTROL_RESPONSE_BYTES + 1]
+
+
+def test_image_blob_upload_accepts_large_control_responses(tmp_path, monkeypatch):
+    client = RegistryClient("registry.example", "team/app")
+    blob = tmp_path / "blob"
+    blob.write_bytes(b"image layer")
+
+    def open_request(request, timeout):
+        if request.get_method() == "POST":
+            return _Response(
+                b" " * (MAX_ARTIFACT_CONTROL_RESPONSE_BYTES + 1),
+                status=202, headers={"Location": "/v2/team/app/blobs/uploads/test"},
+            )
+        return _Response(b" " * (MAX_ARTIFACT_CONTROL_RESPONSE_BYTES + 1), status=201)
+
+    monkeypatch.setattr(client._opener, "open", open_request)
+    assert client.push_blob(f"sha256:{hashlib.sha256(blob.read_bytes()).hexdigest()}", blob, check_exists=False)
+
+
+@pytest.mark.parametrize("operation", ["blob", "manifest_get", "manifest_put"])
+def test_artifact_registry_errors_preserve_rate_limit_and_redaction(monkeypatch, operation):
+    client = RegistryClient("registry.example", "team/app", auth_token="synthetic-secret")
+    monkeypatch.setattr(
+        client, "_make_request",
+        lambda *args, **kwargs: (
+            429, b"Bearer synthetic-secret", {"Retry-After": "30"}
+        ),
+    )
+    with pytest.raises(RegistryRateLimitError) as error:
+        if operation == "blob":
+            client.blob_descriptor_matches("sha256:" + "a" * 64, 2)
+        elif operation == "manifest_get":
+            client.fetch_manifest_bytes("latest", "application/test", 4096)
+        else:
+            client.put_manifest("latest", b"{}", "application/test")
+    assert error.value.retry_after_seconds == 30
+    assert "synthetic-secret" not in str(error.value)
+
+
 @pytest.mark.parametrize("mismatch", [None, "digest", "size", "media_type", "missing"])
 def test_head_manifest_verifies_signer_visible_descriptor(monkeypatch, mismatch):
     client = RegistryClient("registry.example", "team/app")
@@ -320,6 +413,239 @@ def test_registry_client_construction():
     assert client_dockerhub.registry=="registry-1.docker.io"
     assert client_dockerhub.base_url=="https://registry-1.docker.io/v2"
 
+
+def test_registry_client_preserves_legacy_positional_transport_arguments(monkeypatch):
+    observed_ca_files = []
+    context = ssl.create_default_context()
+
+    def create_context(ca_file):
+        observed_ca_files.append(ca_file)
+        return context
+
+    monkeypatch.setattr(registry_module, "create_registry_ssl_context", create_context)
+    client = RegistryClient(
+        "localhost:5000", "team/app", None, None, None, 12, True, "test-ca.pem"
+    )
+    assert client.timeout == 12
+    assert client.insecure is True
+    assert client.base_url == "http://localhost:5000/v2"
+    assert client.strict_auth is False
+    assert observed_ca_files == ["test-ca.pem"]
+
+
+_REFERRER_MEDIA = "application/vnd.oci.image.index.v1+json"
+_REFERRER_ARTIFACT = "application/vnd.cncf.notary.signature"
+_REFERRER_DIGEST = "sha256:" + "a" * 64
+_REFERRER_PATH = f"/v2/team/app/referrers/{_REFERRER_DIGEST}"
+_REFERRER_QUERY = urllib.parse.urlencode({"artifactType": _REFERRER_ARTIFACT})
+
+
+def _referrer_page(manifests):
+    return json.dumps({
+        "schemaVersion": 2, "mediaType": _REFERRER_MEDIA, "manifests": manifests,
+    }, separators=(",", ":")).encode()
+
+
+def _referrer_client(monkeypatch, responses):
+    client = RegistryClient("registry.example", "team/app", auth_token="synthetic-token")
+    requests = []
+
+    def open_request(request, timeout):
+        requests.append(request)
+        assert len(requests) <= len(responses), "unexpected registry request"
+        return responses[len(requests) - 1]
+
+    monkeypatch.setattr(client._opener, "open", open_request)
+    return client, requests
+
+
+def test_referrers_collect_all_pages_and_preserve_multiple_link_headers(monkeypatch):
+    first = _referrer_page([{"artifactType": "first"}])
+    second = _referrer_page([{"artifactType": "second"}])
+    headers = Message()
+    headers["Link"] = f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=0>; rel="prev"'
+    headers["Link"] = (
+        f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; '
+        'rel="next last"; title="two, pages"'
+    )
+    responses = [
+        _Response(first, headers=headers),
+        _Response(second, headers={"Link": f'<{_REFERRER_PATH}>; rel="prev"'}),
+    ]
+    client, requests = _referrer_client(monkeypatch, responses)
+    limit = len(first) + len(second)
+
+    index, body = client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, limit)
+
+    assert index["manifests"] == [{"artifactType": "first"}, {"artifactType": "second"}]
+    assert json.loads(body) == index
+    assert len(body) <= limit
+    assert len(requests) == 2
+    assert all(request.get_header("Authorization") == "Bearer synthetic-token"
+               for request in requests)
+    assert responses[0].read_sizes == [limit + 1]
+    assert responses[1].read_sizes == [len(second) + 1]
+
+
+@pytest.mark.parametrize("target", [
+    f"https://other.example{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2",
+    f"http://registry.example{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2",
+    f"https://user:password@registry.example{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2",
+    f"/v2/team/other/referrers/{_REFERRER_DIGEST}?{_REFERRER_QUERY}&page=2",
+    f"/v2/team/app/referrers/sha256:{'b' * 64}?{_REFERRER_QUERY}&page=2",
+    f"{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2#fragment",
+    f"{_REFERRER_PATH}?artifactType=application%2Fother&page=2",
+    f"{_REFERRER_PATH}?page=2",
+    f"{_REFERRER_PATH}?{_REFERRER_QUERY}&{_REFERRER_QUERY}&page=2",
+])
+def test_referrers_reject_unsafe_or_changed_page_targets(monkeypatch, target):
+    response = _Response(_referrer_page([]), headers={"Link": f'<{target}>; rel="next"'})
+    client, requests = _referrer_client(monkeypatch, [response])
+
+    with pytest.raises(RegistryRequestError) as error:
+        client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, 4096)
+
+    assert len(requests) == 1
+    assert "password" not in str(error.value)
+    assert "synthetic-token" not in str(error.value)
+
+
+@pytest.mark.parametrize("link", [
+    "not a link",
+    f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; rel="next',
+    f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; rel="next"; rel="last"',
+    f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; rel="next"; anchor="/other"',
+    (f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; rel="next", '
+     f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=3>; rel="next"'),
+])
+def test_referrers_reject_malformed_or_ambiguous_link_headers(monkeypatch, link):
+    response = _Response(_referrer_page([]), headers={"Link": link})
+    client, requests = _referrer_client(monkeypatch, [response])
+
+    with pytest.raises(RegistryRequestError):
+        client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, 4096)
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("failure", [
+    "not-found", "invalid-json", "invalid-schema", "invalid-list",
+    "duplicate-key", "duplicate-descriptor-key", "invalid-constant",
+])
+def test_referrers_later_page_failure_never_looks_like_api_absence(monkeypatch, failure):
+    first = _Response(
+        _referrer_page([]),
+        headers={"Link": f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; rel="next"'},
+    )
+    if failure == "not-found":
+        second = _Response(b"{}", status=404)
+    elif failure == "invalid-json":
+        second = _Response(b"{invalid")
+    elif failure == "invalid-schema":
+        second = _Response(b'{"schemaVersion":1,"mediaType":"' + _REFERRER_MEDIA.encode()
+                           + b'","manifests":[]}')
+    elif failure == "invalid-list":
+        second = _Response(b'{"schemaVersion":2,"mediaType":"' + _REFERRER_MEDIA.encode()
+                           + b'","manifests":{}}')
+    elif failure == "duplicate-key":
+        second = _Response(
+            b'{"schemaVersion":2,"mediaType":"' + _REFERRER_MEDIA.encode()
+            + b'","manifests":[],"manifests":[]}')
+    elif failure == "duplicate-descriptor-key":
+        second = _Response(
+            b'{"schemaVersion":2,"mediaType":"' + _REFERRER_MEDIA.encode()
+            + b'","manifests":[{"artifactType":"other","artifactType":"other"}]}')
+    else:
+        second = _Response(
+            b'{"schemaVersion":2,"mediaType":"' + _REFERRER_MEDIA.encode()
+            + b'","manifests":[NaN]}')
+    client, requests = _referrer_client(monkeypatch, [first, second])
+
+    with pytest.raises(RegistryRequestError):
+        client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, 4096)
+    assert len(requests) == 2
+
+
+def test_referrers_reject_repeated_pages(monkeypatch):
+    link = f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; rel="next"'
+    responses = [_Response(_referrer_page([]), headers={"Link": link}) for _ in range(2)]
+    client, requests = _referrer_client(monkeypatch, responses)
+
+    with pytest.raises(RegistryRequestError, match="repeated"):
+        client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, 4096)
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize("has_extra_page", [False, True])
+def test_referrers_bound_page_count(monkeypatch, has_extra_page):
+    responses = []
+    for page in range(1, registry_module.MAX_REFERRER_PAGES + 1):
+        headers = {}
+        if page < registry_module.MAX_REFERRER_PAGES or has_extra_page:
+            headers["Link"] = (
+                f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page={page + 1}>; rel="next"'
+            )
+        responses.append(_Response(_referrer_page([]), headers=headers))
+    client, requests = _referrer_client(monkeypatch, responses)
+
+    if has_extra_page:
+        with pytest.raises(RegistryRequestError, match="pages"):
+            client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, 4096)
+    else:
+        index, _ = client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, 4096)
+        assert index["manifests"] == []
+    assert len(requests) == registry_module.MAX_REFERRER_PAGES
+
+
+def test_referrers_bound_cumulative_response_bytes(monkeypatch):
+    first = _referrer_page([])
+    second = _referrer_page([{"artifactType": "other"}])
+    responses = [
+        _Response(first, headers={
+            "Link": f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; rel="next"'
+        }),
+        _Response(second),
+    ]
+    client, requests = _referrer_client(monkeypatch, responses)
+
+    with pytest.raises(RegistryRequestError, match="exceeds"):
+        client.pull_referrers(
+            _REFERRER_DIGEST, _REFERRER_ARTIFACT, len(first) + len(second) - 1
+        )
+    assert len(requests) == 2
+
+
+def test_referrers_bound_total_descriptors_before_deduplication(monkeypatch):
+    monkeypatch.setattr(registry_module, "MAX_REFERRER_DESCRIPTORS", 2, raising=False)
+    response = _referrer_page([{"artifactType": "other"}] * 2)
+    responses = [
+        _Response(response, headers={
+            "Link": f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; rel="next"'
+        }),
+        _Response(response),
+    ]
+    client, requests = _referrer_client(monkeypatch, responses)
+
+    with pytest.raises(RegistryRequestError, match="referrers"):
+        client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, 4096)
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_referrers_descriptor_limit_boundary(monkeypatch, extra):
+    entries = [{"artifactType": "other"}] * (
+        registry_module.MAX_REFERRER_DESCRIPTORS + int(extra)
+    )
+    body = _referrer_page(entries)
+    client, _ = _referrer_client(monkeypatch, [_Response(body)])
+
+    if extra:
+        with pytest.raises(RegistryRequestError, match="referrers"):
+            client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, len(body))
+    else:
+        index, _ = client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, len(body))
+        assert len(index["manifests"]) == registry_module.MAX_REFERRER_DESCRIPTORS
+
+
 def test_registry_url_construction():
     """Test URL construction for registry operations."""
     client=RegistryClient("ghcr.io","user/app")
@@ -364,7 +690,7 @@ def test_basic_credentials_exchange_for_bearer_token(monkeypatch, caplog):
         def read(self, size=-1):
             return self.body if size < 0 else self.body[:size]
 
-    def fake_urlopen(request, timeout=None):
+    def fake_urlopen(request, timeout=None, strict=False):
         authorization=request.get_header("Authorization")
         assert timeout == client.timeout
         requests.append((request.full_url, authorization))
@@ -423,7 +749,7 @@ def test_bearer_exchange_failure_is_explicit_without_exposing_credentials(
         password="private-password",
     )
 
-    def fake_urlopen(request, timeout):
+    def fake_urlopen(request, timeout, strict=False):
         if request.full_url.startswith(client.base_url):
             raise _http_error(
                 request.full_url,
@@ -460,7 +786,7 @@ def test_bearer_exchange_retries_retry_after(monkeypatch):
     token_attempts = []
     delays = []
 
-    def fake_urlopen(request, timeout):
+    def fake_urlopen(request, timeout, strict=False):
         if request.full_url.startswith(client.base_url):
             if request.get_header("Authorization").startswith("Basic "):
                 raise _http_error(
@@ -764,10 +1090,12 @@ def test_blob_response_redirect_never_forwards_auth(monkeypatch, insecure):
     host = "127.0.0.1:5000" if insecure else "registry.example"
     client = RegistryClient(host, "team/app", auth_token="secret", insecure=insecure)
     scheme = "http" if insecure else "https"
+    initial = []
     redirected = []
 
     class Opener:
         def open(self, request, timeout):
+            initial.append(request)
             return _Response(status=307, headers={"Location": f"{scheme}://storage.example/blob"})
 
     client._blob_opener = Opener()
@@ -776,6 +1104,7 @@ def test_blob_response_redirect_never_forwards_auth(monkeypatch, insecure):
         lambda request, timeout: redirected.append(request) or _Response(),
     )
     client._open_blob_response(f"{scheme}://{host}/v2/team/app/blobs/sha256:abc")
+    assert initial[0].get_header("Authorization") == "Bearer secret"
     assert len(redirected) == 1
     for header in ("Authorization", "Proxy-Authorization", "Cookie"):
         assert redirected[0].get_header(header) is None
@@ -848,7 +1177,7 @@ def test_upload_streams_and_appends_digest_to_location_query(
     source.write_bytes(content)
     requests = []
 
-    def fake_urlopen(request, timeout):
+    def fake_urlopen(request, timeout, strict=False):
         requests.append((request, timeout))
         uploaded = bytearray()
         while True:
@@ -890,7 +1219,7 @@ def test_upload_does_not_forward_registry_auth_to_external_location(
     )
     requests = []
 
-    def fake_urlopen(request, timeout):
+    def fake_urlopen(request, timeout, strict=False):
         requests.append(request)
         request.data.read()
         return _Response(status=201)
@@ -958,7 +1287,7 @@ def test_safe_control_requests_retry_with_timeout_and_clear_error(
     delays = []
     client = RegistryClient("registry.example", "team/app", timeout=2.5)
 
-    def fake_urlopen(request, timeout):
+    def fake_urlopen(request, timeout, strict=False):
         requests.append((request, timeout))
         raise TimeoutError("not included in public error")
 

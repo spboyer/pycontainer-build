@@ -33,6 +33,13 @@ configuration; see [image signing](image-signing.md#real-registry-tests).
 They do not run in the default suite or automatically in CI. A separately gated
 manual workflow dispatch can exercise Cosign keyless signing.
 
+The opt-in generic artifact test, `tests/test_artifact_integration.py`, pushes
+a subject and a referring OCI 1.1 artifact to the repository named in
+`PYCONTAINER_ARTIFACT_TEST_REPOSITORY`. It then pulls the referrer and lists
+referrers. If `oras` is installed, it also checks the result with ORAS. Hermetic
+coverage of the same flows, using a synthetic loopback registry, is in
+`tests/test_artifact.py`. See [OCI artifacts](oci-artifacts.md#real-registry-tests).
+
 Code pull requests and every main push check Linux and Windows on Python 3.11
 and 3.15. New runs cancel superseded runs of the tests workflow for the same PR
 or main ref, including their in-flight reusable runtime jobs. Manual runs and

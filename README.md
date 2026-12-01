@@ -49,9 +49,12 @@ python -m pip install --no-deps -e .
 # Using uv (faster)
 uv pip install --no-deps -e .
 
-# Or run directly from a verified commit with uvx
-uvx --from git+https://github.com/spboyer/pycontainer-build.git@d3ee7e0f5a1f342a42f9a43ad4efd335ec0497b7 pycontainer build --tag myapp:latest
+# Or run a pinned release with uvx (see docs/uv.md for all uv workflows)
+uvx --from git+https://github.com/spboyer/pycontainer-build@v0.4.0 pycontainer build --tag myapp:latest
 ```
+
+See [Run pycontainer-build with uv](docs/uv.md) for tool installs, project
+dev dependencies and CI.
 
 ### Build Your First Image
 
@@ -97,6 +100,19 @@ pycontainer build --tag test:latest --dry-run --verbose
 # Preview pruning old versions (dry run by default; --execute to delete)
 pycontainer registry prune ghcr.io/user/myapp --keep 5
 ```
+
+### Git-derived image tags
+
+Use an exact Git tag on the build context's HEAD as the primary image version:
+
+```bash
+pycontainer build --tag ghcr.io/me/app --tag-from-git --semver-tags --latest
+```
+
+Git is required only for this opt-in. Untagged commits fail unless
+`--git-fallback sha` is specified; dirty worktrees require `--allow-dirty`.
+See [multiple tags](docs/multiple-tags.md#git-derived-versions) for configuration
+and limitations.
 
 ### Output
 
@@ -211,6 +227,9 @@ offline preparation, error behavior and the opt-in acceptance test.
 - ✅ **Registry push support** — Push to GHCR, ACR, Docker Hub via Registry v2 API
 - **Experimental image signing** — Opt-in Cosign or Notation signing of a
   registry-published digest; see [signing prerequisites and status](docs/image-signing.md)
+- **Experimental generic OCI artifacts** — Python API for non-runnable OCI 1.1
+  artifacts with an optional subject and referrers discovery; see
+  [the artifact contract](docs/oci-artifacts.md)
 - ✅ **Blob existence checks** — Skip uploading layers that already exist
 - ✅ **Progress reporting** — Visual feedback during push operations
 - ✅ **Registry cleanup** — `registry delete` by digest with confirmation and
@@ -842,6 +861,22 @@ pycontainer build --tag app:v1 --base-image docker-archive:./python.tar:python:3
   even if their name claims to be an official Python image. These settings are
   not required when dependency staging is disabled.
 
+### Base image trust
+
+Registry signature verification is **opt-in**. Configure
+`[build.base_image_trust]` to require Cosign or the supported strict Notation
+subset for one exact repository. Verification is bound to the resolved digest
+before base-image config or layer downloads; a required policy rejects local
+OCI and Docker archives. A dry run validates the policy's shape but does not
+verify an image. The Notation subset supports single-signer COSE_Sign1 and
+flattened JWS. Signature discovery uses pycontainer's registry credentials;
+verifiers receive only an isolated local layout and never registry
+credentials. Unsupported signature forms fail closed. No hosted private
+registry or registry-hosted post-expiry signature has been exercised.
+
+See [Base image trust](docs/base-image-trust.md) for configuration, verifier
+and trust-material setup, limitations, and opt-in real-provider checks.
+
 **Context Selection**:
 - `--include PATH` — Include a context-root-relative file or directory; repeat to select multiple paths instead of automatic discovery
 - `--exclude PATH` — Exclude a context-root-relative path or glob; repeat to add exclusions
@@ -1246,8 +1281,21 @@ best-practice findings without a registry or container daemon. Use
 ```bash
 pycontainer validate image --output dist/image --format json
 pycontainer validate image --tag myapp:latest --platform linux/arm64
+pycontainer validate image --max-image-size-mb 500 --max-layer-size-mb 200
 pycontainer build --config pycontainer.toml --validate --push
 ```
+
+Each run reports the stored image size, largest layer and, during
+`build --validate`, base versus application/dependency contributions. These
+are stored blob sizes (base layers usually compressed, application layers
+uncompressed tar), not network transfer or cache reuse. Optional thresholds, set with
+the flags above or `max_image_size_mb` / `max_layer_size_mb` under
+`[build.validate]`, warn as PCB006 and PCB007 only when exceeded.
+CLI and TOML thresholds retain exact decimal precision; JSON reports them as
+decimal strings (or `null` when unset), not rounded floats. Excessive precision
+or magnitudes are rejected with exit 2; see the validation limits below.
+`BuildConfig` JSON snapshots retain decimal thresholds as exact strings too;
+an unoverridden TOML threshold must be a numeric literal, not a quoted string.
 
 Validation exits 0 below the requested severity threshold, 1 for findings at or
 above it, and 2 for usage, layout or integrity errors. Base-image provenance

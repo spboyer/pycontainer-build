@@ -32,6 +32,9 @@ daemon without discussing the trade-off first.
   digest shared with a retained tag, and never retry `DELETE`. Tests use the
   in-process fake registry in `tests/test_registry_cleanup.py`, never a real one.
 - `sbom.py`: Python package inventory and SPDX/CycloneDX generation.
+- `artifact.py`: non-runnable OCI 1.1 artifacts (empty config, one typed
+  payload, optional subject), layout/registry round trips and referrers
+  discovery; see `docs/oci-artifacts.md`.
 - `squash.py`, `layer_analysis.py`: opt-in builder-layer squashing with OCI
   whiteout/opaque semantics, and the `layer-analysis.json` report.
 - `scanning.py`: opt-in, fail-closed Grype gate and JSON/SARIF reports.
@@ -52,8 +55,11 @@ daemon without discussing the trade-off first.
 The layout is `dist/image/oci-layout`, `index.json`, `blobs/sha256/<digest>`,
 and `refs/tags/<tag>`, not a top-level `manifest.json`.
 `BuildConfig` accepts `context_dir`, not `context_path`.
-The working module invocation is `python -m pycontainer.cli`; the package
-currently has no `__main__.py`.
+Console scripts `pycontainer` and `pycontainer-build` (the uv-friendly alias)
+both call `pycontainer.cli:main`; `python -m pycontainer` and the Aspire-pinned
+`python -m pycontainer.cli` both work. uv usage is in `docs/uv.md` and
+`examples/uv-app`; `tests/test_uv_workflow.py` requires documented Git installs
+to pin a release tag or full commit SHA and PyPI pins to be exact `==X.Y.Z`.
 
 ## Cache behavior
 
@@ -153,6 +159,7 @@ dependencies. The excluded tests are:
 - `tests/test_oci_layout.py::test_tag_extraction`
 - `tests/test_signing_integration.py::test_real_provider_signs_and_independently_verifies` (eight provider/platform combinations)
 - `tests/test_signing_integration.py::test_real_provider_wrong_trust_fails_before_tags` (four Cosign mode/platform combinations)
+- `tests/test_artifact_integration.py::test_real_registry_artifact_round_trip_and_referrers` (set `PYCONTAINER_ARTIFACT_TEST_REPOSITORY`; optional ORAS check)
 
 The opt-in `keyless-signing` dispatch job in `.github/workflows/tests.yml` runs
 the Cosign keyless subset with the workflow's GitHub OIDC identity; it is gated
@@ -182,7 +189,9 @@ remain independent. Main benchmarks skip documentation/website-only changes.
 The separate website workflow is unchanged. See `docs/TESTING.md`.
 The test-job timeout is 10 minutes on Linux and 20 minutes on
 Windows, including setup and pre-commit tests. Distribution smoke checks build
-and install wheel/sdist artifacts in isolated virtual environments.
+and install wheel/sdist artifacts in isolated virtual environments, check both
+console scripts, and run `uv tool install` on the wheel when `uv` is on `PATH`
+(otherwise they print a SKIP line).
 `python benchmarks/run_build_benchmarks.py`
 records repeatable synthetic app-only and local full-build trends; its synthetic
 base excludes registry pull/push and container startup. Benchmark timing is not

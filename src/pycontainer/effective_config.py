@@ -144,7 +144,9 @@ def resolve_build_config(
     """
     table, file_config = None, {}
     if config_path is not None:
-        table, file_config = load_explicit_file_config(config_path)
+        table, file_config = load_explicit_file_config(
+            config_path, threshold_overrides=overrides.get("validate")
+        )
     cfg = resolve_settings(
         file_config, overrides, table, build_arg_overrides=build_arg_overrides,
         detect_base_image=config_path is None,
@@ -161,6 +163,11 @@ def resolve_settings(
     detect_base_image: bool = False,
 ) -> BuildConfig:
     """Validate already-loaded settings exactly as resolve_build_config does after loading."""
+    if "allow_dirty" in file_config:
+        raise ConfigValidationError(
+            [f"{table or BUILD_TABLE}.allow_dirty is not supported; pass --allow-dirty explicitly."],
+            [],
+        )
     merged = merge_configs(file_config, overrides)
     origin = lambda field: _origin(field, overrides, table, file_config)
     declarations = merged.get("build_args") or {}
