@@ -575,6 +575,7 @@ class ImageBuilder:
         self._base_image_tag_verified=False
         self._local_base_snapshot=None
         self._app_layer=None
+        self._generated_cache_files=[]
         self._base_config_blobs.clear()
         self._layer_reports=[]
         if self.config.root_extras:
@@ -691,6 +692,7 @@ class ImageBuilder:
             generated.extend((self.cache.index_file, self.cache.lock_file))
             if self._app_layer:
                 generated.append(self.cache.blobs_dir / _digest_filename(self._app_layer.digest))
+            generated.extend(self._generated_cache_files)
         self.config.validate_git_worktree(generated)
 
     def _write_image_index(self, layers_dir: Path, images: List["PlatformImage"]) -> Tuple[str, int]:
@@ -1852,12 +1854,15 @@ class ImageBuilder:
             self._print("Dependency layer not cached: staged package metadata is not strictly readable.")
             return
         # The layer is indexed first; a hit requires the inventory, so interruption here is a miss.
-        self.cache.store_entry(cache_key.layer, digest, layer_path, list(cache_key.source_files))
-        self.cache.store_bytes(
-            cache_key.inventory,
-            encode_inventory(digest, packages),
-            list(cache_key.source_files),
-        )
+        stored = [
+            self.cache.store_entry(cache_key.layer, digest, layer_path, list(cache_key.source_files)),
+            self.cache.store_bytes(
+                cache_key.inventory,
+                encode_inventory(digest, packages),
+                list(cache_key.source_files),
+            ),
+        ]
+        self._generated_cache_files.extend(path for path in stored if path is not None)
 
     def _publish_cached_layer(self, layers_dir, digest, cache_path, label):
         final=layers_dir/digest.split(":",1)[1]

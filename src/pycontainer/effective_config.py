@@ -161,6 +161,11 @@ def resolve_settings(
     detect_base_image: bool = False,
 ) -> BuildConfig:
     """Validate already-loaded settings exactly as resolve_build_config does after loading."""
+    if "allow_dirty" in file_config:
+        raise ConfigValidationError(
+            [f"{table or BUILD_TABLE}.allow_dirty is not supported; pass --allow-dirty explicitly."],
+            [],
+        )
     merged = merge_configs(file_config, overrides)
     origin = lambda field: _origin(field, overrides, table, file_config)
     declarations = merged.get("build_args") or {}

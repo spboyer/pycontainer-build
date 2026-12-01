@@ -11,6 +11,7 @@ from pycontainer import cli, tags as tags_module
 from pycontainer.builder import ImageBuilder
 from pycontainer.config import BuildConfig
 from pycontainer.config_loader import config_from_file
+from pycontainer.effective_config import resolve_build_config
 from pycontainer.history import BuildHistory
 
 
@@ -418,6 +419,9 @@ def test_config_file_cannot_silently_allow_dirty_worktrees(release_repo, tmp_pat
     with pytest.raises(ValueError, match="--allow-dirty") as error:
         config_from_file(config_path)
     assert f"[{table}].allow_dirty" in str(error.value)
+    with pytest.raises(ValueError, match="--allow-dirty") as error:
+        resolve_build_config(config_path, {})
+    assert f"[{table}].allow_dirty" in str(error.value)
 
 
 def test_cli_git_tag_options_render_the_effective_build_plan(release_repo, monkeypatch, capsys):
@@ -586,6 +590,32 @@ def test_generated_output_and_cache_do_not_make_a_clean_build_fail(
         builder, "_pull_base_image", lambda layers_dir, os_name, arch: ([], None)
     )
     assert builder.build() == config.tag
+
+
+def test_dependency_cache_files_do_not_make_a_clean_build_fail(release_repo, monkeypatch):
+    from types import SimpleNamespace
+
+    import pycontainer.builder as builder_module
+
+    config = _config(
+        release_repo,
+        output_dir=str(release_repo / "generated" / "image"),
+        cache_dir=str(release_repo / "generated-cache"),
+    )
+    builder = ImageBuilder(config)
+    builder._app_layer = None
+    builder._base_config_blobs.clear()
+    builder._generated_cache_files = []
+    layer = release_repo / "generated" / "deps.tar"
+    layer.parent.mkdir(parents=True, exist_ok=True)
+    layer.write_bytes(b"dependency layer")
+    digest = "sha256:" + hashlib.sha256(layer.read_bytes()).hexdigest()
+    monkeypatch.setattr(builder_module, "staged_packages", lambda *args, **kwargs: [])
+    key = SimpleNamespace(layer="deps", inventory="inventory", source_files=())
+    builder._store_dependency_layer(key, digest, layer, release_repo / "site-packages")
+    layer.unlink()
+
+    builder._validate_git_worktree(release_repo / "generated" / "image" / "blobs" / "sha256", [])
 
 
 def test_pulled_base_config_blob_does_not_make_build_dirty(release_repo, monkeypatch):
