@@ -196,7 +196,9 @@ def resolve_settings(
     try:
         cfg = BuildConfig(**merged)
     except ValueError as exc:
-        errors = _constructor_errors(expanded, origin) or [str(exc)]
+        errors = _constructor_errors(expanded, origin)
+        if not any(error.endswith(str(exc)) for error in errors):
+            errors.append(str(exc))
         for field in ("include_paths", "exclude_paths"):
             for value in expanded.get(field) or []:
                 try:
