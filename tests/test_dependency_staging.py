@@ -114,7 +114,11 @@ def _builder(tmp_path, monkeypatch, *, context, **options):
     )
 
 
-def test_staging_rejects_tag_without_recorded_pull_provenance(tmp_path, monkeypatch):
+@pytest.mark.parametrize("arch, variant", [("amd64", None), ("arm", "v7")])
+@pytest.mark.parametrize("implementation", [False, True])
+def test_staging_rejects_tag_without_recorded_pull_provenance(
+    tmp_path, monkeypatch, arch, variant, implementation
+):
     context = tmp_path / "context"
     context.mkdir()
     (context / "requirements.txt").write_text("fixture-dep==1.0\n")
@@ -124,12 +128,18 @@ def test_staging_rejects_tag_without_recorded_pull_provenance(tmp_path, monkeypa
     layers.mkdir()
     base_config = {
         "os": "linux",
-        "architecture": "amd64",
-        "config": {"Env": ["PYTHON_VERSION=3.11.8"]},
+        "architecture": arch,
+        **({"variant": variant} if variant else {}),
+        "config": {"Env": [
+            "PYTHON_VERSION=3.11.8",
+            *(["PYTHON_IMPLEMENTATION=CPython"] if implementation else []),
+        ]},
     }
 
     with pytest.raises(ValueError, match="unverified or custom base image"):
-        builder._create_deps_layer(layers, base_config=base_config)
+        builder._create_deps_layer(
+            layers, base_config=base_config, os_name="linux", arch=arch, variant=variant
+        )
 
 
 @pytest.mark.parametrize("signal", [
@@ -180,8 +190,9 @@ def test_conda_with_selected_pip_requirements_warns_and_never_stages_host_env(
     )
     installed = []
 
-    def install(path, destination, *args, base_image_tag_verified):
+    def install(path, destination, *args, base_image_tag_verified, variant=None):
         assert base_image_tag_verified is False
+        assert variant is None
         installed.append(path)
         destination.mkdir(parents=True)
         (destination / "pip_dep.py").write_text("value = 1\n")
@@ -321,7 +332,7 @@ def test_conda_prefix_cannot_be_staged_when_signal_is_excluded(tmp_path, monkeyp
         tmp_path / "run", monkeypatch, context=tmp_path, include_deps=True,
         exclude_paths=[".venv/conda-meta"],
     )
-    with pytest.raises(FileNotFoundError, match="no supported virtualenv"):
+    with pytest.raises(FileNotFoundError, match="no supported .*virtualenv"):
         builder._create_deps_layer(tmp_path / "layers", base_config=BASE_CONFIG)
 
 
@@ -456,7 +467,7 @@ def test_linked_conda_virtualenv_warns_and_installs_export(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("selected", ["src", "src/nested/environment.yml"])
 @pytest.mark.parametrize("dry_run", [False, True])
-def test_selected_linked_source_conda_descriptor_is_detected(
+def test_selected_linked_source_is_rejected_before_pull(
     tmp_path, monkeypatch, selected, dry_run,
 ):
     context = tmp_path / "context"
@@ -465,40 +476,40 @@ def test_selected_linked_source_conda_descriptor_is_detected(
     (source / "nested").mkdir(parents=True)
     (source / "nested" / "environment.yml").write_text("invalid YAML")
     _symlink_or_skip(context / "src", source, directory=True)
-    builder = _builder(
-        tmp_path / "run", monkeypatch, context=context, include_deps=True,
-        include_paths=[selected], dry_run=dry_run,
-    )
-    monkeypatch.setattr(builder, "_pull_base_image", lambda *args: pytest.fail("base pull"))
+    monkeypatch.setattr(ImageBuilder, "_pull_base_image", lambda *args: pytest.fail("base pull"))
 
-    with pytest.raises(ValueError, match="Conda staging is unsupported.*pip freeze"):
-        builder.build()
+    with pytest.raises(ValueError, match="directory links are never followed"):
+        _builder(
+            tmp_path / "run", monkeypatch, context=context, include_deps=True,
+            include_paths=[selected], dry_run=dry_run,
+        ).build()
 
 
-def test_selected_linked_source_detection_respects_excludes(tmp_path, monkeypatch, caplog):
+def test_excluded_linked_source_is_not_followed(tmp_path, monkeypatch, caplog):
     context = tmp_path / "context"
     context.mkdir()
+    (context / "app.py").write_text("print('app')\n")
     source = tmp_path / "linked-source"
     (source / "nested").mkdir(parents=True)
     (source / "nested" / "environment.yml").write_text("invalid YAML")
     _symlink_or_skip(context / "src", source, directory=True)
     builder = _builder(
         tmp_path / "run", monkeypatch, context=context, include_deps=True,
-        include_paths=["src"], exclude_paths=["src/nested"], dry_run=True,
+        include_paths=["src", "app.py"], exclude_paths=["src"], dry_run=True,
     )
 
     assert builder.build() == builder.config.tag
     assert not [record for record in caplog.records if "Conda" in record.message]
 
 
-def test_selected_linked_source_prefers_pip_requirements(tmp_path, monkeypatch, caplog):
+def test_selected_source_conda_descriptor_prefers_pip_requirements(
+    tmp_path, monkeypatch, caplog,
+):
     context = tmp_path / "context"
-    context.mkdir()
-    source = tmp_path / "linked-source"
+    source = context / "src"
     (source / "nested").mkdir(parents=True)
     (source / "nested" / "environment.yml").write_text("invalid YAML")
     (source / "app.py").write_text("print('app')\n")
-    _symlink_or_skip(context / "src", source, directory=True)
     venv = context / ".venv" / "Lib" / "site-packages"
     venv.mkdir(parents=True)
     (venv / "venv_dep.py").write_text("value = 1\n")
@@ -510,8 +521,9 @@ def test_selected_linked_source_prefers_pip_requirements(tmp_path, monkeypatch, 
     )
     installed = []
 
-    def install(path, destination, *args, base_image_tag_verified):
+    def install(path, destination, *args, base_image_tag_verified, variant=None):
         assert base_image_tag_verified is False
+        assert variant is None
         installed.append(path)
         destination.mkdir(parents=True)
         (destination / "pip_dep.py").write_text("value = 1\n")
@@ -610,7 +622,7 @@ def test_requirements_alias_to_conda_descriptor_is_rejected(
 ):
     descriptor = tmp_path / signal
     descriptor.write_text("numpy\n")
-    _symlink_or_skip(tmp_path / "requirements.txt", descriptor)
+    _symlink_or_skip(tmp_path / "requirements.txt", Path(signal))
     builder = _builder(
         tmp_path / "run", monkeypatch, context=tmp_path, include_deps=True,
         exclude_paths=[signal] if exclude_target else [], dry_run=True,
@@ -649,7 +661,10 @@ def test_conda_rejects_requirements_symlink_outside_context(tmp_path, monkeypatc
     outside = tmp_path / "export.txt"
     outside.write_text("")
     _symlink_or_skip(context / "requirements.txt", outside)
-    builder = _builder(tmp_path, monkeypatch, context=context, include_deps=True)
+    builder = _builder(
+        tmp_path, monkeypatch, context=context, include_deps=True,
+        exclude_paths=["requirements.txt"],
+    )
     with pytest.raises(ValueError, match="stay inside the build context"):
         builder.build()
 
@@ -665,8 +680,9 @@ def test_staged_package_metadata_errors_are_explicit_for_sbom(tmp_path):
 
 
 @pytest.mark.parametrize("function", ["main", "ma\u00efn"])
+@pytest.mark.parametrize("squash", [False, True])
 def test_requirements_install_stages_importable_target_wheel_and_sbom(
-    tmp_path, monkeypatch, function
+    tmp_path, monkeypatch, function, squash
 ):
     context = tmp_path / "context"
     context.mkdir()
@@ -682,6 +698,7 @@ def test_requirements_install_stages_importable_target_wheel_and_sbom(
         include_deps=True,
         generate_sbom=True,
         entrypoint=["fixture-dep"],
+        squash=squash,
     )
 
     builder.build()
@@ -736,6 +753,7 @@ def test_requirements_install_stages_importable_target_wheel_and_sbom(
         include_deps=True,
         generate_sbom=True,
         entrypoint=["fixture-dep"],
+        squash=squash,
     )
     repeated.build()
     assert dependency_layer.digest == repeated.layers[0].digest
@@ -1464,7 +1482,7 @@ def test_aspire_and_default_cli_stage_using_verified_base_layer_libc(
 
     monkeypatch.setattr(
         "pycontainer.builder.get_registry_auth",
-        lambda registry: SimpleNamespace(bearer_token=None, username=None, password=None),
+        lambda registry, **kwargs: SimpleNamespace(bearer_token=None, username=None, password=None),
     )
     monkeypatch.setattr(RegistryClient, "_make_request", manifest_response)
     monkeypatch.setattr(RegistryClient, "_open_blob_response", blob_response)
@@ -1991,9 +2009,7 @@ def test_codename_tag_keeps_dependency_layer_digest_for_same_wheel(
         builder._base_image_tag_verified = True
         layers = tmp_path / "layers" / base_image.replace(":", "_")
         layers.mkdir(parents=True)
-        config = UNPROVEN_BASE_CONFIG
-        if base_image == "python:3.11-slim":
-            config = {**BASE_CONFIG, **_libc_config("PYTHON_LIBC=glibc-2.17")}
+        config = BASE_CONFIG if base_image == "python:3.11-slim" else UNPROVEN_BASE_CONFIG
         digests.append(builder._create_deps_layer(layers, base_config=config).digest)
     assert digests[0] == digests[1]
 
@@ -2142,21 +2158,44 @@ def test_include_deps_without_dependency_source_fails_explicitly(tmp_path, monke
     context.mkdir()
     builder = _builder(tmp_path, monkeypatch, context=context, include_deps=True)
 
-    with pytest.raises(FileNotFoundError, match="no supported virtualenv"):
+    with pytest.raises(FileNotFoundError, match="no supported lockfile, virtualenv"):
         builder._create_deps_layer(tmp_path / "layers", base_config=BASE_CONFIG)
 
-def _write_named_wheel(wheelhouse: Path, name: str, requires=(), extras=()) -> None:
+ARM_V7_CONFIG = {**BASE_CONFIG, "architecture": "arm", "variant": "v7"}
+
+
+def _arm_v7_builder(tmp_path, monkeypatch, context):
+    monkeypatch.setattr(
+        ImageBuilder,
+        "_pull_base_image",
+        lambda self, layers_dir, os_name, arch: ([], ARM_V7_CONFIG),
+    )
+    return ImageBuilder(
+        BuildConfig(
+            context_dir=str(context),
+            output_dir=str(tmp_path / "output"),
+            use_cache=False,
+            include_deps=True,
+            platform="linux/arm/v7",
+        )
+    )
+
+
+def _write_named_wheel(wheelhouse: Path, name: str, requires=(), extras=(), requires_python=None,
+                       tag="py3-none-any") -> None:
     wheelhouse.mkdir(parents=True, exist_ok=True)
     module = name.replace("-", "_")
     dist_info = f"{module}-1.0.dist-info"
     metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n"
+    if requires_python:
+        metadata += f"Requires-Python: {requires_python}\n"
     metadata += "".join(f"Provides-Extra: {extra}\n" for extra in extras)
     metadata += "".join(f"Requires-Dist: {requirement}\n" for requirement in requires)
     files = {
         f"{module}/__init__.py": b"",
         f"{dist_info}/METADATA": (metadata + "\n").encode(),
         f"{dist_info}/WHEEL": (
-            "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+            f"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: {tag}\n"
         ).encode(),
     }
     record = io.StringIO()
@@ -2166,9 +2205,85 @@ def _write_named_wheel(wheelhouse: Path, name: str, requires=(), extras=()) -> N
         writer.writerow((path, f"sha256={digest.rstrip('=')}", len(content)))
     writer.writerow((f"{dist_info}/RECORD", "", ""))
     files[f"{dist_info}/RECORD"] = record.getvalue().encode()
-    with zipfile.ZipFile(wheelhouse / f"{module}-1.0-py3-none-any.whl", "w") as wheel:
+    with zipfile.ZipFile(wheelhouse / f"{module}-1.0-{tag}.whl", "w") as wheel:
         for path, content in files.items():
             wheel.writestr(path, content)
+
+
+@pytest.mark.parametrize(("image", "version"), [
+    ("python:3.11-slim", "3.12.4"),
+    ("python:3.11.8-slim", "3.11.9"),
+])
+def test_verified_python_tag_rejects_conflicting_python_version(image, version):
+    base_config = {"config": {"Env": [f"PYTHON_VERSION={version}"]}}
+    with pytest.raises(ValueError, match="conflicts.*PYTHON_VERSION"):
+        target_python_version(image, base_config, base_image_tag_verified=True)
+
+
+def test_unverified_python_tag_does_not_override_python_version():
+    base_config = {"config": {"Env": ["PYTHON_IMPLEMENTATION=CPython", "PYTHON_VERSION=3.12.4"]}}
+    assert target_python_version(
+        "python:3.11-slim@sha256:" + "a" * 64, base_config, base_image_tag_verified=True
+    ) == "3.12"
+
+
+def test_locked_pip_ignores_pythonpath_shadowing(tmp_path, monkeypatch):
+    context = tmp_path / "context"
+    wheelhouse = context / "wheelhouse"
+    _write_named_wheel(wheelhouse, "marker-root")
+    wheel = wheelhouse / "marker_root-1.0-py3-none-any.whl"
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    requirements = context / "requirements.txt"
+    requirements.write_text(
+        "--no-index\n--find-links ./wheelhouse\n"
+        f"marker-root==1.0 --hash=sha256:{digest}\n", encoding="utf-8"
+    )
+    poison = tmp_path / "pythonpath"
+    poison.mkdir()
+    (poison / "pip.py").write_text("raise RuntimeError('shadowed pip')\n", encoding="utf-8")
+    marker = tmp_path / "sitecustomize-ran"
+    (poison / "sitecustomize.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).touch()\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(poison))
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    monkeypatch.setenv("PIP_FIND_LINKS", str(wheelhouse))
+
+    install_requirements(
+        requirements, tmp_path / "stage" / "site-packages", context, "linux", "amd64",
+        "3.11", "python:3.11-slim-bookworm", BASE_CONFIG, locked=True, base_image_tag_verified=True,
+    )
+
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("source", ["environment", "config"])
+def test_locked_pip_cannot_ignore_target_requires_python(tmp_path, monkeypatch, source):
+    context = tmp_path / "context"
+    wheelhouse = context / "wheelhouse"
+    _write_named_wheel(wheelhouse, "marker-root", requires_python=">=3.12")
+    wheel = wheelhouse / "marker_root-1.0-py3-none-any.whl"
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    requirements = context / "requirements.txt"
+    requirements.write_text(
+        "--no-index\n--find-links ./wheelhouse\n"
+        f"marker-root==1.0 --hash=sha256:{digest}\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    monkeypatch.setenv("PIP_FIND_LINKS", str(wheelhouse))
+    if source == "environment":
+        monkeypatch.setenv("PIP_IGNORE_REQUIRES_PYTHON", "1")
+    else:
+        monkeypatch.delenv("PIP_IGNORE_REQUIRES_PYTHON", raising=False)
+        config = tmp_path / "pip.conf"
+        config.write_text("[install]\nignore-requires-python = true\n", encoding="utf-8")
+        monkeypatch.setenv("PIP_CONFIG_FILE", str(config))
+
+    with pytest.raises(RuntimeError, match="Target dependency installation failed"):
+        install_requirements(
+            requirements, tmp_path / "stage" / "site-packages", context, "linux", "amd64",
+            "3.11", "python:3.11-slim-bookworm", BASE_CONFIG, locked=True, base_image_tag_verified=True,
+        )
 
 
 def _install_marker_fixture(
@@ -2189,6 +2304,7 @@ def _install_marker_fixture(
         python_version,
         f"python:{python_version}-slim",
         {"config": {"Env": [f"PYTHON_VERSION={full_version}", f"PYTHON_LIBC={libc}"]}},
+        variant="v7" if arch == "arm" else None,
         base_image_tag_verified=True,
     )
     return {name for name, _ in staged_packages(destination)}
@@ -2199,21 +2315,24 @@ def _install_marker_fixture(
     [
         ("amd64", {"marker-amd", "marker-root-amd"}),
         ("arm64", {"marker-arm", "marker-feat", "marker-root-arm"}),
+        ("arm", {"marker-armv7", "marker-root-armv7"}),
     ],
 )
 def test_requirements_install_evaluates_root_and_transitive_markers_for_target(
     tmp_path, arch, expected
 ):
     wheelhouse = tmp_path / "context" / "wheelhouse"
-    # A context-local pip must not replace the builder's pip.
+    # Context-local modules must not replace the installer's imports.
     (tmp_path / "context").mkdir()
     (tmp_path / "context" / "pip.py").write_text("raise SystemExit('shadowed pip')\n")
+    (tmp_path / "context" / "json.py").write_text("raise SystemExit('shadowed json')\n")
     _write_named_wheel(
         wheelhouse,
         "marker-root",
         requires=[
             "marker-plain",
             'marker-arm; platform_machine == "aarch64"',
+            'marker-armv7; platform_machine == "armv7l"',
             'marker-amd; platform_machine == "x86_64"',
             'marker-win; sys_platform == "win32"',
             'marker-oldpy; python_version < "3.10"',
@@ -2225,6 +2344,7 @@ def test_requirements_install_evaluates_root_and_transitive_markers_for_target(
     for name in (
         "marker-plain", "marker-arm", "marker-amd", "marker-win", "marker-oldpy",
         "marker-linux", "marker-feat", "marker-root-arm", "marker-root-amd",
+        "marker-armv7", "marker-root-armv7",
     ):
         _write_named_wheel(wheelhouse, name)
 
@@ -2234,6 +2354,7 @@ def test_requirements_install_evaluates_root_and_transitive_markers_for_target(
             "marker-root[feat]",
             'marker-root-arm; platform_machine == "aarch64"',
             'marker-root-amd; platform_machine == "x86_64"',
+            'marker-root-armv7; platform_machine == "armv7l"',
         ],
         arch,
         "3.9",
@@ -2330,6 +2451,7 @@ def _multi_platform_marker_builder(tmp_path, monkeypatch, context):
         config = {
             **BASE_CONFIG,
             "architecture": arch,
+            **({"variant": "v7"} if arch == "arm" else {}),
             "config": {
                 **BASE_CONFIG["config"],
                 "Env": [
@@ -2348,11 +2470,125 @@ def _multi_platform_marker_builder(tmp_path, monkeypatch, context):
             base_image="example.invalid/custom:latest",
             context_dir=str(context),
             output_dir=str(tmp_path / "output"),
-            platform="linux/amd64,linux/arm64",
+            platform="linux/amd64,linux/arm64,linux/arm/v7",
             include_deps=True,
             use_cache=False,
         )
     )
+
+
+def test_arm_v7_maps_to_armv7l_wheel_tags_and_requires_variant():
+    verified = {"base_image_tag_verified": True, "variant": "v7"}
+    glibc = target_wheel_platforms(
+        "linux", "arm", "python:3.11-slim-bookworm", None, **verified
+    )
+    assert glibc[0] == "manylinux_2_31_armv7l"
+    assert glibc[-2:] == ["manylinux_2_17_armv7l", "manylinux2014_armv7l"]
+    assert target_wheel_platforms(
+        "linux", "arm", "python:3.11-alpine3.20", None, **verified
+    ) == ["musllinux_1_2_armv7l", "musllinux_1_1_armv7l"]
+    custom_config = {"config": {"Env": ["PYTHON_LIBC=glibc-2.17"]}}
+    options = _target_options(
+        "linux", "arm", "3.11", "example/python:custom", custom_config, variant="v7"
+    )
+    assert options[:4] == [
+        "--platform", "manylinux_2_17_armv7l", "--platform", "manylinux2014_armv7l"
+    ]
+    assert "--only-binary=:all:" in options
+    for variant, target in ((None, "linux/arm;"), ("v6", "linux/arm/v6;")):
+        with pytest.raises(ValueError, match=target):
+            _target_options(
+                "linux", "arm", "3.11", base_image_tag_verified=True, variant=variant
+            )
+        with pytest.raises(ValueError, match=target):
+            target_libc_config(
+                "linux", "arm", "python:3.11-slim", None, [],
+                base_image_tag_verified=True, variant=variant,
+            )
+
+
+def test_arm_v7_verified_tag_inspects_libc_from_base_layers(tmp_path):
+    layer = _base_metadata_layer(
+        tmp_path, [("var/lib/dpkg/status", _dpkg_libc("2.28-1", "armhf"))]
+    )
+    config = target_libc_config(
+        "linux", "arm", "python:3.11-slim", UNPROVEN_BASE_CONFIG, [layer],
+        base_image_tag_verified=True, variant="v7",
+    )
+    tags = target_wheel_platforms(
+        "linux", "arm", "python:3.11-slim", config,
+        base_image_tag_verified=True, variant="v7",
+    )
+    assert tags[0] == "manylinux_2_28_armv7l"
+    assert tags[-1] == "manylinux2014_armv7l"
+
+
+def test_arm_v7_verified_alpine_tag_inspects_apk_libc(tmp_path):
+    layer = _base_metadata_layer(
+        tmp_path, [("lib/apk/db/installed", b"P:musl\nV:1.2.5-r0\nA:armv7\n")]
+    )
+    config = target_libc_config(
+        "linux", "arm", "python:3.11-alpine", UNPROVEN_BASE_CONFIG, [layer],
+        base_image_tag_verified=True, variant="v7",
+    )
+    assert target_wheel_platforms(
+        "linux", "arm", "python:3.11-alpine", config,
+        base_image_tag_verified=True, variant="v7",
+    ) == ["musllinux_1_2_armv7l", "musllinux_1_1_armv7l"]
+
+
+def test_arm_v7_requirements_stage_only_armv7l_wheels(tmp_path, monkeypatch):
+    context = tmp_path / "context"
+    context.mkdir()
+    (context / "app.py").write_text("print('app')\n")
+    _write_wheel(
+        context / "wheelhouse",
+        tag="cp311-cp311-manylinux2014_armv7l",
+    )
+    (context / "requirements.txt").write_text(
+        "--no-index\n--find-links ./wheelhouse\nfixture-dep==1.0\n"
+    )
+    builder = _arm_v7_builder(tmp_path, monkeypatch, context)
+    (tmp_path / "layers").mkdir()
+
+    layer = builder._create_deps_layer(
+        tmp_path / "layers", base_config=ARM_V7_CONFIG, os_name="linux", arch="arm", variant="v7"
+    )
+
+    with tarfile.open(layer.tar_path) as archive:
+        assert "app/.python/site-packages/fixture_dep/__init__.py" in archive.getnames()
+
+
+def test_arm_v7_missing_wheel_fails_without_source_fallback(tmp_path, monkeypatch):
+    context = tmp_path / "context"
+    context.mkdir()
+    (context / "app.py").write_text("print('app')\n")
+    _write_wheel(context / "wheelhouse", tag="cp311-cp311-manylinux2014_x86_64")
+    (context / "requirements.txt").write_text(
+        "--no-index\n--find-links ./wheelhouse\nfixture-dep==1.0\n"
+    )
+    builder = _arm_v7_builder(tmp_path, monkeypatch, context)
+
+    with pytest.raises(RuntimeError, match=r"linux/arm/v7.*never used as a fallback.*armv7l"):
+        builder._create_deps_layer(
+            tmp_path / "layers", base_config=ARM_V7_CONFIG, os_name="linux", arch="arm", variant="v7"
+        )
+
+
+def test_dependency_layer_rejects_conflicting_base_config_variant(tmp_path, monkeypatch):
+    context = tmp_path / "context"
+    context.mkdir()
+    (context / "requirements.txt").write_text("fixture-dep==1.0\n")
+    builder = _arm_v7_builder(tmp_path, monkeypatch, context)
+
+    with pytest.raises(ValueError, match="does not match the requested target linux/arm/v7"):
+        builder._create_deps_layer(
+            tmp_path / "layers",
+            base_config={**ARM_V7_CONFIG, "variant": "v6"},
+            os_name="linux",
+            arch="arm",
+            variant="v7",
+        )
 
 
 def test_multi_platform_build_resolves_markers_for_each_base_config(tmp_path, monkeypatch):
@@ -2364,12 +2600,13 @@ def test_multi_platform_build_resolves_markers_for_each_base_config(tmp_path, mo
         requires=[
             'transitive-amd; platform_machine == "x86_64"',
             'transitive-arm; platform_machine == "aarch64"',
+            'transitive-armv7; platform_machine == "armv7l"',
             'new-patch; python_full_version >= "3.11.9"',
         ],
     )
     for name in (
-        "transitive-amd", "transitive-arm", "new-patch", "root-amd", "root-arm",
-        "injected-dep",
+        "transitive-amd", "transitive-arm", "transitive-armv7",
+        "new-patch", "root-amd", "root-arm", "root-armv7", "injected-dep",
     ):
         _write_named_wheel(wheelhouse, name)
     injected_requirements = tmp_path / "host-requirements.txt"
@@ -2380,6 +2617,7 @@ def test_multi_platform_build_resolves_markers_for_each_base_config(tmp_path, mo
         "marker-root\n"
         'root-amd; platform_machine == "x86_64"\n'
         'root-arm; platform_machine == "aarch64"\n'
+        'root-armv7; platform_machine == "armv7l"\n'
     )
     (context / "app.py").write_text("print('hello')\n")
     builder = _multi_platform_marker_builder(tmp_path, monkeypatch, context)
@@ -2389,6 +2627,7 @@ def test_multi_platform_build_resolves_markers_for_each_base_config(tmp_path, mo
     expected = {
         "amd64": {"marker_root", "transitive_amd", "root_amd"},
         "arm64": {"marker_root", "transitive_arm", "root_arm", "new_patch"},
+        "arm": {"marker_root", "transitive_armv7", "root_armv7", "new_patch"},
     }
     for image in builder.platform_images:
         with tarfile.open(image.layers[0].tar_path) as layer:
@@ -2704,6 +2943,27 @@ def test_virtualenv_transitive_markers_are_verified_for_each_target(tmp_path, mo
 
     _write_base_venv(context, {"venv-arm-helper": []})
     assert _stage_base_venv(tmp_path, monkeypatch, context, "arm64") is not None
+
+
+def test_arm_v7_virtualenv_checks_target_markers(tmp_path, monkeypatch):
+    context = tmp_path / "context"
+    _write_base_venv(
+        context,
+        {"venv-root": ['Requires-Dist: venv-armv7-helper; platform_machine == "armv7l"']},
+    )
+    builder = _arm_v7_builder(tmp_path, monkeypatch, context)
+    layers = tmp_path / "layers"
+    layers.mkdir()
+
+    with pytest.raises(ValueError, match="linux/arm/v7.*venv-armv7-helper"):
+        builder._create_deps_layer(
+            layers, base_config=ARM_V7_CONFIG, os_name="linux", arch="arm", variant="v7"
+        )
+
+    _write_base_venv(context, {"venv-armv7-helper": []})
+    assert builder._create_deps_layer(
+        layers, base_config=ARM_V7_CONFIG, os_name="linux", arch="arm", variant="v7"
+    ) is not None
 
 
 def test_virtualenv_root_markers_are_verified_for_the_target(tmp_path, monkeypatch):
@@ -3130,7 +3390,7 @@ def test_virtualenv_optional_roots_fail_only_when_selection_is_unknown(tmp_path,
         '[project.optional-dependencies]\n'
         'speed = ["not-installed", "venv-linux; sys_platform == \'linux\'"]\n'
     )
-    # Every plausible host would have installed not-installed, so speed was not selected.
+    # Any venv host would have installed not-installed, so speed was not selected.
     assert _stage_base_venv(tmp_path, monkeypatch, context) is not None
 
     pyproject.write_text(
@@ -3227,6 +3487,110 @@ def test_virtualenv_posix_layout_rules_out_extras_that_skip_windows(
 
     if fails:
         with pytest.raises(ValueError, match=r"extra \[uvloop\] of venv-root"):
+            _stage_base_venv(tmp_path, monkeypatch, context)
+    else:
+        assert _stage_base_venv(tmp_path, monkeypatch, context) is not None
+
+_POSIX_VENV = {"pyvenv": "version = 3.11.7\nhome = /usr/bin\n", "lib": ("lib", "python3.11")}
+_WINDOWS_VENV = {"pyvenv": "version = 3.11.7\nhome = C:\\Python311\n", "lib": ("Lib",)}
+_UNPROVEN_SPEED = "Cannot determine whether extra [speed] of venv-root"
+
+
+@pytest.mark.parametrize("layout", [_POSIX_VENV, _WINDOWS_VENV], ids=["posix", "windows"])
+@pytest.mark.parametrize(
+    ("marker", "root", "error"),
+    [
+        # An armv7l creator could have selected [speed] without installing venv-fast (#142).
+        ('extra == "speed" and platform_machine != "armv7l"', "", _UNPROVEN_SPEED),
+        ('extra == "speed" and platform_machine != "riscv64"', "", _UNPROVEN_SPEED),
+        ('extra == "speed" and sys_platform != "freebsd14"', "", _UNPROVEN_SPEED),
+        # Inactive on the amd64 target, so its absence never matters.
+        ('extra == "speed" and platform_machine == "armv7l"', "", None),
+        ('extra == "speed"', "", None),
+        ('extra == "speed" and platform_machine == "x" or extra == "speed"', "", None),
+        (
+            'extra == "speed" and platform_machine != "armv7l"',
+            "venv-root[speed]\n",
+            "venv-root 1.0 [speed] requires 'venv-fast",
+        ),
+        ('extra == "speed"', "venv-root[speed]\n", "venv-root 1.0 [speed] requires 'venv-fast"),
+    ],
+)
+def test_virtualenv_extras_are_not_ruled_out_for_unknown_creator_hosts(
+    tmp_path, monkeypatch, layout, marker, root, error
+):
+    context = tmp_path / "context"
+    _write_base_venv(
+        context,
+        {"venv-root": ["Provides-Extra: speed", f"Requires-Dist: venv-fast; {marker}"]},
+        **layout,
+    )
+    (context / "requirements.txt").write_text(root)
+
+    if error is None:
+        assert _stage_base_venv(tmp_path, monkeypatch, context) is not None
+    else:
+        with pytest.raises(ValueError, match=re.escape(error)):
+            _stage_base_venv(tmp_path, monkeypatch, context)
+
+
+@pytest.mark.parametrize(
+    "table",
+    ['[project]\nname = "app"\n[project.optional-dependencies]\n', "[dependency-groups]\n"],
+    ids=["optional", "group"],
+)
+@pytest.mark.parametrize(
+    ("entry", "fails"),
+    [
+        ("venv-absent; platform_machine != 'armv7l'", True),
+        ("venv-absent; sys_platform != 'freebsd14'", True),
+        ("venv-absent", False),
+        ("venv-absent; platform_machine == 'armv7l'", False),
+        ("venv-root; platform_machine != 'armv7l'", False),
+    ],
+)
+def test_virtualenv_groups_are_not_ruled_out_for_unknown_creator_hosts(
+    tmp_path, monkeypatch, table, entry, fails
+):
+    context = tmp_path / "context"
+    _write_base_venv(context, {"venv-root": []}, **_POSIX_VENV)
+    (context / "pyproject.toml").write_text(f'{table}speed = ["{entry}"]\n')
+
+    if fails:
+        with pytest.raises(
+            ValueError, match=r"Cannot determine whether pyproject .*'speed' was selected"
+        ):
+            _stage_base_venv(tmp_path, monkeypatch, context)
+    else:
+        assert _stage_base_venv(tmp_path, monkeypatch, context) is not None
+
+
+@pytest.mark.parametrize(
+    ("layout", "fails"), [(_WINDOWS_VENV, False), (_POSIX_VENV, True)], ids=["windows", "posix"]
+)
+def test_virtualenv_extras_are_not_ruled_out_by_enumerating_platforms(
+    tmp_path, monkeypatch, layout, fails
+):
+    context = tmp_path / "context"
+    _write_base_venv(
+        context,
+        {
+            "venv-root": [
+                "Provides-Extra: broker",
+                *(
+                    f'Requires-Dist: venv-broker; platform_system == "{system}"'
+                    ' and extra == "broker"'
+                    for system in ("Windows", "Darwin", "Linux")
+                ),
+            ]
+        },
+        **layout,
+    )
+    (context / "requirements.txt").write_text("venv-root\n")
+
+    # A POSIX creator need not be Darwin or Linux; a Windows layout implies Windows.
+    if fails:
+        with pytest.raises(ValueError, match=r"Cannot determine whether extra \[broker\]"):
             _stage_base_venv(tmp_path, monkeypatch, context)
     else:
         assert _stage_base_venv(tmp_path, monkeypatch, context) is not None

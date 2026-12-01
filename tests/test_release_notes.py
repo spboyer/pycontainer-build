@@ -59,6 +59,7 @@ def _build(tmp_path, monkeypatch, base_config=None, output="output", **settings)
         (b"one\r\ntwo\rthree\n", "one\ntwo\nthree\n"),
         (b"", ""),
     ],
+    ids=["ascii-cap", "utf8-cap", "crlf-cap", "bom-cap", "bom-crlf-cap", "mixed-lines", "empty"],
 )
 def test_release_notes_at_cap_are_accepted_and_normalized(tmp_path, raw, expected):
     path = tmp_path / "notes.md"
@@ -75,6 +76,7 @@ def test_release_notes_at_cap_are_accepted_and_normalized(tmp_path, raw, expecte
         (b"\r\n" * (MAX_RELEASE_NOTES_BYTES + 2), "exceeds 8192 bytes"),
         (b"a" * 1_000_000, "exceeds 8192 bytes"),
     ],
+    ids=["ascii-over", "utf8-over", "crlf-over", "raw-over", "large-file"],
 )
 def test_release_notes_over_cap_are_rejected_without_truncation(tmp_path, raw, message):
     path = tmp_path / "notes.md"
@@ -309,3 +311,62 @@ def test_cli_release_notes_label_overrides_file(tmp_path, monkeypatch, capsys):
     cli.main()
     assert builders[0].release_notes_labels == {"cli.notes": SECRET}
     assert SECRET not in capsys.readouterr().out
+
+
+def test_release_notes_and_argument_labels_keep_precedence_and_redact_plan(
+    tmp_path, monkeypatch, capsys,
+):
+    context = _context(tmp_path)
+    (context / "notes.md").write_text(SECRET, encoding="utf-8")
+    value = "private-notes-key"
+    settings = {
+        "release_notes_file": "notes.md",
+        "release_notes_label": value,
+        "build_args": {"VALUE": value},
+        "labels": {"version": "${VALUE}"},
+    }
+    base = {
+        "architecture": "amd64", "os": "linux",
+        "config": {"Env": [], "Labels": {value: "base notes", "version": "base"}},
+        "rootfs": {"type": "layers", "diff_ids": []},
+    }
+    _, image = _build(tmp_path, monkeypatch, base_config=base, **settings)
+    assert image["config"]["Labels"] == {value: SECRET, "version": value}
+
+    ImageBuilder(BuildConfig(context_dir=str(context), dry_run=True, **settings)).build()
+    output = capsys.readouterr()
+    assert "Release Notes: label <redacted>" in output.out
+    assert value not in output.out + output.err
+    assert SECRET not in output.out + output.err
+
+
+@pytest.mark.parametrize("failure", ["missing", "encoding", "collision"])
+def test_cli_release_notes_errors_redact_argument_values(
+    tmp_path, monkeypatch, capsys, failure,
+):
+    context = _context(tmp_path)
+    value = "private-notes-key"
+    filename = f"{value}.md"
+    if failure != "missing":
+        (context / filename).write_bytes(
+            SECRET.encode() + (b"\xff" if failure == "encoding" else b"")
+        )
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        f'[build]\ncontext-dir = "{context.as_posix()}"\ndry-run = true\n'
+        f'[build.build-args]\nVALUE = "{value}"\n'
+    )
+    arguments = [
+        "pycontainer", "build", "--config", str(config_path),
+        "--release-notes", filename, "--release-notes-label", value,
+    ]
+    if failure == "collision":
+        arguments += ["--label", f"{value}=explicit"]
+    monkeypatch.setattr(sys, "argv", arguments)
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert "<redacted>" in output.err
+    assert value not in output.out + output.err
+    assert SECRET not in output.out + output.err

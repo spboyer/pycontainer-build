@@ -145,6 +145,43 @@ def test_imported_empty_entrypoint_and_cmd_clear_base_values(tmp_path, monkeypat
 
 @pytest.mark.parametrize(
     ("entrypoint", "cmd", "expected_entrypoint", "expected_cmd"),
+    [
+        (None, ["python", "app.py"], ["docker-entrypoint.sh"], ["python", "app.py"]),
+        ([], [], None, None),
+        ([], None, None, ["python3"]),
+    ],
+)
+def test_locked_build_preserves_cmd_inheritance_and_explicit_clears(
+    tmp_path, monkeypatch, entrypoint, cmd, expected_entrypoint, expected_cmd
+):
+    from test_dependency_staging import _write_wheel
+    from test_lockfiles import _SimpleIndex, _write_uv_project
+
+    context = tmp_path / "context"
+    wheel = _write_wheel(context / "wheelhouse")
+    index = _SimpleIndex([wheel])
+    _write_uv_project(context, wheel, registry=index.url)
+    base = copy.deepcopy(ENTRYPOINT_BASE)
+    base["config"]["Env"] = [
+        "PYTHON_IMPLEMENTATION=CPython", "PYTHON_VERSION=3.11.8", "PYTHON_LIBC=glibc-2.17",
+    ]
+    config = BuildConfig(
+        context_dir=str(context), output_dir=str(tmp_path / "out"), use_cache=False,
+        base_image="python:3.11-slim-bookworm", include_deps=True,
+        entrypoint=entrypoint, cmd=cmd,
+    )
+
+    try:
+        image = _built_config(tmp_path, monkeypatch, base, config)["config"]
+    finally:
+        index.close()
+
+    assert image.get("Entrypoint") == expected_entrypoint
+    assert image.get("Cmd") == expected_cmd
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "cmd", "expected_entrypoint", "expected_cmd"),
     [(None, ["python", "app.py"], ["docker-entrypoint.sh"], ["python", "app.py"]),
      ([], [], None, None)],
     ids=["inherit-entrypoint", "clear-entrypoint-and-cmd"],
@@ -205,3 +242,23 @@ def test_dry_run_plan_reports_inherited_entrypoint(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "Entrypoint: <inherited from base image>" in out
     assert "Cmd: python app.py" in out
+
+
+def test_cmd_build_argument_preserves_base_entrypoint_and_redacts_plan(tmp_path, monkeypatch, capsys):
+    context = _context(tmp_path, framework=True)
+    options = {
+        "context_dir": str(context),
+        "output_dir": str(tmp_path / "out"),
+        "use_cache": False,
+        "cmd": ["python", "${ARG}"],
+        "build_args": {"ARG": "private-command"},
+    }
+    image = _built_config(tmp_path, monkeypatch, ENTRYPOINT_BASE, BuildConfig(**options))["config"]
+    assert image["Entrypoint"] == ["docker-entrypoint.sh"]
+    assert image["Cmd"] == ["python", "private-command"]
+
+    ImageBuilder(BuildConfig(**options, dry_run=True)).build()
+    out = capsys.readouterr().out
+    assert "Entrypoint: <inherited from base image>" in out
+    assert "Cmd: python <redacted>" in out
+    assert "private-command" not in out

@@ -4,12 +4,30 @@ import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple, Union
+from .build_args import BuildArgument, EXPANDABLE_FIELDS, expand_field, redact_values, resolve_arguments
 
 from .release_notes import DEFAULT_RELEASE_NOTES_LABEL
 
 SBOM_FORMATS = ("spdx", "cyclonedx")
-MULTI_PLATFORM_TARGETS = ("linux/amd64", "linux/arm64")
-ARM_V7_FOLLOW_UP = "https://github.com/spboyer/pycontainer-build/issues/119"
+MIN_PORT, MAX_PORT = 1, 65535
+
+
+def validate_exposed_ports(ports):
+    """Reject non-integer, out-of-range or duplicate exposed ports."""
+    if not isinstance(ports, list):
+        raise ValueError("exposed_ports must be a list of integers.")
+    seen = set()
+    for port in ports:
+        if type(port) is not int:
+            raise ValueError(f"exposed port {port!r} is not an integer.")
+        if not MIN_PORT <= port <= MAX_PORT:
+            raise ValueError(f"exposed port {port} is outside {MIN_PORT}-{MAX_PORT}.")
+        if port in seen:
+            raise ValueError(f"exposed port {port} is listed more than once.")
+        seen.add(port)
+
+
+MULTI_PLATFORM_TARGETS = ("linux/amd64", "linux/arm64", "linux/arm/v7")
 SCAN_SEVERITIES = ("negligible", "low", "medium", "high", "critical")
 MULTI_PLATFORM_SCAN_ERROR = (
     "Vulnerability scanning is not supported for multi-platform images; "
@@ -18,6 +36,31 @@ MULTI_PLATFORM_SCAN_ERROR = (
 _REGISTRY_HOST = re.compile(
     r"(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::[0-9]{1,5})?"
 )
+
+
+DOCKER_HUB_HOSTS = ("docker.io", "index.docker.io", "registry-1.docker.io")
+
+
+def _normalize_registry_host(entry, kind: str) -> str:
+    """Validate a ``host[:port]`` registry name and return it lowercased."""
+    if not isinstance(entry, str) or not _REGISTRY_HOST.fullmatch(entry):
+        raise ValueError(
+            f"Invalid {kind} {entry!r}: expected host[:port] without "
+            "a scheme, path, or credentials."
+        )
+    try:
+        port = urllib.parse.urlsplit(f"//{entry}").port
+    except ValueError:
+        port = 0
+    if port == 0:
+        raise ValueError(f"Invalid {kind} port in {entry!r}.")
+    return entry.lower()
+
+
+def canonical_registry(host: str) -> str:
+    """Return the lookup key for a registry host, folding Docker Hub aliases."""
+    host = host.lower()
+    return "docker.io" if host in DOCKER_HUB_HOSTS else host
 
 
 def normalize_platforms(value: str) -> List[str]:
@@ -39,25 +82,68 @@ def normalize_platforms(value: str) -> List[str]:
     return platforms
 
 
+UNSUPPORTED_IMAGE_OS = ("windows",)
+
+
+def validate_image_build_platforms(value) -> None:
+    """Reject image build targets whose OS this builder cannot produce.
+
+    Only build entry points apply this policy; generic platform parsing and
+    offline inspection of existing layouts stay unchanged.
+    """
+    if not isinstance(value, str):
+        return
+    unsupported = [
+        entry.strip()
+        for entry in value.split(",")
+        if entry.strip().split("/", 1)[0].lower() in UNSUPPORTED_IMAGE_OS
+    ]
+    if unsupported:
+        raise ValueError(
+            "Windows image build targets are not supported: "
+            f"{', '.join(unsupported)}. pycontainer-build produces Linux images "
+            "only; choose a linux/<arch> platform."
+        )
+
+
 def validate_insecure_registries(registries: List[str]) -> List[str]:
     """Normalize per-host plain-HTTP registry opt-ins (``host[:port]``)."""
     if not isinstance(registries, list):
         raise ValueError("insecure_registries must be a list of host[:port] strings.")
     normalized = []
     for entry in registries:
-        if not isinstance(entry, str) or not _REGISTRY_HOST.fullmatch(entry):
+        host = _normalize_registry_host(entry, "insecure registry")
+        if host not in normalized:
+            normalized.append(host)
+    return normalized
+
+
+def validate_registry_mirrors(mirrors: Dict[str, List[str]]) -> Dict[str, List[str]]:
+    """Normalize ``{upstream: [mirror, ...]}`` pull-through mirror settings."""
+    if not isinstance(mirrors, dict):
+        raise ValueError(
+            "registry_mirrors must map an upstream host[:port] to a list of mirror hosts."
+        )
+    normalized: Dict[str, List[str]] = {}
+    for upstream, hosts in mirrors.items():
+        key = canonical_registry(_normalize_registry_host(upstream, "mirrored registry"))
+        if key in normalized:
+            raise ValueError(f"Registry {upstream!r} has more than one mirror list.")
+        if not isinstance(hosts, list) or not hosts:
             raise ValueError(
-                f"Invalid insecure registry {entry!r}: expected host[:port] without "
-                "a scheme, path, or credentials."
+                f"Registry mirrors for {upstream!r} must be a non-empty list of "
+                "host[:port] strings."
             )
-        try:
-            port = urllib.parse.urlsplit(f"//{entry}").port
-        except ValueError:
-            port = 0
-        if port == 0:
-            raise ValueError(f"Invalid insecure registry port in {entry!r}.")
-        if entry.lower() not in normalized:
-            normalized.append(entry.lower())
+        ordered: List[str] = []
+        for entry in hosts:
+            host = _normalize_registry_host(entry, "registry mirror")
+            if canonical_registry(host) == key:
+                raise ValueError(
+                    f"Registry mirror {entry!r} is the upstream registry {upstream!r}."
+                )
+            if host not in ordered:
+                ordered.append(host)
+        normalized[key] = ordered
     return normalized
 
 # Linux signal names in the OCI "SIGNAME" format, matching Docker's Linux table.
@@ -85,6 +171,40 @@ def validate_stop_signal(value: str) -> str:
     return value
 
 
+def _identity_defect(component: str, name: str) -> Optional[str]:
+    if not component:
+        return f"{name} is empty"
+    if component != component.strip():
+        return f"{name} has surrounding whitespace"
+    if any(unicodedata.category(ch).startswith("C") for ch in component):
+        return f"{name} contains a control or format character"
+    return None
+
+
+def validate_user(value: object) -> object:
+    """Validate an OCI Linux User value; None or "" inherits the base image's User.
+
+    Diagnostics describe the defect without echoing the value, which may come
+    from build arguments.
+    """
+    if value is None or value == "":
+        return value
+    if not isinstance(value, str):
+        raise ValueError("user must be a string such as app, 1000, app:staff or 1000:1001.")
+    user, colon, group = value.partition(":")
+    defect = _identity_defect(user, "the user component")
+    if defect is None and colon:
+        if ":" in group:
+            defect = "it contains more than one ':'"
+        else:
+            defect = _identity_defect(group, "the group component")
+    if defect is not None:
+        raise ValueError(
+            f"user must be user, uid, user:group, uid:gid, uid:group or user:gid; {defect}."
+        )
+    return value
+
+
 def validate_volume(path: str) -> str:
     """Return path if it is a normalized absolute container path, else raise ValueError."""
     if (
@@ -102,6 +222,21 @@ def validate_volume(path: str) -> str:
             f"characters; got {path!r}."
         )
     return path
+
+
+_EXTRA_NAME = re.compile(r"^([a-z0-9]|[a-z0-9][a-z0-9._-]*[a-z0-9])$", re.IGNORECASE)
+
+
+def validate_root_extra_names(extras) -> List[str]:
+    """Return sorted, deduplicated PEP 685 canonical extra names."""
+    if not isinstance(extras, list):
+        raise ValueError("root_extras must be a list of extra names.")
+    canonical = set()
+    for name in extras:
+        if not isinstance(name, str) or not _EXTRA_NAME.fullmatch(name):
+            raise ValueError(f"root_extras entry {name!r} is not a valid extra name.")
+        canonical.add(re.sub(r"[-_.]+", "-", name).lower())
+    return sorted(canonical)
 
 
 @dataclass
@@ -124,7 +259,11 @@ class BuildConfig:
     user: Optional[str] = None
     cmd: Optional[List[str]] = None
     include_deps: bool = False
-    requirements_file: str = "requirements.txt"
+    requirements_file: Optional[str] = None
+    lockfile: Optional[str] = None
+    use_lockfile: bool = True
+    root_extras: List[str] = field(default_factory=list)
+    strip_type_stubs: bool = False
     verbose: bool = False
     dry_run: bool = False
     platform: str = "linux/amd64"
@@ -141,6 +280,9 @@ class BuildConfig:
     _git_tag_snapshot: Optional[Tuple[str, str, str, bool]] = field(
         init=False, default=None, repr=False, compare=False
     )
+    validate: Dict[str, List[str]] = field(default_factory=dict)
+    squash: bool = False
+    analyze_layers: bool = False
     manifest_annotations: Optional[Dict[str, str]] = None
     index_annotations: Optional[Dict[str, str]] = None
     scan: bool = False
@@ -156,13 +298,27 @@ class BuildConfig:
     history_dir: Optional[str] = None
     insecure_registries: List[str] = field(default_factory=list)
     registry_ca_file: Optional[str] = None
+    registry_mirrors: Dict[str, List[str]] = field(default_factory=dict)
     security: Optional[dict] = None
     stop_signal: Optional[str] = None
     volumes: List[str] = field(default_factory=list)
+    healthcheck: Optional[dict] = None
     release_notes_file: Optional[str] = None
     release_notes_label: str = DEFAULT_RELEASE_NOTES_LABEL
+    build_args: Optional[Dict[str, BuildArgument]] = field(default=None, repr=False)
+    _resolved_build_args: Dict[str, str] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
+        if self.build_args is not None:
+            self._resolved_build_args = resolve_arguments(self.build_args)
+            for name in EXPANDABLE_FIELDS:
+                setattr(self, name, expand_field(getattr(self, name), self._resolved_build_args, name))
+        try:
+            self._validate()
+        except ValueError as exc:
+            raise ValueError(self.redact(str(exc))) from None
+
+    def _validate(self):
         from .release_notes import validate_release_notes_settings
         from .system_packages import validate_system_packages
 
@@ -182,6 +338,7 @@ class BuildConfig:
         self.insecure_registries = validate_insecure_registries(
             self.insecure_registries
         )
+        self.registry_mirrors = validate_registry_mirrors(self.registry_mirrors)
         if self.registry_ca_file is not None:
             from .registry_client import create_registry_ssl_context
 
@@ -198,6 +355,7 @@ class BuildConfig:
         if not isinstance(self.volumes, list):
             raise ValueError("volumes must be a list of absolute container paths.")
         self.volumes = list(dict.fromkeys(validate_volume(p) for p in self.volumes))
+        self.validate_healthcheck()
         if not isinstance(self.generate_sbom, (bool, str)):
             raise ValueError(
                 "generate_sbom must be a boolean or one of: spdx, cyclonedx"
@@ -219,19 +377,26 @@ class BuildConfig:
                 self.context_dir, self.git_fallback, self.allow_dirty
             )
             self.tag = replace_primary_tag(self.tag, self._git_tag_snapshot[2])
+        if self.lockfile and self.requirements_file:
+            raise ValueError("lockfile and requirements_file are mutually exclusive.")
+        if self.lockfile and not self.use_lockfile:
+            raise ValueError("lockfile cannot be combined with use_lockfile = false.")
+        self.root_extras = validate_root_extra_names(self.root_extras)
+        if self.root_extras and not self.include_deps:
+            raise ValueError("root_extras requires include_deps (--include-deps).")
         if self.tags or self.semver_tags or self.latest_tag:
             from .tags import resolve_tags
 
             resolve_tags(self.tag, self.tags, self.semver_tags, self.latest_tag)
         platforms = normalize_platforms(self.platform)
+        self.validate_build_platforms()
         if len(platforms) > 1:
             unsupported = [p for p in platforms if p not in MULTI_PLATFORM_TARGETS]
             if unsupported:
                 raise ValueError(
                     "Multi-platform builds support only "
                     f"{', '.join(MULTI_PLATFORM_TARGETS)}; unsupported target(s): "
-                    f"{', '.join(unsupported)}. linux/arm/v7 support is tracked in "
-                    f"{ARM_V7_FOLLOW_UP}."
+                    f"{', '.join(unsupported)}."
                 )
             if self.generate_sbom:
                 raise ValueError(
@@ -241,9 +406,33 @@ class BuildConfig:
             if self.scan:
                 raise ValueError(MULTI_PLATFORM_SCAN_ERROR)
 
+    def validate_build_platforms(self) -> None:
+        """Revalidate the image build targets, including after direct mutation."""
+        try:
+            validate_image_build_platforms(self.platform)
+        except ValueError as exc:
+            raise ValueError(self.redact(str(exc))) from None
+
     def target_platforms(self) -> List[str]:
         """Return the normalized, de-duplicated target platforms in request order."""
         return normalize_platforms(self.platform)
+
+    def redact(self, message: str) -> str:
+        """Keep build input values out of diagnostic output."""
+        return redact_values(message, self._resolved_build_args.values())
+
+    def cache_identity(self, backend: str = "pycontainer-oci-v1") -> str:
+        import hashlib
+        import json
+
+        storage_fields = {"context_dir", "output_dir", "cache_dir"}
+        identity = {
+            name: getattr(self, name)
+            for name in EXPANDABLE_FIELDS if name not in storage_fields
+        }
+        identity["backend"] = backend
+        encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
     def validate_metadata(self) -> None:
         from .metadata import validate_metadata
@@ -254,6 +443,13 @@ class BuildConfig:
                 name,
                 protect_reference=name != "labels",
             )
+        validate_user(self.user)
+
+    def validate_healthcheck(self) -> None:
+        """Validate and canonicalize health-check settings, including after mutation."""
+        from .healthcheck import validate_healthcheck
+
+        self.healthcheck = validate_healthcheck(self.healthcheck)
 
     def all_tags(self) -> List[str]:
         """Return every full image reference this build is tagged with."""

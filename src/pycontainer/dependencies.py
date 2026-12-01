@@ -3,7 +3,9 @@ import codecs
 import configparser
 import csv
 import json
+import logging
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -14,7 +16,7 @@ import tempfile
 import time
 from email.parser import Parser
 from pathlib import Path, PureWindowsPath
-from typing import Iterable, List, Optional, Tuple
+from typing import Iterable, List, Mapping, Optional, Tuple
 
 from .credentials import (
     PLACEHOLDER,
@@ -23,29 +25,40 @@ from .credentials import (
     redact,
     url_has_credentials,
 )
-from .venv_markers import declared_roots, host_environments, venv_layout_os
+from .venv_markers import declared_roots, host_facts, venv_layout_os
 
 
 MAX_REQUIREMENTS_BYTES = 1024 * 1024
+logger = logging.getLogger(__name__)
 MAX_ENTRY_POINTS_BYTES = 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
 CLOSURE_TIMEOUT_SECONDS = 120
 MAX_STAGED_BYTES = 512 * 1024 * 1024
 MAX_STAGED_FILES = 100_000
 INSTALL_TIMEOUT_SECONDS = 300
+_LOCKFILE_STAGING_PREFIX = ".pycontainer-lockfile-"
 
 # Shared target table. Values are legacy aliases for validated glibc targets;
 # the suffix after "manylinux2014_" is the machine tag for every generated tag.
 _PIP_PLATFORMS = {
     ("linux", "amd64"): "manylinux2014_x86_64",
     ("linux", "arm64"): "manylinux2014_aarch64",
+    ("linux", "arm"): "manylinux2014_armv7l",
 }
-_MARKER_MACHINES = {"amd64": "x86_64", "arm64": "aarch64"}
+# 32-bit ARM wheels are tagged armv7l, so only the v7 variant may use them.
+_REQUIRED_VARIANTS = {("linux", "arm"): "v7"}
+SUPPORTED_TARGETS_TEXT = "linux/amd64, linux/arm64 and linux/arm/v7"
+_NO_SOURCE_FALLBACK = (
+    "Source builds and host binaries are never used as a fallback."
+)
+_ARMV7_WHEEL_NOTE = " Many packages do not publish armv7l wheels."
+_MARKER_MACHINES = {"amd64": "x86_64", "arm64": "aarch64", "arm": "armv7l"}
 _PIP_TARGET_SCRIPT = Path(__file__).with_name("_pip_target.py")
 _VENV_CLOSURE_SCRIPT = Path(__file__).with_name("_venv_closure.py")
 _CLOSURE_HEADERS = ("Metadata-Version", "Name", "Version", "Requires-Dist", "Provides-Extra", "Requires-Python")
 _MARKER_ERROR_EXIT = 86
 _PATCH_ERROR_EXIT = 87
+_SNAPSHOT_ERROR_EXIT = 88
 _MARKER_ERROR_FILE = "pycontainer-marker-error.txt"
 _FLOOR_GLIBC_PREFIX = "manylinux2014_"
 _MIN_GLIBC_MINOR = 17
@@ -65,6 +78,9 @@ _DEBIAN_GLIBC_MINOR = {
 }
 _ALPINE_MUSL_MINOR = {f"alpine3.{n}": 1 if n <= 12 else 2 for n in range(25)}
 _NATIVE_SUFFIXES = {".so", ".pyd", ".dll", ".dylib"}
+_LAUNCHER_RECORD_PATH = re.compile(
+    r"(?:\.\./\.\./Scripts|\.\./\.\./\.\./bin)/([^/:]+)", re.IGNORECASE
+)
 _PIP_OVERRIDE_OPTIONS = {
     "--abi",
     "--build",
@@ -104,6 +120,16 @@ _PIP_CONFIG_ALLOWED = sorted(
     name[4:].lower().replace("_", "-")
     for name in _PIP_ENVIRONMENT_ALLOWED - {"PIP_CONFIG_FILE"}
 )
+# Locked installs never take source-selection settings from the host: only the
+# lock's recorded index may supply artifacts.
+_PIP_SOURCE_CONFIG_KEYS = {
+    "extra-index-url",
+    "find-links",
+    "index-url",
+    "no-index",
+    "trusted-host",
+}
+_PIP_LOCKED_CONFIG_ALLOWED = sorted(set(_PIP_CONFIG_ALLOWED) - _PIP_SOURCE_CONFIG_KEYS)
 _PIP_STDERR_LIMIT = 1024 * 1024
 _PIP_EXCERPT_LINES = 6
 _PIP_EXCERPT_LINE_CHARS = 300
@@ -113,6 +139,15 @@ _AUTH_HINT = (
     "PIP_KEYRING_PROVIDER=import or subprocess, or ${VAR} placeholders in the "
     "requirements file."
 )
+_LOCKED_AUTH_HINT = (
+    "Locked installs ignore host pip settings and config files; provide index "
+    "credentials through ${VAR} placeholders in the lock's index URL or "
+    ".netrc (or NETRC)."
+)
+
+
+class PipConfigurationSnapshotError(Exception):
+    """The cached install's pip configuration could not be safely frozen."""
 
 
 def _base_image_parts(base_image: str) -> Tuple[str, str]:
@@ -161,10 +196,20 @@ def target_python_version(
         raise ValueError("Dependency staging supports CPython targets only.")
 
     value = environment.get("PYTHON_VERSION")
+    match = re.match(r"(\d+\.\d+)(?:\.(\d+))?(?:-|$)", image_tag)
     if value and re.fullmatch(r"\d+\.\d+(?:\.\d+)?", value):
+        if official_python and match:
+            version_parts = tuple(int(part) for part in value.split("."))
+            tag_parts = tuple(int(part) for part in match.group(1).split("."))
+            if match.group(2) is not None:
+                tag_parts += (int(match.group(2)),)
+            if version_parts[:len(tag_parts)] != tag_parts[:len(version_parts)]:
+                raise ValueError(
+                    f"Verified base image tag {image_tag!r} conflicts with "
+                    f"PYTHON_VERSION={value} in its image config."
+                )
         return ".".join(value.split(".")[:2])
 
-    match = re.match(r"(\d+\.\d+)(?:\.\d+)?(?:-|$)", image_tag)
     if official_python and match:
         return match.group(1)
     raise ValueError(
@@ -172,6 +217,14 @@ def target_python_version(
         "use a verified tag-only official python:<major>.<minor> pull or a base image with "
         "PYTHON_VERSION metadata."
     )
+
+
+def target_python_full_version(base_config: Optional[dict]) -> Optional[str]:
+    """Return the base image's exact ``PYTHON_VERSION`` when it is a final release."""
+    value = _base_environment(base_config).get("PYTHON_VERSION")
+    if value and re.fullmatch(r"\d+\.\d+\.\d+", value):
+        return value
+    return None
 
 
 def _base_environment(base_config: Optional[dict]) -> dict:
@@ -272,13 +325,14 @@ def target_wheel_platforms(
     base_config: Optional[dict],
     *,
     base_image_tag_verified: bool = False,
+    variant: Optional[str] = None,
 ) -> List[str]:
     """Return wheel platform tags through the selected libc bound, newest first.
 
     Image names alone are not provenance: libc comes from explicit PYTHON_LIBC
     metadata or, for verified tag-only official pulls, a mapped codename.
     """
-    validate_target_platform(os_name, arch)
+    validate_target_platform(os_name, arch, variant)
     floor = _PIP_PLATFORMS[(os_name, arch)]
     machine = floor[len(_FLOOR_GLIBC_PREFIX):]
     family, minor = _target_libc(base_image, base_config, base_image_tag_verified)
@@ -296,8 +350,10 @@ def target_wheel_platforms(
 def target_libc_config(
     os_name: str, arch: str, base_image: str, base_config: Optional[dict],
     base_layers: Iterable, *, base_image_tag_verified: bool = False,
+    variant: Optional[str] = None,
 ) -> Optional[dict]:
     """Add layer-derived libc only to staging config for verified official tag pulls."""
+    validate_target_platform(os_name, arch, variant)
     repository, image_tag = _base_image_parts(base_image)
     if (
         not base_image_tag_verified
@@ -307,7 +363,6 @@ def target_libc_config(
         or _codename_libc(image_tag)
     ):
         return base_config
-    validate_target_platform(os_name, arch)
     from .base_libc import infer_libc_from_layers
 
     family = "musl" if _is_alpine_tag(image_tag) else "glibc"
@@ -328,11 +383,13 @@ def target_wheel_platform(
     base_config: Optional[dict],
     *,
     base_image_tag_verified: bool = False,
+    variant: Optional[str] = None,
 ) -> str:
     """Validate libc and return the most specific compatible wheel platform."""
     return target_wheel_platforms(
         os_name, arch, base_image, base_config,
         base_image_tag_verified=base_image_tag_verified,
+        variant=variant,
     )[0]
 
 
@@ -344,10 +401,12 @@ def _target_options(
     base_config: Optional[dict] = None,
     *,
     base_image_tag_verified: bool = False,
+    variant: Optional[str] = None,
 ) -> List[str]:
     platforms = target_wheel_platforms(
         os_name, arch, base_image, base_config,
         base_image_tag_verified=base_image_tag_verified,
+        variant=variant,
     )
     major, minor = python_version.split(".")
     return [
@@ -362,19 +421,30 @@ def _target_options(
     ]
 
 
-def validate_target_platform(os_name: str, arch: str) -> None:
-    if (os_name, arch) not in _PIP_PLATFORMS:
+def _target_text(os_name: str, arch: str, variant: Optional[str]) -> str:
+    return f"{os_name}/{arch}" + (f"/{variant}" if variant else "")
+
+
+def validate_target_platform(
+    os_name: str, arch: str, variant: Optional[str] = None
+) -> None:
+    required = _REQUIRED_VARIANTS.get((os_name, arch))
+    if (os_name, arch) not in _PIP_PLATFORMS or (
+        required is not None and variant != required
+    ):
         raise ValueError(
-            f"Dependency staging does not support target platform {os_name}/{arch}; "
-            "supported targets are linux/amd64 and linux/arm64."
+            "Dependency staging does not support target platform "
+            f"{_target_text(os_name, arch, variant)}; supported targets are "
+            f"{SUPPORTED_TARGETS_TEXT}."
         )
 
 
 def _target_marker_environment(
-    os_name: str, arch: str, python_version: str, base_config: Optional[dict]
+    os_name: str, arch: str, python_version: str, base_config: Optional[dict],
+    variant: Optional[str] = None,
 ) -> dict:
     """PEP 508 marker values for the target; omitted keys are unknown and fail closed."""
-    validate_target_platform(os_name, arch)
+    validate_target_platform(os_name, arch, variant)
     environment = {
         "implementation_name": "cpython",
         "os_name": "posix",
@@ -402,29 +472,57 @@ def install_requirements(
     python_version: str,
     base_image: str,
     base_config: Optional[dict],
+    variant: Optional[str] = None,
     *,
+    locked: bool = False,
     base_image_tag_verified: bool = False,
+    requirements_context: Optional[Path] = None,
+    environment_snapshot: Optional[Mapping[str, str]] = None,
+    pip_configuration: Optional[dict] = None,
+    wheelhouse: Optional[Path] = None,
 ) -> List[Path]:
-    """Install target wheels and return the validated requirements files."""
+    """Install target wheels and return the validated requirements files.
+
+    ``wheelhouse`` (locked mode only) restricts pip to already-verified local wheels.
+    """
+    if wheelhouse is not None and not locked:
+        raise ValueError("A verified wheelhouse is only supported for locked installs.")
     target_options = _target_options(
         os_name, arch, python_version, base_image, base_config,
         base_image_tag_verified=base_image_tag_verified,
+        variant=variant,
     )
-    requirement_files = _scan_requirements(requirements, context_dir)[1]
+    _, requirement_files, hash_pinned = _scan_requirements(
+        requirements, requirements_context or context_dir
+    )
+    if not locked and not hash_pinned:
+        logger.warning(
+            "%s is not fully pinned with ==versions and --hash values, so the "
+            "dependency layer is not reproducible. Use a lockfile or "
+            "`pip-compile --generate-hashes`.",
+            requirements.name,
+        )
+    target = _target_text(os_name, arch, variant)
 
     destination.mkdir(parents=True, exist_ok=True)
+    # Locked installs use only the generated --index-url: no pip config files or PIP_* options.
+    locked_options = ["--isolated", "--no-deps"] if locked else []
+    # Explicit hash-checking mode makes pip reject any unpinned transitive dependency.
+    hash_options = ["--require-hashes"] if locked or hash_pinned else []
+    wheelhouse_options = ["--no-index", "--find-links", str(wheelhouse)] if wheelhouse is not None else []
     error_file = destination.parent / _MARKER_ERROR_FILE
     marker_config = {
         "environment": _target_marker_environment(
-            os_name, arch, python_version, base_config
+            os_name, arch, python_version, base_config, variant
         ),
         "error_file": str(error_file),
-        "allowed_config_keys": _PIP_CONFIG_ALLOWED,
+        "allowed_config_keys": _PIP_LOCKED_CONFIG_ALLOWED if locked else _PIP_CONFIG_ALLOWED,
     }
     command = [
         sys.executable,
         # Ignore PYTHONPATH/PYTHONHOME so host modules cannot shadow the pinned pip.
         "-E",
+        "-P",
         "-c",
         _PIP_TARGET_SCRIPT.read_text(encoding="utf-8"),
         json.dumps(marker_config),
@@ -433,6 +531,9 @@ def install_requirements(
         "--no-input",
         "--no-cache-dir",
         "--no-compile",
+        *locked_options,
+        *hash_options,
+        *wheelhouse_options,
         # pip's conflict check evaluates markers of the host's installed packages.
         "--no-warn-conflicts",
         "--target",
@@ -441,10 +542,21 @@ def install_requirements(
         "-r",
         str(requirements),
     ]
-    environment = _pip_environment(destination.parent)
+    environment = (
+        _locked_pip_environment(destination.parent, environment_snapshot)
+        if locked
+        else _pip_environment(destination.parent, environment_snapshot)
+    )
+    if pip_configuration is not None:
+        environment["PIP_CONFIG_FILE"] = os.devnull
     # pip logs index HTTP failures only at debug level, so keep its debug log in
     # host temp space (never the tarred stage) to classify authentication errors.
     with tempfile.TemporaryDirectory(prefix="pycontainer-pip-") as diagnostics:
+        if pip_configuration is not None:
+            snapshot_file = Path(diagnostics) / "configuration.json"
+            snapshot_file.write_text(json.dumps(pip_configuration), encoding="utf-8")
+            marker_config["configuration_snapshot"] = str(snapshot_file)
+            command[5] = json.dumps(marker_config)
         pip_log = Path(diagnostics) / "pip.log"
         with open(Path(diagnostics) / "stderr.txt", "w+b") as pip_errors:
             try:
@@ -469,7 +581,7 @@ def install_requirements(
                         _check_stage_limits(destination.parent)
                         if time.monotonic() - started > INSTALL_TIMEOUT_SECONDS:
                             raise TimeoutError(
-                                f"Target dependency installation exceeded "
+                                f"Target dependency installation for {target} exceeded "
                                 f"{INSTALL_TIMEOUT_SECONDS} seconds."
                             )
             except BaseException:
@@ -480,12 +592,21 @@ def install_requirements(
         pip_debug = _read_tail(pip_log, _PIP_STDERR_LIMIT) if returncode else ""
 
     secrets = known_secrets(environment, _placeholder_names(requirement_files))
+    if pip_configuration is not None:
+        for values in pip_configuration["configuration"]:
+            for name, value in values.items():
+                setting = name.partition(".")[2].upper().replace("-", "_")
+                if setting in {"INDEX_URL", "EXTRA_INDEX_URL", "FIND_LINKS", "PROXY"}:
+                    secrets.update(known_secrets({f"PIP_{setting}": value}))
+    if returncode == _SNAPSHOT_ERROR_EXIT and pip_configuration is not None:
+        _read_marker_error(error_file)
+        raise PipConfigurationSnapshotError("the pip configuration snapshot could not be verified")
     if returncode in {_MARKER_ERROR_EXIT, _PATCH_ERROR_EXIT}:
         details = redact(_read_marker_error(error_file), secrets)
         if returncode == _MARKER_ERROR_EXIT:
             raise ValueError(
                 "Cannot evaluate dependency environment markers for target "
-                f"{os_name}/{arch}, CPython {python_version}; refusing to stage an "
+                f"{target}, CPython {python_version}; refusing to stage an "
                 f"incomplete dependency set. {details}"
             )
         raise RuntimeError(
@@ -493,6 +614,11 @@ def install_requirements(
             f"platform; refusing to use host markers. {details}"
         )
     if returncode:
+        hint = (
+            " Locked artifacts must match their recorded hashes."
+            if locked
+            else ""
+        )
         raise RuntimeError(
             _pip_failure_message(
                 redact(pip_output, secrets),
@@ -500,7 +626,9 @@ def install_requirements(
                 arch,
                 python_version,
                 redact(pip_debug, secrets),
-            )
+                _LOCKED_AUTH_HINT if locked else _AUTH_HINT,
+                variant,
+            ) + hint
         )
 
     for scripts_dir in (destination / "bin", destination / "Scripts"):
@@ -513,10 +641,12 @@ def install_requirements(
     return requirement_files
 
 
-def _pip_environment(temporary_dir: Path) -> dict:
+def _pip_environment(
+    temporary_dir: Path, source_environment: Optional[Mapping[str, str]] = None
+) -> dict:
     environment = {}
     ignored = []
-    for name, value in os.environ.items():
+    for name, value in (os.environ if source_environment is None else source_environment).items():
         upper = name.upper()
         if upper.startswith(("PIP_", "_PIP_")) and upper not in _PIP_ENVIRONMENT_ALLOWED:
             ignored.append(upper)
@@ -537,12 +667,30 @@ def _pip_environment(temporary_dir: Path) -> dict:
     return environment
 
 
+def _locked_pip_environment(
+    temporary_dir: Path, source_environment: Optional[Mapping[str, str]] = None
+) -> dict:
+    """Environment for a locked install: no host PIP_* settings or pip config files."""
+    environment = {
+        name: value
+        for name, value in (os.environ if source_environment is None else source_environment).items()
+        if not name.upper().startswith(("PIP_", "_PIP_"))
+    }
+    environment.update(
+        {
+            "PIP_CONFIG_FILE": os.devnull,
+            "TMP": str(temporary_dir),
+            "TEMP": str(temporary_dir),
+            "TMPDIR": str(temporary_dir),
+        }
+    )
+    return environment
+
+
 def _placeholder_names(requirement_files: Iterable[Path]) -> List[str]:
     names = set()
     for path in requirement_files:
-        names.update(
-            PLACEHOLDER.findall(path.read_text(encoding="utf-8", errors="replace"))
-        )
+        names.update(PLACEHOLDER.findall(_decode_requirements(path.read_bytes(), errors="replace")))
     return sorted(names)
 
 
@@ -564,6 +712,8 @@ def _pip_failure_message(
     arch: str,
     python_version: str,
     pip_debug: str = "",
+    auth_hint: str = _AUTH_HINT,
+    variant: Optional[str] = None,
 ) -> str:
     """Classify a failed install from redacted pip stderr and debug log text."""
     excerpt = _pip_excerpt(pip_output, pip_debug)
@@ -578,7 +728,7 @@ def _pip_failure_message(
     if _INDEX_AUTH_FAILURE.search(diagnostics):
         return (
             "Authentication to a package index failed (HTTP 401/403) while "
-            f"installing target dependencies. {_AUTH_HINT}" + details
+            f"installing target dependencies. {auth_hint}" + details
         )
     if _CONNECTION_FAILURE.search(diagnostics):
         return (
@@ -588,8 +738,10 @@ def _pip_failure_message(
         )
     return (
         "Target dependency installation failed. Only wheels compatible with "
-        f"{os_name}/{arch}, CPython {python_version}, and binary-only resolution "
-        "are supported." + details
+        f"{_target_text(os_name, arch, variant)}, CPython {python_version}, and binary-only resolution "
+        f"are supported. {_NO_SOURCE_FALLBACK}"
+        + (_ARMV7_WHEEL_NOTE if arch == "arm" else "")
+        + details
     )
 
 
@@ -639,6 +791,56 @@ def reject_credentialed_direct_urls(site_packages: Path) -> None:
             )
 
 
+def install_locked_requirements(
+    requirement_sets: Iterable[Tuple[str, str]],
+    destination: Path,
+    context_dir: Path,
+    os_name: str,
+    arch: str,
+    python_version: str,
+    base_image: str,
+    base_config: Optional[dict],
+    *,
+    variant: Optional[str] = None,
+    base_image_tag_verified: bool = False,
+    environment_snapshot: Optional[Mapping[str, str]] = None,
+) -> None:
+    """Install each recorded index's packages from that index alone, then merge them."""
+    requirement_sets = list(requirement_sets)
+    stage_root = destination.parent
+    with tempfile.TemporaryDirectory(prefix=_LOCKFILE_STAGING_PREFIX, dir=context_dir.resolve()) as temp:
+        for number, (_, text) in enumerate(requirement_sets):
+            requirements = Path(temp) / f"locked-requirements-{number}.txt"
+            target = destination if len(requirement_sets) == 1 else stage_root / f"locked-site-{number}"
+            requirements.write_text(text, encoding="utf-8")
+            install_requirements(
+                requirements, target, context_dir, os_name, arch, python_version,
+                base_image, base_config, variant=variant, locked=True,
+                base_image_tag_verified=base_image_tag_verified,
+                environment_snapshot=environment_snapshot,
+            )
+            if target != destination:
+                _merge_site_packages(target, destination)
+                shutil.rmtree(target)
+    destination.mkdir(parents=True, exist_ok=True)
+
+
+def _merge_site_packages(source: Path, destination: Path) -> None:
+    for path in sorted(source.rglob("*")):
+        relative = path.relative_to(source)
+        target = destination / relative
+        if path.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif target.exists():
+            if target.read_bytes() != path.read_bytes():
+                raise RuntimeError(
+                    f"Locked packages from different indexes both install {relative.as_posix()}."
+                )
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(path, target)
+
+
 def _read_marker_error(error_file: Path) -> str:
     try:
         return error_file.read_text(encoding="utf-8", errors="replace")[:4096].strip()
@@ -671,38 +873,28 @@ def _decode_requirements(data: bytes, errors: str = "strict") -> str:
     return data.decode("utf-8-sig", errors)
 
 
-def _read_requirements_text(path: Path) -> str:
-    return _decode_requirements(path.read_bytes())
+RequirementsFile = Tuple[Path, bool, List[List[str]], bytes]
 
 
-def validate_requirements(
+def _inspect_requirements(
     requirements: Path,
     context_dir: Path,
     check_overrides: bool = True,
     constraints: Optional[List[str]] = None,
-) -> List[str]:
-    """Validate requirements files and return their root requirement lines.
-
-    Constraint-file requirement lines are appended to ``constraints`` when given.
-    """
-    return _scan_requirements(requirements, context_dir, check_overrides, constraints)[0]
-
-
-def _scan_requirements(
-    requirements: Path,
-    context_dir: Path,
-    check_overrides: bool = True,
-    constraints: Optional[List[str]] = None,
-) -> Tuple[List[str], List[Path]]:
-    """Validate a context-local requirements graph; return root lines and files."""
+) -> Tuple[bool, List[str], List[RequirementsFile]]:
+    """Validate requirements and collect their pinning status, roots and tokenized files."""
     context_root = context_dir.resolve()
     pending = [(requirements.resolve(strict=True), False)]
     visited = set()
+    counted_files = set()
     total_bytes = 0
-    roots = []
+    hash_pinned = True
+    scanned: List[RequirementsFile] = []
+    roots: List[str] = []
     while pending:
         path, constraint = pending.pop()
-        if (path, constraint) in visited:
+        visit = (path, constraint)
+        if visit in visited:
             continue
         try:
             path.relative_to(context_root)
@@ -710,16 +902,18 @@ def _scan_requirements(
             raise ValueError(
                 f"Requirements include must stay inside the build context: {path}"
             ) from exc
-        visited.add((path, constraint))
-        size = path.stat().st_size
-        total_bytes += size
-        if total_bytes > MAX_REQUIREMENTS_BYTES:
-            raise ValueError(
-                "Requirements files exceed the combined "
-                f"{MAX_REQUIREMENTS_BYTES}-byte limit."
-            )
+        visited.add(visit)
+        if path not in counted_files:
+            counted_files.add(path)
+            total_bytes += path.stat().st_size
+            if total_bytes > MAX_REQUIREMENTS_BYTES:
+                raise ValueError(
+                    "Requirements files exceed the combined "
+                    f"{MAX_REQUIREMENTS_BYTES}-byte limit."
+                )
 
-        text = _read_requirements_text(path)
+        content = path.read_bytes()
+        text = _decode_requirements(content)
         reject_literal_credentials(path, text, context_root)
         logical_lines = []
         continuation = ""
@@ -732,6 +926,8 @@ def _scan_requirements(
         if continuation:
             raise ValueError(f"Requirements file has an incomplete line continuation: {path}")
 
+        file_lines: List[List[str]] = []
+        scanned.append((path, constraint, file_lines, content))
         for line in logical_lines:
             try:
                 options = shlex.split(line, comments=True)
@@ -739,6 +935,12 @@ def _scan_requirements(
                 raise ValueError(f"Invalid requirements syntax in {path}.") from exc
             if not options:
                 continue
+            file_lines.append(options)
+            if not options[0].startswith("-"):
+                if not constraint:
+                    hash_pinned = hash_pinned and _is_hash_pinned(options)
+            elif options[0] == "--editable" or options[0].startswith(("-e", "--editable=")):
+                hash_pinned = False
             for option in options:
                 name = option.split("=", 1)[0]
                 if check_overrides and name in _PIP_OVERRIDE_OPTIONS:
@@ -780,9 +982,59 @@ def _scan_requirements(
                     )
                 included_path = (path.parent / include).resolve(strict=True)
                 pending.append((included_path, include_constraint))
-    return roots, sorted({path for path, _ in visited})
+    return hash_pinned, roots, scanned
 
 
+def _scan_requirements(
+    requirements: Path,
+    context_dir: Path,
+    check_overrides: bool = True,
+    constraints: Optional[List[str]] = None,
+) -> Tuple[List[str], List[Path], bool]:
+    """Validate a local requirements graph and report roots, files and hash pinning."""
+    hash_pinned, roots, scanned = _inspect_requirements(
+        requirements, context_dir, check_overrides, constraints
+    )
+    return roots, sorted({path for path, _, _, _ in scanned}), hash_pinned
+
+
+def validate_requirements(
+    requirements: Path,
+    context_dir: Path,
+    check_overrides: bool = True,
+    constraints: Optional[List[str]] = None,
+) -> List[str]:
+    """Validate requirements files and return their root requirement lines.
+
+    Constraint-file requirement lines are appended to ``constraints`` when given.
+    """
+    return _scan_requirements(requirements, context_dir, check_overrides, constraints)[0]
+
+
+def scan_requirements(
+    requirements: Path, context_dir: Path
+) -> Tuple[bool, List[RequirementsFile]]:
+    """Validate a requirements tree and return pinning and tokenized files."""
+    hash_pinned, _, scanned = _inspect_requirements(requirements, context_dir)
+    return hash_pinned, scanned
+
+
+def _is_hash_pinned(options: List[str]) -> bool:
+    words = []
+    has_hash = False
+    skip_value = False
+    for option in options:
+        if skip_value:
+            skip_value = False
+        elif option == "--hash":
+            has_hash = skip_value = True
+        elif option.startswith("--hash="):
+            has_hash = True
+        elif not option.startswith("-"):
+            words.append(option)
+    specifier = " ".join(words).split(";", 1)[0].strip()
+    exact = re.fullmatch(r"[^=<>!~@,]+===?\s*[^\s,*]+", specifier) is not None
+    return exact and has_hash
 def reject_literal_credentials(path: Path, text: str, context_root: Path) -> None:
     findings = find_credentials(text)
     if not findings:
@@ -851,8 +1103,9 @@ def stage_virtualenv(
     base_config: Optional[dict] = None,
     context_dir: Optional[Path] = None,
     requirements: Optional[Path] = None,
+    variant: Optional[str] = None,
 ) -> None:
-    validate_target_platform(os_name, arch)
+    validate_target_platform(os_name, arch, variant)
     files = list(dependencies)
     site_roots = set()
     for source, relative in files:
@@ -896,6 +1149,7 @@ def stage_virtualenv(
         requirements,
         version_established,
         venv_layout_os(root, _read_venv_config(files, root)),
+        variant,
     )
 
 
@@ -909,6 +1163,7 @@ def _verify_target_closure(
     requirements: Optional[Path],
     version_established: bool,
     host_os_name: Optional[str] = None,
+    variant: Optional[str] = None,
 ) -> None:
     """Reject staged packages whose target-active requirements are not installed."""
     constraint_lines: List[str] = []
@@ -930,41 +1185,14 @@ def _verify_target_closure(
             "Cannot verify the target dependency closure of egg distributions: "
             f"{', '.join(legacy)}. Reinstall them as wheels or use a requirements file."
         )
-    distributions = []
-    for dist_info in sorted(site_packages.glob("*.dist-info")):
-        metadata = dist_info / "METADATA"
-        if not metadata.is_file() or metadata.is_symlink():
-            raise ValueError(f"Virtualenv package is missing METADATA: {dist_info.name}")
-        if metadata.stat().st_size > MAX_METADATA_BYTES:
-            raise ValueError(
-                f"Package metadata exceeds the {MAX_METADATA_BYTES}-byte limit: "
-                f"{dist_info.name}"
-            )
-        try:
-            text = metadata.read_text(encoding="utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError(f"Package metadata is not valid UTF-8: {dist_info.name}") from exc
-        message = Parser().parsestr(text, headersonly=True)
-        if message.defects:
-            raise ValueError(f"Package metadata has malformed headers: {dist_info.name}")
-        headers = {
-            name: [str(value) for value in message.get_all(name, [])]
-            for name in _CLOSURE_HEADERS
-        }
-        distributions.append(
-            {
-                "path": f"{dist_info.name}/METADATA",
-                "directory": dist_info.name[: -len(".dist-info")],
-                "headers": headers,
-            }
-        )
+    distributions = _read_staged_distributions(site_packages)
     if not distributions and not any(lines for _, _, lines in roots):
         return
 
-    environment = _target_marker_environment(os_name, arch, python_version, base_config)
+    environment = _target_marker_environment(os_name, arch, python_version, base_config, variant)
     request = {
         "environment": environment,
-        "hosts": host_environments(environment, version_established, host_os_name),
+        "host": host_facts(environment, version_established, host_os_name),
         "distributions": distributions,
         "roots": roots,
         "constraints": constraint_lines,
@@ -1012,10 +1240,43 @@ def _verify_target_closure(
     if problems:
         raise ValueError(
             f"Virtualenv dependencies are incomplete or unverifiable for target "
-            f"{os_name}/{arch}, CPython {python_version}; refusing to stage: "
+            f"{_target_text(os_name, arch, variant)}, CPython {python_version}; refusing to stage: "
             + "; ".join(problems)
             + ". Use a requirements file so pip resolves dependencies for the target."
         )
+
+
+def _read_staged_distributions(site_packages: Path) -> List[dict]:
+    """Collect bounded wheel metadata without importing the staged packages."""
+    distributions = []
+    for dist_info in sorted(site_packages.glob("*.dist-info")):
+        metadata = dist_info / "METADATA"
+        if not metadata.is_file() or metadata.is_symlink():
+            raise ValueError(f"Package is missing METADATA: {dist_info.name}")
+        if metadata.stat().st_size > MAX_METADATA_BYTES:
+            raise ValueError(
+                f"Package metadata exceeds the {MAX_METADATA_BYTES}-byte limit: "
+                f"{dist_info.name}"
+            )
+        try:
+            text = metadata.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Package metadata is not valid UTF-8: {dist_info.name}") from exc
+        message = Parser().parsestr(text, headersonly=True)
+        if message.defects:
+            raise ValueError(f"Package metadata has malformed headers: {dist_info.name}")
+        headers = {
+            name: [str(value) for value in message.get_all(name, [])]
+            for name in _CLOSURE_HEADERS
+        }
+        distributions.append(
+            {
+                "path": f"{dist_info.name}/METADATA",
+                "directory": dist_info.name[: -len(".dist-info")],
+                "headers": headers,
+            }
+        )
+    return distributions
 
 
 def _validate_virtualenv_version(
@@ -1137,6 +1398,184 @@ def staged_packages(
                 f"Staged package metadata is missing Name or Version: {metadata}"
             )
     return sorted(set(packages), key=lambda item: (item[0].lower(), item[1]))
+
+
+def strip_type_stubs(site_packages: Path) -> List[str]:
+    """Remove stub-only distributions and ``.pyi`` files; return removed names.
+
+    Every RECORD is validated and every deletion is resolved before anything
+    is changed, so invalid input raises without a partial rewrite.
+    """
+    if not site_packages.is_dir():
+        return []
+    root = site_packages.resolve()
+    records = {}
+    record_paths = {}
+    for info_dir in sorted(site_packages.glob("*.dist-info")):
+        if not info_dir.is_dir():
+            continue
+        record = info_dir / "RECORD"
+        rows = _read_record(record) if record.is_file() else None
+        records[info_dir] = rows
+        record_paths[info_dir] = [path for _, path in rows or () if path]
+
+    stub_dirs = []
+    for info_dir, rows in records.items():
+        name = _distribution_name(info_dir)
+        if not (name.startswith("types-") or name.endswith("-stubs")):
+            continue
+        if rows is None:
+            raise ValueError(
+                f"Cannot strip type stub distribution without a RECORD: {info_dir.name}"
+            )
+        paths = record_paths[info_dir]
+        escaping = [
+            path for path in paths
+            if _is_escaping_record_path(path) and not _is_launcher_record_path(path)
+        ]
+        if escaping:
+            raise ValueError(
+                f"RECORD path escapes site-packages in {info_dir.name}: {escaping[0]}"
+            )
+        if all(_is_stub_record_path(path, info_dir.name) for path in paths):
+            stub_dirs.append(info_dir)
+        else:
+            logger.warning(
+                "Keeping %s: it ships runtime files; only its .pyi files are removed.",
+                info_dir.name,
+            )
+
+    retained_keys = set()
+    for info_dir, paths in record_paths.items():
+        if info_dir in stub_dirs:
+            continue
+        for path in paths:
+            if _is_escaping_record_path(path):
+                if not _is_launcher_record_path(path):
+                    raise ValueError(
+                        f"RECORD path escapes site-packages in {info_dir.name}: {path}"
+                    )
+                continue
+            retained_keys.add(_record_key(path))
+
+    removals = {}
+    for path in site_packages.rglob("*.pyi"):
+        if path.is_file() or path.is_symlink():
+            relative = path.relative_to(site_packages).as_posix()
+            removals[_record_key(relative)] = relative
+    for info_dir in stub_dirs:
+        for path in record_paths[info_dir]:
+            normalized = _normalize_record_path(path)
+            key = _record_key(normalized)
+            in_metadata = os.path.normcase(normalized.split("/", 1)[0]) == os.path.normcase(
+                info_dir.name
+            )
+            if in_metadata or key in retained_keys:
+                continue
+            removals.setdefault(key, normalized)
+    files = []
+    for relative in sorted(removals.values()):
+        target = site_packages / relative
+        if not (target.is_file() or target.is_symlink()):
+            continue
+        if not target.parent.resolve().is_relative_to(root):
+            raise ValueError(f"Type stub path resolves outside site-packages: {relative}")
+        files.append(target)
+    for info_dir in stub_dirs:
+        if info_dir.is_symlink() or not info_dir.resolve().is_relative_to(root):
+            raise ValueError(
+                f"Type stub metadata resolves outside site-packages: {info_dir.name}"
+            )
+    rewrites = []
+    for info_dir, rows in records.items():
+        if info_dir in stub_dirs or rows is None:
+            continue
+        kept = [
+            line for line, path in rows
+            if path is None
+            or _is_escaping_record_path(path)
+            or _record_key(path) not in removals
+        ]
+        if len(kept) != len(rows):
+            rewrites.append((info_dir / "RECORD", b"".join(kept)))
+
+    for target in files:
+        target.unlink()
+    for info_dir in stub_dirs:
+        shutil.rmtree(info_dir)
+    for record, content in rewrites:
+        record.write_bytes(content)
+    parents = sorted(
+        {parent for target in files for parent in target.parents
+         if parent != site_packages and site_packages in parent.parents},
+        key=lambda directory: len(directory.parts),
+        reverse=True,
+    )
+    for directory in parents:
+        if directory.is_dir() and not any(directory.iterdir()):
+            directory.rmdir()
+    return sorted(_distribution_name(info_dir) for info_dir in stub_dirs)
+
+
+def _read_record(record: Path) -> List[Tuple[bytes, Optional[str]]]:
+    """Return raw lines with their path; blank lines have no path."""
+    rows = []
+    for number, line in enumerate(record.read_bytes().splitlines(keepends=True), 1):
+        try:
+            text = line.decode("utf-8")
+            fields = next(csv.reader([text], strict=True)) if text.strip() else None
+        except (UnicodeDecodeError, csv.Error) as error:
+            raise ValueError(f"Malformed RECORD {record} line {number}: {error}") from error
+        if fields is None:
+            rows.append((line, None))
+            continue
+        if len(fields) != 3 or not fields[0] or "\0" in fields[0]:
+            raise ValueError(f"Malformed RECORD {record} line {number}")
+        rows.append((line, fields[0]))
+    return rows
+
+
+def _distribution_name(info_dir: Path) -> str:
+    metadata = info_dir / "METADATA"
+    name = None
+    if metadata.is_file():
+        with metadata.open(encoding="utf-8", errors="replace") as stream:
+            name = Parser().parse(stream, headersonly=True).get("Name")
+    if not name:
+        name = info_dir.name[: -len(".dist-info")].split("-", 1)[0]
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def _is_escaping_record_path(path: str) -> bool:
+    normalized = path.replace("\\", "/")
+    return (
+        normalized.startswith("/")
+        or PureWindowsPath(path).drive != ""
+        or ".." in normalized.split("/")
+    )
+
+
+def _is_launcher_record_path(path: str) -> bool:
+    # Venv launchers: Lib/site-packages -> ../../Scripts, lib/pythonX.Y/site-packages -> ../../../bin.
+    match = _LAUNCHER_RECORD_PATH.fullmatch(path.replace("\\", "/"))
+    return bool(match) and match.group(1) not in {".", ".."} and not path.lower().endswith(".pyi")
+
+
+def _is_stub_record_path(path: str, info_name: str) -> bool:
+    parts = _normalize_record_path(path).split("/")
+    if os.path.normcase(parts[0]) == os.path.normcase(info_name):
+        return True
+    if parts[-1].endswith(".pyi") or parts[-1] == "py.typed":
+        return True
+    return len(parts) > 1 and parts[0].endswith("-stubs") and parts[-1] == "METADATA.toml"
+
+
+def _normalize_record_path(path: str) -> str:
+    return posixpath.normpath(path.replace("\\", "/"))
+
+
+def _record_key(path: str) -> str:
+    return os.path.normcase(_normalize_record_path(path))
 
 
 def create_console_entrypoints(site_packages: Path, scripts_dir: Path) -> None:

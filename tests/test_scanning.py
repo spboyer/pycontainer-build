@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import os
 import sys
 from pathlib import Path
@@ -42,7 +43,7 @@ db['built'] = stamp.read_text()
 if 'version' in args:
     print(json.dumps({'application': 'grype', 'supportedDbSchema': 6,
                       'platform': mode.get('host', 'linux/amd64'),
-                      'version': mode.get('version', '0.119.0')}))
+                      'version': mode.get('version', '0.122.1')}))
 elif 'db' in args:
     if mode.get('db_error'): sys.exit(1)
     print(json.dumps(db))
@@ -68,12 +69,12 @@ else:
             'manifest': base64.b64encode(blob.read_bytes()).decode(),
             'config': base64.b64encode(configblob.read_bytes()).decode(),
             'architecture': imagecfg['architecture'], 'os': imagecfg['os'],
-            # Observed Grype 0.119.0 contract: uncompressed diffIDs and cataloged sizes.
+            # Observed Grype 0.122.1 contract: uncompressed diffIDs and cataloged sizes.
             'layers': [{'mediaType': layer['mediaType'], 'digest': diff_id, 'size': 0}
                        for layer, diff_id in zip(manifest['layers'],
                                                  imagecfg['rootfs']['diff_ids'])]}},
         'distro': {'name': 'debian', 'version': '12'},
-        'descriptor': {'name': 'grype', 'version': '0.119.0',
+        'descriptor': {'name': 'grype', 'version': '0.122.1',
                        'db': {'status': db, 'providers': {'debian': {'captured': built}}},
                        'configuration': cfg}}
     if mode.get('missing_matches'): del doc['matches']
@@ -92,7 +93,7 @@ else:
     cfg['db']['max-allowed-built-age'] = int(cfg['db']['max-allowed-built-age'][:-1]) * 3600 * 1000000000
     cfg['db']['max-update-check-frequency'] = 0
     if not cfg.get('match-upstream-kernel-headers'):
-        # Real Grype 0.119.0 default: inject kernel-header ignore rules.
+        # Real Grype 0.122.1 default: inject kernel-header ignore rules.
         cfg['ignore'] = cfg.get('ignore', []) + [{'package': {'name': 'linux-libc-dev', 'type': 'deb'},
                                                   'match-type': 'exact-indirect-match'}]
     if mode.get('kernel_option_dropped'): cfg.pop('match-upstream-kernel-headers', None)
@@ -185,7 +186,10 @@ def test_policy_overrides(tmp_path, monkeypatch, scanner, policy):
 
 @pytest.mark.parametrize("mode,category", [
     ({"version": "0.118.0"}, "scanner"),
-    ({"host": "windows/amd64"}, "unsupported"),
+    ({"version": "0.119.0"}, "scanner"),
+    ({"version": "0.122.0"}, "scanner"),
+    ({"host": "windows/arm64"}, "unsupported"),
+    ({"host": "windows/386"}, "unsupported"),
     ({"error": True}, "scanner"), ({"malformed": True}, "scanner"),
     ({"missing_matches": True}, "scanner"),
     ({"bad_config": True}, "scanner"),
@@ -213,6 +217,19 @@ def test_operational_errors_never_authorize_push(tmp_path, monkeypatch, scanner,
     with pytest.raises(ScanError):
         builder.push(show_progress=False)
     assert transfers == []
+
+
+def test_windows_amd64_scanner_host_scans_linux_image(tmp_path, monkeypatch, scanner):
+    scanner[1].write_text(json.dumps({"host": "windows/amd64"}))
+    builder = make_builder(tmp_path, monkeypatch, scanner)
+    builder.build()
+    report = json.loads((tmp_path / "output" / "vulnerabilities.json").read_text())
+    assert report["pycontainer"]["scanner"]["version"] == "0.122.1"
+    assert report["pycontainer"]["platform"] == "linux/amd64"
+    assert report["pycontainer"]["scan_status"] == "complete"
+    assert report["pycontainer"]["image_digest"] == builder.manifest_digest
+    calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
+    assert any(call[0].startswith("oci-dir:") for call in calls)
 
 
 def test_sarif_and_offline(tmp_path, monkeypatch, scanner):
@@ -340,10 +357,20 @@ def test_new_build_changes_scanned_digest(tmp_path, monkeypatch, scanner):
     assert report["source"]["target"]["manifestDigest"] == builder.manifest_digest
 
 
-def test_push_transfers_scanned_copy_even_if_output_changes(tmp_path, monkeypatch, scanner):
-    builder = make_builder(tmp_path, monkeypatch, scanner)
-    builder.build()
+@pytest.mark.parametrize("arguments", [False, True])
+def test_push_transfers_scanned_copy_even_if_output_changes(
+    tmp_path, monkeypatch, scanner, capsys, caplog, arguments,
+):
+    value = "private-registry"
+    options = {"build_args": {"REGISTRY": value}, "tag": "${REGISTRY}.example/app:latest"} if arguments else {}
+    builder = make_builder(tmp_path, monkeypatch, scanner, **options)
+    with caplog.at_level(logging.INFO):
+        builder.build()
     manifest = tmp_path / "output" / "blobs" / "sha256" / builder.manifest_digest.split(":")[1]
+    original = json.loads(manifest.read_text())
+    expected_blobs = [item["digest"] for item in original["layers"]] + [original["config"]["digest"]]
+    builder.layers = []
+    builder.config_digest = "sha256:" + "0" * 64
     scanner[1].write_text(json.dumps({"mutate_source": str(manifest)}))
     transferred = []
 
@@ -365,9 +392,13 @@ def test_push_transfers_scanned_copy_even_if_output_changes(tmp_path, monkeypatc
     monkeypatch.setattr("pycontainer.builder.RegistryClient", Client)
     monkeypatch.setattr("pycontainer.builder.get_registry_auth",
                         lambda *a, **kw: SimpleNamespace(bearer_token=None, username=None, password=None))
-    builder.push(show_progress=False)
+    builder.push()
+    assert transferred[:-1] == expected_blobs
     assert transferred[-1] == "latest"
     assert manifest.read_bytes() == b"changed source"
+    if arguments:
+        output = capsys.readouterr()
+        assert value not in output.out + output.err + caplog.text
 
 
 @pytest.mark.parametrize("severity", ["high", "critical", "unknown"])

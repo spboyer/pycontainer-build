@@ -21,11 +21,34 @@ on:
 permissions:
   contents: read
 
+# Only this CI workflow is superseded, never release/tag or manual evidence runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+
 jobs:
+  changes:
+    name: Select CI checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      core: ${{ steps.select.outputs.core }}
+      benchmark: ${{ steps.select.outputs.benchmark }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select checks from the complete Git diff
+        id: select
+        run: python3 scripts/ci_changes.py
+
   tests:
     name: Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 20 || 10 }}
     strategy:
       fail-fast: false
       matrix:
@@ -44,12 +67,18 @@ jobs:
       - name: Run hermetic tests
         env:
           PYTHONPATH: src
-        run: uv run --locked --group test python -m pytest tests -q -m "not registry_integration and not scanner_integration"
+        run: uv run --locked --group test python -m pytest tests -q --durations=20 -m "not registry_integration and not scanner_integration"
+      - name: Install optional pre-commit test tooling
+        run: uv pip install -r tests/pre-commit-requirements.txt
+      - name: Run hermetic pre-commit hook tests
+        run: uv run --locked --group test python -m pytest tests/test_pre_commit_hook.py -q
 
   # Evidence for #148, not a gate: populate a --cache-dir on each OS, then
   # restore every OS's cache into another absolute path and checkout location.
   cache-portability-populate:
     name: Cache portability populate (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 10
@@ -80,7 +109,8 @@ jobs:
 
   cache-portability-verify:
     name: Cache portability restore (${{ matrix.os }})
-    needs: cache-portability-populate
+    needs: [changes, cache-portability-populate]
+    if: needs.changes.outputs.core == 'true'
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 10
@@ -118,7 +148,8 @@ jobs:
 
   package-smoke:
     name: Isolated wheel and sdist smoke test
-    needs: tests
+    needs: [changes, tests]
+    if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -136,6 +167,8 @@ jobs:
 
   poetry-plugin:
     name: Poetry plugin contract
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -155,6 +188,8 @@ jobs:
 
   hatch-plugin:
     name: Hatch plugin contract
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -174,6 +209,8 @@ jobs:
 
   vscode-extension:
     name: VS Code extension contract
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -209,7 +246,8 @@ jobs:
 
   reusable-workflow-smoke:
     name: Reusable workflow source-install smoke
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: changes
+    if: needs.changes.outputs.core == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     uses: ./.github/workflows/pycontainer-build.yml
     with:
       python-version: "3.11"
@@ -224,8 +262,8 @@ jobs:
 
   runtime-check:
     name: Real OCI runtime check
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    needs: tests
+    if: needs.changes.outputs.core == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: [changes, tests]
     uses: ./.github/workflows/runtime-check.yml
     with:
       check-index: true
@@ -254,8 +292,8 @@ jobs:
 
   performance-baseline:
     name: Synthetic performance baseline
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs['run-benchmarks'])
-    needs: tests
+    if: (github.event_name == 'push' && needs.changes.outputs.benchmark == 'true') || (github.event_name == 'workflow_dispatch' && inputs['run-benchmarks'])
+    needs: [changes, tests]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -270,3 +308,41 @@ jobs:
           name: performance-${{ github.sha }}
           path: benchmark-results.json
           retention-days: 90
+
+  gate:
+    name: CI gate
+    if: always()
+    needs: [changes, tests, package-smoke, poetry-plugin, hatch-plugin, vscode-extension, reusable-workflow-smoke, runtime-check, registry-integration, performance-baseline]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every selected check to succeed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          REGISTRY_SELECTED: ${{ github.event_name == 'workflow_dispatch' && inputs['run-registry-integration'] }}
+          BENCHMARK_SELECTED: ${{ (github.event_name == 'push' && needs.changes.outputs.benchmark == 'true') || (github.event_name == 'workflow_dispatch' && inputs['run-benchmarks']) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          needs = json.loads(os.environ["NEEDS"])
+          changes = needs.pop("changes")
+          if changes["result"] != "success":
+              raise SystemExit("CI change selection did not succeed")
+          core = changes["outputs"].get("core")
+          if core not in {"true", "false"}:
+              raise SystemExit("CI change selection returned no valid core decision")
+          for name, job in needs.items():
+              selected = core == "true"
+              if name in {"runtime-check", "reusable-workflow-smoke"}:
+                  selected = selected and os.environ["FORK_PR"] != "true"
+              elif name == "registry-integration":
+                  selected = os.environ["REGISTRY_SELECTED"] == "true"
+              elif name == "performance-baseline":
+                  selected = os.environ["BENCHMARK_SELECTED"] == "true"
+              expected = "success" if selected else "skipped"
+              if job["result"] != expected:
+                  raise SystemExit(f"{name}: expected {expected}, got {job['result']}")
+          PY
