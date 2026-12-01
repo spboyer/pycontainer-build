@@ -313,6 +313,7 @@ class BuildConfig:
     release_notes_file: Optional[str] = None
     release_notes_label: str = DEFAULT_RELEASE_NOTES_LABEL
     build_args: Optional[Dict[str, BuildArgument]] = field(default=None, repr=False)
+    base_image_trust: Optional[Dict[str, str]] = None
     _resolved_build_args: Dict[str, str] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
@@ -336,6 +337,10 @@ class BuildConfig:
         from .release_notes import validate_release_notes_settings
         from .system_packages import validate_system_packages
 
+        if self.base_image_trust is not None:
+            from .base_trust import validate_trust_policy
+
+            validate_trust_policy(self.base_image_trust)
         self.validate_metadata()
         validate_release_notes_settings(self.release_notes_file, self.release_notes_label)
         self.system_packages = validate_system_packages(self.system_packages)
