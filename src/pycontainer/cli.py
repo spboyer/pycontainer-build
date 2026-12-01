@@ -6,11 +6,12 @@ from .config_loader import _declared_default_values, _validate_config, load_expl
 from .builder import ImageBuilder
 from .config_loader import load_config_file, merge_configs
 from .history import BuildHistory, HistoryStorageError
-from .build_args import redact_values, resolve_arguments
+from .build_args import ARGUMENT_NAME, redact_values, resolve_arguments
 from .effective_config import ConfigValidationError, NOT_PERFORMED, resolve_build_config
 from .fs_utils import output_directory_lock
 from .image_validation import finding_exit_code, validate_ignores, validate_image
 from .release_notes import DEFAULT_RELEASE_NOTES_LABEL, ReleaseNotesError
+from .scanning import GRYPE_VERSION
 from .devloop import (
     DevLoopError,
     TILT_PLACEHOLDER_TAG,
@@ -37,9 +38,11 @@ def _metadata_argument(value: str) -> tuple[str, str]:
         raise argparse.ArgumentTypeError("expected KEY=VALUE with a non-empty key")
     return key, item
 
-def _image_validation(output, tag, platform, ignores, format_, fail_on, expected_digest=None, redact=str):
+def _image_validation(output, tag, platform, ignores, format_, fail_on, expected_digest=None,
+                      redact=str, base_exposed_ports=None):
     try:
-        report=validate_image(output, tag=tag, platform=platform, ignores=ignores)
+        report=validate_image(output, tag=tag, platform=platform, ignores=ignores,
+                              base_exposed_ports=base_exposed_ports, redact=redact)
     except (OSError, ValueError) as exc:
         print(f"error: {redact(str(exc))}", file=sys.stderr)
         return 2
@@ -172,6 +175,9 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
     b.add_argument("--requirements",dest="requirements_file",help="Requirements file for dependency layer (takes precedence over auto-detected lockfiles and venvs)")
     b.add_argument("--lockfile",help="poetry.lock, Pipfile.lock, pdm.lock or uv.lock to stage dependencies from")
     b.add_argument("--no-lockfile",dest="use_lockfile",action="store_false",default=None,help="Ignore auto-detected lockfiles")
+    extra_options=b.add_mutually_exclusive_group()
+    extra_options.add_argument("--extra",dest="root_extras",action="append",default=None,metavar="NAME",help="Stage a root project extra from uv.lock (repeatable; replaces [build].root_extras)")
+    extra_options.add_argument("--no-extras",dest="root_extras",action="store_const",const=[],help="Clear [build].root_extras")
     b.add_argument("--strip-type-stubs",action="store_true",default=None,help="Remove .pyi files and stub-only distributions (types-*, *-stubs) from the dependency layer")
     if not validation:
         b.add_argument("--verbose","-v",action="store_true",default=None,help="Verbose output with detailed logging")
@@ -198,7 +204,7 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
     b.add_argument("--index-annotation",dest="index_annotations",action="append",type=_metadata_argument,metavar="KEY=VALUE",help="Set a local image-index annotation (repeatable)")
     b.add_argument("--release-notes",dest="release_notes_file",metavar="FILE",help="Embed a UTF-8 release notes file (max 8 KiB after LF normalization) as an image label; relative to the build context")
     b.add_argument("--release-notes-label",dest="release_notes_label",metavar="KEY",help=f"Label key for --release-notes (default: {DEFAULT_RELEASE_NOTES_LABEL})")
-    b.add_argument("--scan",action="store_true",default=None,help="Gate the generated image using optional Grype 0.119.0 (experimental)")
+    b.add_argument("--scan",action="store_true",default=None,help=f"Gate the generated image using optional Grype {GRYPE_VERSION} (experimental)")
     b.add_argument("--scan-executable",help="Grype executable path or name")
     b.add_argument("--scan-threshold",choices=SCAN_SEVERITIES,help="Fail at this severity or higher (default: high)")
     b.add_argument("--scan-unknown",choices=("fail","ignore"),help="Unknown severity policy (default: fail)")
@@ -209,6 +215,7 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
     b.add_argument("--scan-db-max-age-hours",type=int,help="Maximum database build age (default: 120 hours)")
     b.add_argument("--stop-signal",help="OCI StopSignal, e.g. SIGTERM or SIGRTMIN+3 (overrides the base image value)")
     b.add_argument("--volume",dest="volumes",action="append",help="Declare an absolute container path as an OCI volume (repeatable; merged with base volumes; metadata only, no mount is created)")
+    b.add_argument("--image-user",dest="user",metavar="USER[:GROUP]",help="OCI image User: user, uid, user:group, uid:gid, uid:group or user:gid; an empty value inherits the base image User (metadata only; names resolve in the target image at run time)")
 
 def main():
     _tolerate_unencodable_output()
@@ -258,6 +265,8 @@ def main():
     imp.add_argument("--force",action="store_true",help="Merge into an existing output file")
     imp.add_argument("--build-arg",action="append",default=[],metavar="KEY=VALUE",help="Value for a Dockerfile ARG (repeatable)")
     imp.add_argument("--shell",metavar="JSON",help='Shell for shell-form CMD/ENTRYPOINT conversion as a JSON array, e.g. \'["/bin/bash", "-c"]\' (default: ["/bin/sh", "-c"]); a later Dockerfile SHELL still applies')
+    imp.add_argument("--format",choices=("text","toml"),default="text",help="text (default): report and snippet; toml: TOML on stdout unless --output, report on stderr")
+    imp.add_argument("--strict",action="store_true",help="Fail on import warnings before writing or emitting configuration (exit 3)")
     # --- end import subcommand ---
     # --- init subcommand (templates and interactive wizard) ---
     from .init_config import DEFAULT_OUTPUT, TEMPLATES
@@ -335,14 +344,33 @@ def main():
         return
 
     if args.cmd=="import":
-        from .dockerfile_import import parse_shell_option, run_import
+        from .dockerfile_import import parse_shell_option, run_import_streams
+        if args.strict:
+            for item in args.build_arg:
+                key,separator,_=item.partition("=")
+                if not separator or not ARGUMENT_NAME.fullmatch(key):
+                    parser.error("--build-arg requires KEY=VALUE with a valid argument name.")
         build_args=dict(a.partition("=")[::2] for a in args.build_arg)
         try:
             shell=parse_shell_option(args.shell) if args.shell is not None else None
-            message,code=run_import(Path(args.dockerfile),Path(args.output) if args.output else None,args.force,build_args,shell)
+            stdout,stderr,code=run_import_streams(
+                Path(args.dockerfile),Path(args.output) if args.output else None,args.force,build_args,shell,
+                strict=args.strict,toml_only=args.format=="toml",
+            )
         except (FileNotFoundError,ValueError) as exc:
             parser.error(str(exc))
-        print(message)
+        if stderr:
+            print(stderr,file=sys.stderr)
+        if stdout:
+            if args.format=="toml":
+                stream=getattr(sys.stdout,"buffer",None)
+                if stream is None:
+                    sys.stdout.write(stdout)
+                else:
+                    sys.stdout.flush()
+                    stream.write(stdout.encode("utf-8"))
+            else:
+                print(stdout)
         raise SystemExit(code)
 
     if args.cmd=="validate" and args.validate_cmd=="image":
@@ -402,6 +430,7 @@ def main():
         'requirements_file': args.requirements_file,
         'lockfile': args.lockfile,
         'use_lockfile': args.use_lockfile,
+        'root_extras': args.root_extras,
         'strip_type_stubs': args.strip_type_stubs,
         'verbose': args.verbose,
         'dry_run': getattr(args,"dry_run",None),
@@ -427,6 +456,7 @@ def main():
         'scan_db_dir': args.scan_db_dir,
         'scan_db_max_age_hours': args.scan_db_max_age_hours,
         'stop_signal': args.stop_signal,
+        'user': args.user,
         'volumes': args.volumes,
         'insecure_registries': args.insecure_registries,
         'registry_ca_file': args.registry_ca_file,
@@ -542,7 +572,7 @@ def main():
                         Path(builder.config.output_dir),
                         "@" + builder.manifest_digest if multi else builder.config.tag,
                         platform, ignores, "text", "warning", expected_digest=image.manifest_digest,
-                        redact=cfg.redact,
+                        redact=cfg.redact, base_exposed_ports=image.base_exposed_ports,
                     )
                     if code:
                         raise SystemExit(code)

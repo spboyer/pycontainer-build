@@ -21,7 +21,11 @@ daemon without discussing the trade-off first.
 - `project.py`, `framework.py`, `fs_utils.py`: discovery and file selection.
 - `builder.py`: base pull, dependency/app tar layers, layout assembly, push.
 - `oci.py`: image configuration, descriptors, manifest and index serialization.
-- `cache.py`: optional local application-layer cache.
+- `healthcheck.py`: optional Docker `Healthcheck` metadata (`exec`/`none`);
+  replaces the base object wholesale, never interpolated; opt-in runtime check
+  `scripts/check_healthcheck_runtime.py`, see `docs/health-checks.md`.
+- `cache.py`: optional local application- and dependency-layer cache.
+- `dependency_cache.py`: dependency-layer cache key, eligibility and inventory.
 - `auth.py`, `registry_client.py`: credential providers and Registry v2 I/O.
 - `registry_cleanup.py`: `registry delete`/`prune` planning and confirmation.
   Deletion is by manifest digest and removes every aliased tag; never select a
@@ -68,6 +72,46 @@ key, so Windows and Linux caches are not interchangeable. The non-gating
 `cache-portability-*` CI jobs run `scripts/check_cache_portability.py` to record
 cross-OS restore outcomes.
 
+A staged dependency layer is reused only for a provably hash-pinned closure
+(lock selection, or fully `==`/`--hash` requirements including nested inputs);
+everything unprovable is an explicit `DependencyCacheMiss` with a secret-free
+reason. Keys hold target tags, Python, workdir, pip version, sanitized index
+identity (URLs with userinfo, credential-bearing paths or query values miss),
+the installer's exact target marker environment, locked manifest roots/extras
+and verifier backend, allowlisted ambient pip settings for plain requirements,
+type-stub stripping, and `INSTALLER_BACKEND`. Nonempty Python startup overrides (such as
+`PYTHONPATH`) are explicit misses even for locked installs; pip and the config
+probe ignore `PYTHONPATH`, but the builder process may not. A relative
+`PIP_CONFIG_FILE` is a miss for plain requirements. Plain requirements read
+pip's local configuration through the installed pip parser before lookup. The
+cache ignores `break-system-packages`, which the target installer's
+configuration filter already removes. Unknown settings still miss. On a
+miss, the installer uses private snapshots of keyed requirements, verified
+local find-links files, pip configuration and environment; snapshots are
+bounded by the staged size/file limits and removed after use. Unsupported or
+unsafe snapshots are explicit misses followed by uncached installs. Do not
+include their credentials in cache metadata or image layers. The snapshot
+protects cache identity, not all other image layers against concurrent context
+edits; see `README.md` for eligibility limits.
+
+HTTP(S), all-protocol and system proxies are explicit misses unless all hosts
+are bypassed; a configured pip proxy also makes plain requirements miss.
+Eligible locked installs use the key's captured no-proxy environment so a
+later proxy change cannot alter the installed source under that key.
+Netrc credentials, client certificates and explicit keyring providers are
+also misses; eligible installs disable netrc to prevent later authentication
+changes from altering the source selected under the key.
+
+A backend change that alters staged output or verification must bump
+`INSTALLER_BACKEND`; marker changes must also key the marker environment.
+Derive locked manifest roots and extras from the same manifest snapshot used
+for package selection; use those full-selection roots for cache keys and
+verification, including uncached installs. Recheck manifest containment
+before verification and after a cache hit. Preserve scanned requirement paths
+on hits for app-layer credential checks. The inventory entry is stored after
+the layer and must name its digest; a hit runs no pip install and makes no
+network requests.
+
 ## Setup and verified checks
 
 PowerShell examples, run from the repository root:
@@ -110,13 +154,27 @@ Real scanner checks are separately marked `scanner_integration` and excluded
 by default. They require an explicitly selected Grype executable and controlled
 database digest; see [vulnerability scanning](docs/vulnerability-scanning.md)
 for the opt-in command and coverage limits. Fake-executable tests do not prove
-real Grype compatibility or OS/Python whiteout handling. A real Grype 0.119.0
-`linux/amd64` acceptance run passed on 2026-11-22; native Windows is rejected
-and macOS/arm64 scanner hosts remain unvalidated.
+real Grype compatibility or OS/Python whiteout handling. The adapter pins
+Grype 0.122.1 and allows `windows/amd64` scanner hosts for Linux image layouts;
+other Windows hosts are rejected. Paired real 0.122.1 acceptance on
+Linux/amd64 and Windows/amd64 with the same controlled database is required
+before merge; historical runs do not validate this revision.
+macOS/arm64 scanner hosts remain unvalidated.
 
-The pull-request workflow runs hermetic tests on Linux and Windows with Python
-3.11 and 3.15. Distribution smoke checks build and install wheel/sdist artifacts
-in isolated virtual environments. `python benchmarks/run_build_benchmarks.py`
+Code pull requests and every main push run hermetic tests on Linux and Windows
+with Python 3.11 and 3.15. `scripts/ci_changes.py` skips core jobs only for PRs
+limited to `website/**`, root `README.md`/`AGENTS.md`, and `docs/**/*.md`;
+unknown paths and workflow changes run everything. The always-running `CI gate`
+requires selected checks to succeed, preserving non-gating cache portability
+and the fork-PR runtime exception. Main always runs full gates, even when a
+documentation push supersedes a code push. Same-PR and same-main-ref tests runs
+cancel older runs (including called runtime jobs); manual and release/tag runs
+remain independent. Main benchmarks skip documentation/website-only changes.
+The separate website workflow is unchanged. See `docs/TESTING.md`.
+The test-job timeout is 10 minutes on Linux and 20 minutes on
+Windows, including setup and pre-commit tests. Distribution smoke checks build
+and install wheel/sdist artifacts in isolated virtual environments.
+`python benchmarks/run_build_benchmarks.py`
 records repeatable synthetic app-only and local full-build trends; its synthetic
 base excludes registry pull/push and container startup. Benchmark timing is not
 a pass/fail gate. A passing layout assertion is not evidence that an image
@@ -140,7 +198,7 @@ These modes are not part of default pytest.
 
 `.github/workflows/runtime-check.yml` runs the full check natively on
 `linux/amd64` (`ubuntu-24.04`) and `linux/arm64` (`ubuntu-24.04-arm`) for
-same-repository PRs, pushes to main and release tags. Each target first runs
+selected same-repository code PRs, every main push and release tags. Each target first runs
 `tests/test_skopeo_tag_refs.py`, which requires Skopeo to select every
 configured tag through its `index.json` descriptor reference.
 `scripts/verify_runtime_evidence.py` then requires exactly one passing full
@@ -368,6 +426,15 @@ markers for the target (never the host) and installs the selection through
 index (`--isolated --no-deps --require-hashes`, `PIP_*` and pip config
 ignored), merged only when files are byte-identical. A format that cannot
 establish a package's index fails closed (PDM allows one effective index).
+PDM `static_urls` locks (#59, partial) install through `locked_artifacts.py`:
+the most specific target-compatible wheel per package is fetched from its
+recorded plain-HTTPS URL (no credentials, placeholders, query, fragment or
+redirects; no other source), hash-verified in host temp space and installed
+by name with `--isolated --no-deps --require-hashes --no-index --find-links`.
+Package-level `url`, file `url` without `static_urls`, mixed `url`/`file` rows,
+sdist-only packages and unsafe URLs fail with `LockfileError` before staging
+(active or inactive); diagnostics never echo URLs. Static locks bypass
+dependency-cache reads and writes until the key records their artifact URLs.
 For `linux/arm/v7`, lock selection and staged-wheel closure use the
 `platform_machine=armv7l` marker and the same variant-specific wheel tags as
 ordinary requirements.
@@ -391,6 +458,14 @@ mutually exclusive. Non-registry sources fail; never add an
 unconstrained fallback. Real lock fixtures live in `tests/fixtures/lockfiles`
 and are validated with `poetry check --lock`, `pipenv verify`,
 `pdm lock --check` and `uv lock --check`.
+Selected project extras (`root_extras`, `--extra`/`--no-extras`) are
+PEP 685-canonical and supported only for `uv.lock` (#25); the builder rejects
+other sources before pulling the base image. `_load_uv` seeds traversal with
+the selected extras' root edges and the verification roots include their
+manifest requirements; each applicable extra requirement must match one of
+that extra's own resolved root edges (a package reached elsewhere does not
+count). An empty selection must keep no-extra behavior and
+cache keys unchanged (the key adds `extras` only when nonempty).
 
 Read [the evidence and design](docs/plans/2026-11-19-performance-maintenance-design.md)
 and [the dependency-ordered plan](docs/plans/2026-11-19-maintenance-plan.md).

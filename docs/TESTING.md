@@ -26,7 +26,29 @@ time:
 uv run --locked --group test python -m pytest tests -q -o addopts= -m registry_integration
 ```
 
-The pull-request workflow checks Linux and Windows on Python 3.11 and 3.15.
+Code pull requests and every main push check Linux and Windows on Python 3.11
+and 3.15. New runs cancel superseded runs of the tests workflow for the same PR
+or main ref, including their in-flight reusable runtime jobs. Manual runs and
+release-tag runs remain independent; release runtime evidence is never reused
+from a cancelled CI run.
+
+The change-selection job reads the complete Git diff (both sides of renames).
+Only PRs limited to `website/**`, root `README.md`/`AGENTS.md`, or `docs/**/*.md`
+skip the Python matrix, packaging, plugin, cache-portability and runtime jobs.
+The separate website build/check gate remains unchanged. Workflow changes,
+unknown paths, and an empty or unavailable push baseline select all checks;
+Git diff errors fail CI. Every main push runs full code/runtime gates even for
+documentation changes, so superseding a code push cannot leave it unvalidated.
+The always-running `CI gate` requires every selected gating job to succeed,
+accepts only intentional skips, and preserves the existing fork-PR runtime
+exception. Cache-portability jobs remain non-gating.
+
+Main benchmark trends skip documentation/website-only changes; explicit manual
+benchmark and registry-integration inputs retain their behavior. The pinned
+setup-uv action already caches uv downloads on hosted PR/main runners; no second
+pip cache or additional cache service is needed.
+Test logs include the 20 slowest test phases to help
+identify future savings without dropping coverage.
 `uv run --locked --group build python scripts/smoke_distributions.py` builds
 wheel and sdist packages using the pinned build backend, installs each in a
 fresh virtual environment, and checks the installed CLI without installing
@@ -88,7 +110,7 @@ workflow runs this check on both native targets and uploads separate
 each target is validated only when its index check actually succeeds.
 
 The `Runtime image check` workflow runs it natively for `linux/amd64` and
-`linux/arm64` on same-repository pull requests, pushes to main and release
+`linux/arm64` on selected same-repository code pull requests, every push to main and release
 tags. Its gate runs `scripts/verify_runtime_evidence.py`, which passes only
 when every required target has exactly one passing full import/startup record
 for the current commit, workflow run and attempt, and every startup job

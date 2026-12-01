@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .builder import parse_platform
 from .build_args import EXPANDABLE_FIELDS, expand_field, redact_values, resolve_arguments
-from .config import BuildConfig
+from .config import BuildConfig, validate_exposed_ports
 from .config_loader import (
     BUILD_TABLE,
     ConfigValidationError,
@@ -38,6 +38,7 @@ CLI_FLAGS = {
     "cache_dir": "--cache-dir",
     "include_deps": "--include-deps",
     "requirements_file": "--requirements",
+    "root_extras": "--extra",
     "verbose": "--verbose",
     "dry_run": "--dry-run",
     "platform": "--platform",
@@ -46,6 +47,7 @@ CLI_FLAGS = {
     "system_packages": "--system-package",
     "detect_system_packages": "--no-detect-system-packages",
     "build_args": "--build-arg",
+    "user": "--image-user",
 }
 
 NOT_PERFORMED = (
@@ -69,6 +71,9 @@ CONSTRUCTOR_GROUPS = (
     ("generate_sbom",),
     ("tag", "tags", "semver_tags", "latest_tag"),
     ("platform",),
+    ("root_extras", "include_deps"),
+    ("user",),
+    ("healthcheck",),
 )
 
 
@@ -114,6 +119,7 @@ def semantic_errors(cfg: BuildConfig, origin) -> List[str]:
         check("platform", parse_platform, platform)
     check("base_image", lambda value: parse_local_image_reference(value) or parse_image_reference(value), cfg.base_image)
     check("tag", lambda _: cfg.all_tags(), cfg.tag)
+    check("exposed_ports", validate_exposed_ports, cfg.exposed_ports)
     check("include_paths", relative_context_path, *(cfg.include_paths or []))
     check("exclude_paths", relative_context_path, *cfg.exclude_paths)
     context = Path(cfg.context_dir)
@@ -195,7 +201,9 @@ def resolve_settings(
     try:
         cfg = BuildConfig(**merged)
     except ValueError as exc:
-        errors = _constructor_errors(expanded, origin) or [str(exc)]
+        errors = _constructor_errors(expanded, origin)
+        if not any(error.endswith(str(exc)) for error in errors):
+            errors.append(str(exc))
         for field in ("include_paths", "exclude_paths"):
             for value in expanded.get(field) or []:
                 try:

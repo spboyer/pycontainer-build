@@ -41,6 +41,7 @@ from pycontainer.devloop import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = REPO_ROOT / "examples"
 SUBPROCESS_TIMEOUT_SECONDS = 120
+SERVER_POLL_INTERVAL_SECONDS = 0.01
 DIGEST = "sha256:" + "a" * 64
 
 SITECUSTOMIZE = textwrap.dedent(
@@ -114,7 +115,11 @@ class FakeRegistry:
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.host = f"127.0.0.1:{self.server.server_port}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": SERVER_POLL_INTERVAL_SECONDS},
+            daemon=True,
+        )
 
     def __enter__(self):
         self.thread.start()
@@ -586,13 +591,14 @@ def test_devloop_cli_runtime_metadata_overrides(tmp_path, monkeypatch, recording
 
     run_cli(
         monkeypatch, command, "--config", str(config), "--stop-signal", "SIGTERM",
-        "--volume", "/data", "--volume", "/cache",
+        "--volume", "/data", "--volume", "/cache", "--image-user", "1000:1001",
         "--insecure-registry", "localhost:5000", "--registry-ca-file", str(ca_file),
         "--record-history", "--history-dir", str(tmp_path / "history"),
     )
     (builder,) = recording
     assert builder.config.stop_signal == "SIGTERM"
     assert builder.config.volumes == ["/data", "/cache"]
+    assert builder.config.user == "1000:1001"
     assert builder.config.insecure_registries == ["localhost:5000"]
     assert builder.config.registry_ca_file == str(ca_file)
     assert builder.config.record_history is True
