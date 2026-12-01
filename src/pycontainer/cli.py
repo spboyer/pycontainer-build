@@ -11,6 +11,7 @@ from .effective_config import ConfigValidationError, NOT_PERFORMED, resolve_buil
 from .fs_utils import output_directory_lock
 from .image_validation import finding_exit_code, validate_ignores, validate_image
 from .release_notes import DEFAULT_RELEASE_NOTES_LABEL, ReleaseNotesError
+from .scanning import GRYPE_VERSION
 from .devloop import (
     DevLoopError,
     TILT_PLACEHOLDER_TAG,
@@ -200,7 +201,7 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
     b.add_argument("--index-annotation",dest="index_annotations",action="append",type=_metadata_argument,metavar="KEY=VALUE",help="Set a local image-index annotation (repeatable)")
     b.add_argument("--release-notes",dest="release_notes_file",metavar="FILE",help="Embed a UTF-8 release notes file (max 8 KiB after LF normalization) as an image label; relative to the build context")
     b.add_argument("--release-notes-label",dest="release_notes_label",metavar="KEY",help=f"Label key for --release-notes (default: {DEFAULT_RELEASE_NOTES_LABEL})")
-    b.add_argument("--scan",action="store_true",default=None,help="Gate the generated image using optional Grype 0.119.0 (experimental)")
+    b.add_argument("--scan",action="store_true",default=None,help=f"Gate the generated image using optional Grype {GRYPE_VERSION} (experimental)")
     b.add_argument("--scan-executable",help="Grype executable path or name")
     b.add_argument("--scan-threshold",choices=SCAN_SEVERITIES,help="Fail at this severity or higher (default: high)")
     b.add_argument("--scan-unknown",choices=("fail","ignore"),help="Unknown severity policy (default: fail)")
