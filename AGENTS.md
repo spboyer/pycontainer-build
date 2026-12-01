@@ -138,17 +138,26 @@ uv run --locked --group test --group build --group hatch-plugin python -m pytest
 uv run --locked --group test --group build python -m pycontainer.cli build --dry-run --tag audit:local --context examples\fastapi-app
 ```
 
-Registry-pulling tests are explicitly marked `registry_integration` and are
+Real-registry tests are explicitly marked `registry_integration` and are
 excluded by default. Run them deliberately with
 `uv run --locked --group test python -m pytest tests -q -o addopts= -m registry_integration`;
-they make real base-image pulls and must have a bounded timeout. The lockfile
-pins development tools only; the core package continues to declare no runtime
+they require a bounded timeout and may pull base images or publish signing
+fixtures. Signing tests require explicit disposable-registry credentials and
+provider configuration; see `docs/image-signing.md`. The lockfile pins
+development tools only; the core package continues to declare no runtime
 dependencies. The excluded tests are:
 
 - `tests/test_base_image.py::test_dependency_layer_creation`
 - `tests/test_build_push.py::test_build_and_push_workflow`
 - `tests/test_oci_layout.py::test_oci_layout_structure`
 - `tests/test_oci_layout.py::test_tag_extraction`
+- `tests/test_signing_integration.py::test_real_provider_signs_and_independently_verifies` (eight provider/platform combinations)
+- `tests/test_signing_integration.py::test_real_provider_wrong_trust_fails_before_tags` (four Cosign mode/platform combinations)
+
+The opt-in `keyless-signing` dispatch job in `.github/workflows/tests.yml` runs
+the Cosign keyless subset with the workflow's GitHub OIDC identity; it is gated
+to a manual owner dispatch of the reviewed branch and expected SHA. See
+`docs/image-signing.md`.
 
 Real scanner checks are separately marked `scanner_integration` and excluded
 by default. They require an explicitly selected Grype executable and controlled
@@ -308,12 +317,14 @@ from real end-to-end builds. Do not promise speedups from synthetic results.
 
 ## Current limitations and work plan
 
+The core is published on version tags via PyPI Trusted Publishing in
+`release.yml` (environment `pypi`), after tests, exact-distribution smoke checks,
+native runtime evidence and GitHub release creation. See
+`docs/github-actions.md#package-releases` for approval and recovery rules.
+Plugins are published separately.
+
 These are known gaps, **not fixed behavior**:
 
-- PyPI installation of this project returned HTTP 404 during the 2026-11-19
-  audit; publication remains pending in #79. The plugins now declare the core
-  package dependency, so source installs must place the core and plugin in the
-  same host environment until publication.
 - The registry client does not read Docker `credsStore`, `credHelpers` or
   `DOCKER_CONFIG`. Skaffold/Tilt local-daemon handoff (`PUSH_IMAGE=false`,
   `custom_build(tag=...)`) and multi-platform dev-loop requests are rejected,
