@@ -9,6 +9,12 @@ This directory contains example applications demonstrating pycontainer-build int
 Project-scoped PyCharm, Vim, and Emacs commands, plus reusable GNU Make and
 Go Task templates for builds and dry-runs.
 
+### [uv-managed App](./uv-app/)
+
+A uv project with pycontainer-build pinned as a development dependency and
+built with `uv run pycontainer build --config pyproject.toml --dry-run`. See
+the [uv guide](../docs/uv.md).
+
 ### [FastAPI Application](./fastapi-app/)
 
 A complete FastAPI web application showcasing all integration methods:

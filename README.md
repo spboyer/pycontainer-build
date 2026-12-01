@@ -49,9 +49,12 @@ python -m pip install --no-deps -e .
 # Using uv (faster)
 uv pip install --no-deps -e .
 
-# Or run directly from a verified commit with uvx
-uvx --from git+https://github.com/spboyer/pycontainer-build.git@d3ee7e0f5a1f342a42f9a43ad4efd335ec0497b7 pycontainer build --tag myapp:latest
+# Or run a pinned release with uvx (see docs/uv.md for all uv workflows)
+uvx --from git+https://github.com/spboyer/pycontainer-build@v0.4.0 pycontainer build --tag myapp:latest
 ```
+
+See [Run pycontainer-build with uv](docs/uv.md) for tool installs, project
+dev dependencies and CI.
 
 ### Build Your First Image
 
