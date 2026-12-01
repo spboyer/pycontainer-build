@@ -32,8 +32,15 @@ This mirrors the elegant developer experience that .NET provides with its SDK's 
 
 ### Installation
 
-Requires Python 3.11 or newer. Until a package release is available, install
-from a repository checkout:
+Requires Python 3.11 or newer. Install a released version from PyPI:
+
+```bash
+pip install pycontainer-build
+# Or install as an isolated CLI tool
+uv tool install pycontainer-build
+```
+
+For source development or an immutable Git install:
 
 ```bash
 # From a repository checkout
@@ -300,9 +307,9 @@ Perfect for integration with:
 
 pycontainer-build integrates seamlessly with popular Python tools:
 
-The core package is not yet available from PyPI (release work is tracked in
-[#79](https://github.com/spboyer/pycontainer-build/issues/79)). Until then,
-follow each plugin's README for installing the core and plugin from source.
+The core is published on version tags via
+[PyPI Trusted Publishing](docs/github-actions.md#package-releases).
+Plugins are released separately; follow each plugin's README for source installs.
 
 ### Poetry Plugin
 

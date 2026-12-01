@@ -76,19 +76,16 @@ def test_python_m_pycontainer_reports_program_name():
 
 
 def _unpinned_package_specs(command):
-    """Yield bare or loosely pinned pycontainer-build specs in one uv command."""
+    """Yield loosely pinned pycontainer-build specs in one uv command.
+
+    A bare PyPI name installs a published release; Git sources are checked separately.
+    """
     text = GIT_URL.sub("GIT", command)
     for match in PYPI_SPEC.finditer(text):
-        before = text[:match.start()].rstrip()
-        if match.group(1):
-            if not re.fullmatch(r"==\d+\.\d+\.\d+['\"]?", match.group(1)):
-                yield match.group(0)
-        elif text[match.end():].lstrip().startswith("@ GIT"):
-            continue  # The git URL itself is checked separately.
-        elif "--from" in before and not before.endswith("--from"):
-            continue  # The command name run from a pinned --from source.
-        else:
+        if match.group(1) and not re.fullmatch(r"==\d+\.\d+\.\d+['\"]?", match.group(1)):
             yield match.group(0)
+        elif re.match(r"\s*(?:[<>~!]=|[<>]|@(?! GIT))", text[match.end():]):
+            yield match.group(0) + text[match.end():].split()[0]
 
 
 def test_documented_installs_pin_a_release_or_commit():

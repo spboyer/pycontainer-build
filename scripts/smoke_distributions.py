@@ -1,4 +1,6 @@
 """Build and smoke-test wheel and sdist installs in temporary virtual environments."""
+import argparse
+from email.parser import Parser
 import json
 import os
 import shutil
@@ -6,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import venv
 import zipfile
 from pathlib import Path
@@ -52,6 +55,46 @@ def _check_lockfile_fixtures(sdist: Path) -> None:
     ]
     if missing:
         raise RuntimeError(f"Source distribution is missing lockfile test fixtures: {', '.join(missing)}")
+
+
+def _check_metadata(artifact: Path) -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    metadata = Parser().parsestr(_metadata(artifact))
+    for field, expected in (
+        ("Name", project["name"]),
+        ("Version", project["version"]),
+        ("License-Expression", "MIT"),
+        ("License-File", "LICENSE"),
+    ):
+        if metadata.get_all(field) != [expected]:
+            raise RuntimeError(f"{artifact.name}: expected {field}: {expected}")
+    if metadata.get_all("Requires-Dist"):
+        raise RuntimeError(f"{artifact.name} declares runtime dependencies")
+
+    if artifact.suffix == ".whl":
+        with zipfile.ZipFile(artifact) as wheel:
+            name = next(name for name in wheel.namelist() if name.endswith(".dist-info/METADATA"))
+            license_text = wheel.read(name.removesuffix("METADATA") + "licenses/LICENSE")
+    else:
+        with tarfile.open(artifact, "r:gz") as source:
+            name = f"{artifact.name.removesuffix('.tar.gz')}/LICENSE"
+            member = source.extractfile(name)
+            if member is None:
+                raise RuntimeError(f"{artifact.name} is missing LICENSE")
+            license_text = member.read()
+    if license_text.decode("utf-8").replace("\r\n", "\n") != (ROOT / "LICENSE").read_text(encoding="utf-8"):
+        raise RuntimeError(f"{artifact.name} contains an unexpected LICENSE")
+
+
+def _artifacts(distributions: Path) -> tuple[Path, Path]:
+    artifacts = sorted(distributions.iterdir())
+    wheels = [path for path in artifacts if path.suffix == ".whl"]
+    sdists = [path for path in artifacts if path.name.endswith(".tar.gz")]
+    if len(artifacts) != 2 or len(wheels) != 1 or len(sdists) != 1:
+        raise RuntimeError("Expected exactly one wheel and one sdist, with no other files")
+    for artifact in artifacts:
+        _check_metadata(artifact)
+    return wheels[0], sdists[0]
 
 
 def _isolated_environment():
@@ -103,35 +146,34 @@ def _check_uv_tool_install(wheel: Path, temp: Path) -> None:
     print(f"PASS: uv tool install exposes {', '.join(CONSOLE_SCRIPTS)} ({wheel.name})")
 
 
-def main() -> None:
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dist-dir", type=Path, help="Smoke existing artifacts without rebuilding")
+    args = parser.parse_args(argv)
     with tempfile.TemporaryDirectory(prefix="pycontainer-package-smoke-") as temp_dir:
         temp = Path(temp_dir)
-        distributions = temp / "dist"
-        subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "build",
-                "--no-isolation",
-                "--outdir",
-                str(distributions),
-                str(ROOT),
-            ],
-            cwd=ROOT,
-            check=True,
-        )
+        distributions = args.dist_dir.resolve() if args.dist_dir is not None else temp / "dist"
+        if args.dist_dir is None:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "build",
+                    "--no-isolation",
+                    "--outdir",
+                    str(distributions),
+                    str(ROOT),
+                ],
+                cwd=ROOT,
+                check=True,
+            )
 
-        artifacts = sorted(distributions.iterdir())
-        wheel = next(path for path in artifacts if path.suffix == ".whl")
-        sdist = next(path for path in artifacts if path.name.endswith(".tar.gz"))
+        wheel, sdist = _artifacts(distributions)
 
         _check_lockfile_fixtures(sdist)
         _check_wheel_entry_points(wheel)
 
         for artifact in (wheel, sdist):
-            if any(line.startswith("Requires-Dist:") for line in _metadata(artifact).splitlines()):
-                raise RuntimeError(f"{artifact.name} declares runtime dependencies")
-
             environment = temp / artifact.name.replace(".", "-")
             venv.EnvBuilder(with_pip=True).create(environment)
             python = _python_in(environment)
