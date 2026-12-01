@@ -1316,6 +1316,15 @@ python -m pip install -e .
 
 ### Test a Build
 
+Repository CI keeps the Linux/Windows x Python 3.11/3.15 matrix and native
+amd64/arm64 runtime checks for code PRs and every main push. Documentation- or
+website-only PRs skip core jobs while retaining the separate website checks.
+Superseded same-PR/main tests runs are cancelled; manual and release-tag runs
+stay independent. An always-running CI gate checks selected job results, and
+main benchmarks skip documentation/website-only changes. See
+[current CI behavior](docs/TESTING.md#current-executable-checks) for exact paths,
+fork exceptions and runtime evidence requirements.
+
 ```bash
 # Create a test project
 mkdir test_app && cd test_app

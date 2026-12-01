@@ -16,10 +16,12 @@ RUN_ID = "12345"
 RUN_ATTEMPT = "2"
 
 
-def test_ci_concurrency_cancels_only_superseded_pull_request_runs():
+def test_ci_concurrency_supersedes_pr_and_main_but_not_manual_or_release_runs():
     workflow = (WORKFLOWS / "tests.yml").read_text()
-    assert "group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}" in workflow
-    assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in workflow
+    assert "group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}" in workflow
+    assert "cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}" in workflow
+    for name in ("release.yml", "runtime-check.yml"):
+        assert "concurrency:" not in (WORKFLOWS / name).read_text()
 
 
 def load_script(name):
