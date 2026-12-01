@@ -2,6 +2,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import List, Dict, Optional
 from .config import validate_user
+from .healthcheck import docker_healthcheck, validate_healthcheck
 from .metadata import REFERENCE_ANNOTATION, merge_image_labels, validate_metadata
 
 OCI_INDEX_MEDIA_TYPE = "application/vnd.oci.image.index.v1+json"
@@ -50,7 +51,7 @@ class OCIIndex:
         if annotations: idx["annotations"]={key: annotations[key] for key in sorted(annotations)}
         return idx
 
-def build_config_json(architecture, os_name, env, working_dir, entrypoint, exposed_ports, labels=None, user=None, cmd=None, base_config=None, layer_diff_ids=None, stop_signal=None, volumes=None, generated_labels=None):
+def build_config_json(architecture, os_name, env, working_dir, entrypoint, exposed_ports, labels=None, user=None, cmd=None, base_config=None, layer_diff_ids=None, stop_signal=None, volumes=None, generated_labels=None, healthcheck=None):
     """Build OCI config, optionally merging with base image config."""
     validate_user(user)
     base_labels=base_config.get('config',{}).get('Labels') if base_config else None
@@ -96,6 +97,9 @@ def build_config_json(architecture, os_name, env, working_dir, entrypoint, expos
     if volumes:
         merged_volumes=set(cfg["config"].get("Volumes") or {})|set(volumes)
         cfg["config"]["Volumes"]={path:{} for path in sorted(merged_volumes)}
+    if healthcheck is not None:
+        # A configured check replaces the whole base object; absent keeps it verbatim.
+        cfg["config"]["Healthcheck"]=docker_healthcheck(validate_healthcheck(healthcheck))
     return cfg
 
 def is_distroless(config: Dict) -> bool:

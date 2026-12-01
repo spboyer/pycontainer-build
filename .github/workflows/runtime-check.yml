@@ -164,6 +164,25 @@ jobs:
         run: |
           echo "Process-identity runtime check (linux/amd64 only; arm64 not validated): $OUTCOME" \
             >> "$GITHUB_STEP_SUMMARY"
+      - name: Check Docker health-check metadata
+        if: github.event_name == 'pull_request' && matrix.slug == 'linux-amd64'
+        working-directory: cmd-only-pr-head
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PYTHONPATH: src
+        run: |
+          test "$(git rev-parse HEAD)" = "$PR_HEAD"
+          env HOME="$(mktemp -d)" timeout 600 python scripts/check_healthcheck_runtime.py \
+            --platform linux/amd64 --evidence ../healthcheck-evidence.json
+      - name: Upload health-check evidence
+        if: always() && github.event_name == 'pull_request' && matrix.slug == 'linux-amd64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: healthcheck-runtime-evidence
+          path: healthcheck-evidence.json
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 90
 
   gate:
     name: Runtime evidence gate

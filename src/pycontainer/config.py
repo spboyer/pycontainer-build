@@ -280,6 +280,7 @@ class BuildConfig:
     security: Optional[dict] = None
     stop_signal: Optional[str] = None
     volumes: List[str] = field(default_factory=list)
+    healthcheck: Optional[dict] = None
     release_notes_file: Optional[str] = None
     release_notes_label: str = DEFAULT_RELEASE_NOTES_LABEL
     build_args: Optional[Dict[str, BuildArgument]] = field(default=None, repr=False)
@@ -332,6 +333,7 @@ class BuildConfig:
         if not isinstance(self.volumes, list):
             raise ValueError("volumes must be a list of absolute container paths.")
         self.volumes = list(dict.fromkeys(validate_volume(p) for p in self.volumes))
+        self.validate_healthcheck()
         if not isinstance(self.generate_sbom, (bool, str)):
             raise ValueError(
                 "generate_sbom must be a boolean or one of: spdx, cyclonedx"
@@ -404,6 +406,12 @@ class BuildConfig:
                 protect_reference=name != "labels",
             )
         validate_user(self.user)
+
+    def validate_healthcheck(self) -> None:
+        """Validate and canonicalize health-check settings, including after mutation."""
+        from .healthcheck import validate_healthcheck
+
+        self.healthcheck = validate_healthcheck(self.healthcheck)
 
     def all_tags(self) -> List[str]:
         """Return every full image reference this build is tagged with."""

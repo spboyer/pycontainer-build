@@ -1039,6 +1039,26 @@ Same-repository pull requests also run it on the native `linux/amd64` runner in
 `runtime-check.yml` and upload `process-identity-runtime-evidence`; `arm64` is
 not exercised.
 
+#### Health check (Docker metadata)
+
+An optional `[build.healthcheck]` table (`[tool.pycontainer.healthcheck]` in
+`pyproject.toml`) writes a Docker-compatible `Healthcheck` image-config object:
+
+```toml
+[build.healthcheck]
+mode = "exec"                      # or "none" to disable an inherited check
+command = ["/usr/local/bin/python", "/app/healthcheck.py"]
+interval-ms = 30000                # optional; also timeout-ms, start-period-ms
+retries = 3                        # optional
+```
+
+Without the table the base image's check is inherited unchanged; a configured
+table replaces the base object entirely. Unspecified timings are omitted so the
+runtime applies its defaults. The command runs without a shell and is not
+interpolated. Invalid settings fail before any pull or output. This is Docker
+Engine (Linux) metadata only; other runtimes and Kubernetes may ignore it. See
+[health-check metadata](docs/health-checks.md).
+
 `--config` also accepts a `pyproject.toml` whose settings live under
 `[tool.pycontainer]` (with `[tool.pycontainer.env]` and
 `[tool.pycontainer.labels]`), which is what `pycontainer import` generates.
@@ -1168,7 +1188,7 @@ in dry-run mode. Defaults are checked even when overridden.
 `output_dir`, `cache_dir`, `requirements_file`, `platform`, `stop_signal`,
 `volumes`, and the **values**
 of `env` and `labels`. Hyphenated setting aliases work too. Dictionary keys,
-SBOM formats, system-package declarations and other settings do not expand.
+SBOM formats, system-package declarations, `healthcheck` and other settings do not expand.
 `$$` escapes one literal dollar; bare `$NAME` stays literal. Inserted values
 are not rescanned, defaults do not reference other arguments, and no host
 environment lookup, expression evaluation or shell execution occurs.

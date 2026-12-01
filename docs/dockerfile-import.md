@@ -192,7 +192,8 @@ number: `RUN`, `COPY`/`ADD` (including `--from`), `HEALTHCHECK`,
 `SHELL` (even when applied), `ONBUILD`, `MAINTAINER`, unknown instructions,
 non-final stages (including their `VOLUME`/`STOPSIGNAL`), `FROM scratch`, UDP
 ports, undefined variables, invalid `STOPSIGNAL`/`VOLUME` values and
-shell-form commands on distroless bases.
+shell-form commands on distroless bases. `HEALTHCHECK` is not translated
+(#40); set it manually with a [`[build.healthcheck]`](health-checks.md) table.
 
 Because `RUN` is never executed, install dependencies on the host and use
 `include_deps = true` / `requirements_file`; project files are selected with
