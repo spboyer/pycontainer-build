@@ -15,8 +15,8 @@ tag workflows are not enabled.
 
 The `cimg/python:3.11` executor provides Python, pip and Git. The builder
 installs in a job-local venv from immutable merged commit
-`7bdec100c773d9a51e5aae63eb0d4456894ae43f`, rather than the unpublished PyPI
-package. Review pin updates when adopting newer releases. Each `run` step
+`7bdec100c773d9a51e5aae63eb0d4456894ae43f`, rather than a PyPI
+release. Review pin updates when adopting newer releases. Each `run` step
 activates the venv independently.
 
 Builds push a `CIRCLE_SHA1` tag to `IMAGE_REPOSITORY`. The helper reads the

@@ -164,6 +164,7 @@ registry or version.
 | Registry | Observed | Push/pull by digest and tag | `OCI-Subject` | Referrers API | ORAS 1.4.0 fetch/discover |
 |---|---|---|---|---|---|
 | zot (`ghcr.io/project-zot/zot-minimal:latest`) | 2026-11-22 | yes | confirmed | supported, server filter applied | yes |
+| zot minimal 2.1.23 (Windows loopback) | 2026-12-01 | yes | confirmed | supported, server filter applied | yes |
 | CNCF Distribution (`registry:3`) | 2026-11-22 | yes | unconfirmed | `not_found` (route not served) | fetch only |
 | ttl.sh (ephemeral public registry) | 2026-12-01 | yes | confirmed | supported, server filter applied | yes |
 
