@@ -83,6 +83,30 @@ def normalize_platforms(value: str) -> List[str]:
     return platforms
 
 
+UNSUPPORTED_IMAGE_OS = ("windows",)
+
+
+def validate_image_build_platforms(value) -> None:
+    """Reject image build targets whose OS this builder cannot produce.
+
+    Only build entry points apply this policy; generic platform parsing and
+    offline inspection of existing layouts stay unchanged.
+    """
+    if not isinstance(value, str):
+        return
+    unsupported = [
+        entry.strip()
+        for entry in value.split(",")
+        if entry.strip().split("/", 1)[0].lower() in UNSUPPORTED_IMAGE_OS
+    ]
+    if unsupported:
+        raise ValueError(
+            "Windows image build targets are not supported: "
+            f"{', '.join(unsupported)}. pycontainer-build produces Linux images "
+            "only; choose a linux/<arch> platform."
+        )
+
+
 def validate_insecure_registries(registries: List[str]) -> List[str]:
     """Normalize per-host plain-HTTP registry opt-ins (``host[:port]``)."""
     if not isinstance(registries, list):
@@ -304,6 +328,7 @@ class BuildConfig:
 
             resolve_tags(self.tag, self.tags, self.semver_tags, self.latest_tag)
         platforms = normalize_platforms(self.platform)
+        self.validate_build_platforms()
         if len(platforms) > 1:
             unsupported = [p for p in platforms if p not in MULTI_PLATFORM_TARGETS]
             if unsupported:
@@ -406,6 +431,13 @@ class BuildConfig:
             and self.sign_signature_format not in NOTATION_SIGNATURE_FORMATS
         ):
             raise ValueError("sign_signature_format must be jws or cose.")
+
+    def validate_build_platforms(self) -> None:
+        """Revalidate the image build targets, including after direct mutation."""
+        try:
+            validate_image_build_platforms(self.platform)
+        except ValueError as exc:
+            raise ValueError(self.redact(str(exc))) from None
 
     def target_platforms(self) -> List[str]:
         """Return the normalized, de-duplicated target platforms in request order."""
