@@ -158,13 +158,14 @@ pull by tag or digest, but not discovery through this API.
 
 ## Registry compatibility
 
-Observed on 2026-11-22 with the opt-in test below. This is not a support
-guarantee for any registry or version.
+Observed with the opt-in test below. This is not a support guarantee for any
+registry or version.
 
-| Registry | Push/pull by digest and tag | `OCI-Subject` | Referrers API | ORAS 1.4.0 fetch/discover |
-|---|---|---|---|---|
-| zot (`ghcr.io/project-zot/zot-minimal:latest`) | yes | confirmed | supported, server filter applied | yes |
-| CNCF Distribution (`registry:3`) | yes | unconfirmed | `not_found` (route not served) | fetch only |
+| Registry | Observed | Push/pull by digest and tag | `OCI-Subject` | Referrers API | ORAS 1.4.0 fetch/discover |
+|---|---|---|---|---|---|
+| zot (`ghcr.io/project-zot/zot-minimal:latest`) | 2026-11-22 | yes | confirmed | supported, server filter applied | yes |
+| CNCF Distribution (`registry:3`) | 2026-11-22 | yes | unconfirmed | `not_found` (route not served) | fetch only |
+| ttl.sh (ephemeral public registry) | 2026-12-01 | yes | confirmed | supported, server filter applied | yes |
 
 Other registries, including GHCR, ACR and Docker Hub, have not been verified by
 this project. Their behavior, including whether they accept unknown
