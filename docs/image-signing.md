@@ -30,9 +30,11 @@ remain unverified.
   credential helper or its own supported environment separately. For Notation,
   `NOTATION_USERNAME` and `NOTATION_PASSWORD` are also supported by Notation.
   Signer and verifier processes, and any plugins they start, inherit the
-  builder's environment unchanged, including unrelated variables such as
-  `REGISTRY_PASSWORD`; run signed pushes only with signer executables you trust
-  with that environment. On Windows, use a native executable, not a `.bat` or `.cmd` wrapper. Signer
+  builder's environment except pycontainer's own registry credentials
+  (`REGISTRY_USERNAME`, `REGISTRY_PASSWORD` and `REGISTRY_TOKEN`), which are
+  removed. Other variables, including `GITHUB_TOKEN`, provider settings and CI
+  OIDC request variables, are passed through; run signed pushes only with signer
+  executables you trust with that environment. On Windows, use a native executable, not a `.bat` or `.cmd` wrapper. Signer
   lookup ignores the current directory and relative `PATH` entries.
   Do not put passwords, tokens, private keys or secret-bearing URLs in flags,
   TOML, key references or logs.
