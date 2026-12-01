@@ -1,9 +1,17 @@
-import argparse, os, logging, sys
+import argparse, json, os, logging, sys
+from contextlib import ExitStack
 from pathlib import Path
-from .config import BuildConfig, SBOM_FORMATS, SIGNING_PROVIDERS, NOTATION_SIGNATURE_FORMATS
+from .config import SBOM_FORMATS, SCAN_SEVERITIES, SIGNING_PROVIDERS, NOTATION_SIGNATURE_FORMATS
+from .config_loader import _declared_default_values, _validate_config, load_explicit_file_config
 from .builder import ImageBuilder
-from .config_loader import config_from_file
-from .project import detect_python_version
+from .config_loader import load_config_file, merge_configs
+from .history import BuildHistory, HistoryStorageError
+from .build_args import ARGUMENT_NAME, redact_values, resolve_arguments
+from .effective_config import ConfigValidationError, NOT_PERFORMED, resolve_build_config
+from .fs_utils import output_directory_lock
+from .image_validation import finding_exit_code, validate_ignores, validate_image
+from .release_notes import DEFAULT_RELEASE_NOTES_LABEL, ReleaseNotesError
+from .scanning import GRYPE_VERSION
 from .devloop import (
     DevLoopError,
     TILT_PLACEHOLDER_TAG,
@@ -14,6 +22,90 @@ from .devloop import (
     write_reference,
 )
 
+class _BuildArgumentLogFilter(logging.Filter):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+
+    def filter(self, record):
+        record.msg = self.config.redact(record.getMessage())
+        record.args = ()
+        return True
+
+def _metadata_argument(value: str) -> tuple[str, str]:
+    key, separator, item = value.partition("=")
+    if not separator or not key.strip():
+        raise argparse.ArgumentTypeError("expected KEY=VALUE with a non-empty key")
+    return key, item
+
+def _image_validation(output, tag, platform, ignores, format_, fail_on, expected_digest=None,
+                      redact=str, base_exposed_ports=None):
+    try:
+        report=validate_image(output, tag=tag, platform=platform, ignores=ignores,
+                              base_exposed_ports=base_exposed_ports, redact=redact)
+    except (OSError, ValueError) as exc:
+        print(f"error: {redact(str(exc))}", file=sys.stderr)
+        return 2
+    if expected_digest is not None and report["image"]["digest"] != expected_digest:
+        print("error: the built image no longer matches the selected layout manifest.", file=sys.stderr)
+        return 2
+    if format_ == "json":
+        print(json.dumps(report, sort_keys=True))
+    else:
+        for finding in report["findings"]:
+            print(f"{finding['severity']}: {finding['rule_id']}: {finding['message']}")
+            print(f"  remediation: {finding['remediation']}")
+        if not report["findings"]:
+            print("No image validation findings.")
+        print("Base image provenance: unknown (PCB002 is deferred).")
+    return finding_exit_code(report, fail_on)
+
+def _declared_argument_redactor(declarations):
+    """Redact declared build-argument values, even when the declarations are invalid."""
+    values=_declared_default_values({"build_args": declarations})
+    return lambda message: redact_values(message, values)
+
+def _validate_image_command(parser, args):
+    for option in ("output", "tag", "platform", "config"):
+        if getattr(args, option) == "":
+            parser.error(f"--{option} must not be empty.")
+    ignores=list(args.ignore or [])
+    redact=str
+    if args.config is not None:
+        try:
+            table, config=load_explicit_file_config(Path(args.config))
+            redact=_declared_argument_redactor(config.get("build_args"))
+            _validate_config(config, table)
+            ignores=[*config.get("validate", {}).get("ignore", []), *ignores]
+        except (OSError, ValueError) as exc:
+            print(f"error: {redact(str(exc))}", file=sys.stderr)
+            raise SystemExit(2)
+    try:
+        validate_ignores(ignores)
+    except ValueError as exc:
+        parser.error(redact(str(exc)))
+    code=_image_validation(Path(args.output), args.tag, args.platform, ignores, args.format, args.fail_on, redact=redact)
+    if code:
+        raise SystemExit(code)
+
+INIT_TEMPLATE_OPTIONS = ("tag", "base_image", "context_dir", "app", "port", "platform", "include_deps")
+
+def _init_command(parser, args):
+    from .init_config import DEFAULT_OUTPUT, TEMPLATES, run_template, run_wizard
+    given=[name for name in (*INIT_TEMPLATE_OPTIONS, "output") if getattr(args, name) is not None]
+    if args.list_templates:
+        if given or args.force:
+            parser.error("--list-templates takes no other options.")
+        for name, spec in TEMPLATES.items():
+            print(f"{name}: {spec['description']}")
+        return
+    if args.interactive:
+        if given or args.force:
+            parser.error("--interactive asks for every setting; do not combine it with other options.")
+        raise SystemExit(run_wizard())
+    options={name: getattr(args, name) for name in INIT_TEMPLATE_OPTIONS if getattr(args, name) is not None}
+    raise SystemExit(run_template(args.template, args.output if args.output is not None else DEFAULT_OUTPUT, args.force, options))
+
 def _tolerate_unencodable_output():
     # Redirected output on Windows defaults to a legacy code page that cannot encode status symbols.
     for stream in (sys.stdout, sys.stderr):
@@ -23,8 +115,30 @@ def _tolerate_unencodable_output():
         try: "\u2713".encode(encoding)
         except (UnicodeEncodeError, LookupError): reconfigure(errors="replace")
 
-def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True):
-    b.add_argument("--config","-c",help="Path to pycontainer.toml config file")
+def _run_registry(parser, args):
+    from .blob_store import BlobIntegrityError
+    from .registry_cleanup import RegistryConfirmationError, run_delete, run_prune
+    from .registry_client import RegistryRequestError
+    if args.username and not (args.password or os.getenv('REGISTRY_PASSWORD')):
+        parser.error("--username requires --password or REGISTRY_PASSWORD.")
+    if args.username and not args.password:
+        args.password=os.getenv('REGISTRY_PASSWORD')
+    if args.registry_cmd=="prune" and args.keep<1:
+        parser.error("--keep must be at least 1.")
+    if args.registry_cmd=="prune" and args.page_size is not None and args.page_size<1:
+        parser.error("--page-size must be at least 1.")
+    try:
+        return run_delete(args) if args.registry_cmd=="delete" else run_prune(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+    except (RegistryRequestError, RegistryConfirmationError, BlobIntegrityError) as exc:
+        print(f"Error: {exc}",file=sys.stderr)
+        return 1
+
+def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,validation=False):
+    if not validation:
+        b.add_argument("--config","-c",help="Path to pycontainer.toml config file")
+    b.add_argument("--build-arg",action="append",default=[],metavar="KEY=VALUE",help="Override a declared build argument (repeatable; last wins; not a secret)")
     if tagging:
         b.add_argument("--tag",action="append",help="Image tag (repeatable; the first is the primary tag)")
         b.add_argument("--semver-tags",action="store_true",default=None,help="Also tag the minor and major versions (v1.2.3 -> v1.2, v1)")
@@ -48,24 +162,40 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True):
         b.add_argument("--sign-certificate-oidc-issuer",help="Expected Cosign keyless OIDC issuer, verified before tagging")
         b.add_argument("--username",help="Registry username (or use REGISTRY_USERNAME env var)")
         b.add_argument("--password",help="Registry password/token (or use env vars)")
+    b.add_argument("--insecure-registry",dest="insecure_registries",action="append",metavar="HOST[:PORT]",help="Use plain HTTP for this exact registry host[:port] (repeatable; unsafe outside trusted networks)")
+    b.add_argument("--registry-ca-file",metavar="PATH",help="Trust an additional PEM CA bundle for registry HTTPS (verification stays enabled)")
+    b.add_argument("--registry-mirror",dest="registry_mirrors",action="append",metavar="UPSTREAM=MIRROR",help="Pull base images from UPSTREAM through MIRROR host[:port] first (repeatable, tried in order; pushes never use mirrors)")
     b.add_argument("--include",dest="include_paths",action="append",help="Include a context-root-relative file or directory (repeatable)")
     b.add_argument("--exclude",dest="exclude_paths",action="append",help="Exclude a context-root-relative path or glob (repeatable)")
     b.add_argument("--no-default-excludes",dest="exclude_defaults",action="store_false",default=None,help="Include normally excluded generated, test, virtualenv, and VCS paths")
-    b.add_argument("--no-progress",action="store_true",help="Suppress progress output")
+    if not validation:
+        b.add_argument("--no-progress",action="store_true",help="Suppress progress output")
     b.add_argument("--no-cache",dest="use_cache",action="store_false",default=None,help="Disable layer caching, force full rebuild")
     b.add_argument("--cache-dir",help="Custom cache directory (default: ~/.pycontainer/cache)")
+    if not validation:
+        history_options=b.add_mutually_exclusive_group()
+        history_options.add_argument("--record-history",dest="record_history",action="store_true",default=None,help="Record private local build timing history")
+        history_options.add_argument("--no-record-history",dest="record_history",action="store_false",default=None,help="Disable local build history")
+        b.add_argument("--history-dir",help="Local history directory (default: ~/.pycontainer/history; does not enable recording)")
     b.add_argument(
         "--include-deps",
         action="store_true",
         default=None,
-        help="Stage target-compatible dependencies from a venv or requirements file",
+        help="Stage target-compatible dependencies from a lockfile, requirements file, or venv",
     )
-    b.add_argument("--requirements",dest="requirements_file",help="Requirements file for dependency layer")
-    b.add_argument("--verbose","-v",action="store_true",default=None,help="Verbose output with detailed logging")
+    b.add_argument("--requirements",dest="requirements_file",help="Requirements file for dependency layer (takes precedence over auto-detected lockfiles and venvs)")
+    b.add_argument("--lockfile",help="poetry.lock, Pipfile.lock, pdm.lock or uv.lock to stage dependencies from")
+    b.add_argument("--no-lockfile",dest="use_lockfile",action="store_false",default=None,help="Ignore auto-detected lockfiles")
+    extra_options=b.add_mutually_exclusive_group()
+    extra_options.add_argument("--extra",dest="root_extras",action="append",default=None,metavar="NAME",help="Stage a root project extra from uv.lock (repeatable; replaces [build].root_extras)")
+    extra_options.add_argument("--no-extras",dest="root_extras",action="store_const",const=[],help="Clear [build].root_extras")
+    b.add_argument("--strip-type-stubs",action="store_true",default=None,help="Remove .pyi files and stub-only distributions (types-*, *-stubs) from the dependency layer")
+    if not validation:
+        b.add_argument("--verbose","-v",action="store_true",default=None,help="Verbose output with detailed logging")
     if push:
         b.add_argument("--dry-run",action="store_true",default=None,help="Show build plan without building")
     if platform:
-        b.add_argument("--platform",help="Target platform (e.g., linux/amd64), or a comma-separated list (linux/amd64,linux/arm64) to build an OCI image index")
+        b.add_argument("--platform",help="Target platform (e.g., linux/amd64), or a comma-separated list of linux/amd64, linux/arm64 and linux/arm/v7 to build an OCI image index")
     b.add_argument("--no-reproducible",dest="reproducible",action="store_false",default=None,help="Disable reproducible builds")
     b.add_argument(
         "--sbom",
@@ -76,15 +206,63 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True):
         default=None,
         help="Generate an SBOM (default format: spdx; formats: spdx, cyclonedx)",
     )
+    b.add_argument("--squash",action="store_true",default=None,help="Flatten builder-created dependency and application layers into one layer (base layers are unchanged; loses layer-level cache reuse)")
+    b.add_argument("--analyze-layers",action="store_true",default=None,help="Report per-platform layer sizes, repeated content and squash savings to layer-analysis.json")
     b.add_argument("--system-package",dest="system_packages",action="append",help="Declare a system package the base image must provide, e.g. libpq5 (repeatable); verified, not installed")
     b.add_argument("--no-detect-system-packages",dest="detect_system_packages",action="store_false",default=None,help="Disable inferring system packages from Python dependencies")
+    b.add_argument("--label",dest="labels",action="append",type=_metadata_argument,metavar="KEY=VALUE",help="Set an image-config label (repeatable)")
+    b.add_argument("--manifest-annotation",dest="manifest_annotations",action="append",type=_metadata_argument,metavar="KEY=VALUE",help="Set an image-manifest annotation (repeatable)")
+    b.add_argument("--index-annotation",dest="index_annotations",action="append",type=_metadata_argument,metavar="KEY=VALUE",help="Set a local image-index annotation (repeatable)")
+    b.add_argument("--release-notes",dest="release_notes_file",metavar="FILE",help="Embed a UTF-8 release notes file (max 8 KiB after LF normalization) as an image label; relative to the build context")
+    b.add_argument("--release-notes-label",dest="release_notes_label",metavar="KEY",help=f"Label key for --release-notes (default: {DEFAULT_RELEASE_NOTES_LABEL})")
+    b.add_argument("--scan",action="store_true",default=None,help=f"Gate the generated image using optional Grype {GRYPE_VERSION} (experimental)")
+    b.add_argument("--scan-executable",help="Grype executable path or name")
+    b.add_argument("--scan-threshold",choices=SCAN_SEVERITIES,help="Fail at this severity or higher (default: high)")
+    b.add_argument("--scan-unknown",choices=("fail","ignore"),help="Unknown severity policy (default: fail)")
+    b.add_argument("--scan-report-format",choices=("json","sarif"),help="Report format (default: json)")
+    b.add_argument("--scan-report",help="Report destination (default: output directory)")
+    b.add_argument("--scan-offline",action="store_true",default=None,help="Use an imported database without updates; freshness still enforced")
+    b.add_argument("--scan-db-dir",help="Grype database cache (default: ~/.pycontainer/grype-db)")
+    b.add_argument("--scan-db-max-age-hours",type=int,help="Maximum database build age (default: 120 hours)")
+    b.add_argument("--stop-signal",help="OCI StopSignal, e.g. SIGTERM or SIGRTMIN+3 (overrides the base image value)")
+    b.add_argument("--volume",dest="volumes",action="append",help="Declare an absolute container path as an OCI volume (repeatable; merged with base volumes; metadata only, no mount is created)")
+    b.add_argument("--image-user",dest="user",metavar="USER[:GROUP]",help="OCI image User: user, uid, user:group, uid:gid, uid:group or user:gid; an empty value inherits the base image User (metadata only; names resolve in the target image at run time)")
 
 def main():
     _tolerate_unencodable_output()
     parser=argparse.ArgumentParser()
     sub=parser.add_subparsers(dest="cmd",required=True)
-    b=sub.add_parser("build")
+    b=sub.add_parser("build",help="Build an OCI image layout")
     _add_build_options(b)
+    b.add_argument("--validate",action="store_true",help="Validate the image after building and before pushing")
+    b.add_argument("--ignore",action="append",metavar="RULE",help="Ignore an image validation rule (requires --validate; repeatable)")
+    # --- validate subcommand ---
+    val=sub.add_parser("validate",help="Validate configuration or an OCI image offline")
+    val_sub=val.add_subparsers(dest="validate_cmd",metavar="{config,image}",required=True)
+    vc=val_sub.add_parser(
+        "config",
+        help="Validate the effective build configuration offline",
+        description="Resolve defaults, configuration files and CLI overrides exactly as 'build' does, "
+        "without building, pulling, pushing or touching the cache. Exit 0 when valid, 2 otherwise.",
+    )
+    vc.add_argument("paths",nargs="*",metavar="PATH",help="Configuration files to validate (default: build defaults)")
+    vc.add_argument("--config","-c",dest="config_paths",action="append",metavar="PATH",help="Validate a single configuration file")
+    _add_build_options(vc,push=False,validation=True)
+    vc.set_defaults(config=None,record_history=None,history_dir=None,verbose=None)
+    vi=val_sub.add_parser(
+        "image",
+        help="Verify and lint an existing OCI image layout offline",
+        description="Verify reachable OCI blobs, then lint the selected image. Exit 0 below the "
+        "failure threshold, 1 for findings, and 2 for usage, layout or integrity errors.",
+    )
+    vi.add_argument("--output",default="dist/image",help="OCI layout directory (default: dist/image)")
+    vi.add_argument("--tag",help="Select the OCI reference name")
+    vi.add_argument("--platform",help="Select the image platform (os/arch[/variant])")
+    vi.add_argument("--format",choices=("text","json"),default="text",help="Output format (default: text)")
+    vi.add_argument("--fail-on",choices=("warning","error"),default="warning",help="Minimum failing severity (default: warning)")
+    vi.add_argument("--config","-c",help="Read validation ignores from a configuration file")
+    vi.add_argument("--ignore",action="append",metavar="RULE",help="Ignore a rule ID (repeatable; extends config ignores)")
+    # --- end validate subcommand ---
     sk=sub.add_parser("skaffold-build",help="Build and push for a Skaffold custom buildCommand (reads IMAGE, BUILD_CONTEXT, PUSH_IMAGE, PLATFORMS)")
     _add_build_options(sk,tagging=False,context=False,push=False,platform=False)
     ti=sub.add_parser("tilt-build",help="Build and push for a Tilt custom_build with skips_local_docker=True (reads EXPECTED_REF)")
@@ -97,25 +275,152 @@ def main():
     imp.add_argument("--output","-o",help="Write settings to this pyproject.toml (default: print to stdout)")
     imp.add_argument("--force",action="store_true",help="Merge into an existing output file")
     imp.add_argument("--build-arg",action="append",default=[],metavar="KEY=VALUE",help="Value for a Dockerfile ARG (repeatable)")
+    imp.add_argument("--shell",metavar="JSON",help='Shell for shell-form CMD/ENTRYPOINT conversion as a JSON array, e.g. \'["/bin/bash", "-c"]\' (default: ["/bin/sh", "-c"]); a later Dockerfile SHELL still applies')
+    imp.add_argument("--format",choices=("text","toml"),default="text",help="text (default): report and snippet; toml: TOML on stdout unless --output, report on stderr")
+    imp.add_argument("--strict",action="store_true",help="Fail on import warnings before writing or emitting configuration (exit 3)")
     # --- end import subcommand ---
+    # --- init subcommand (templates and interactive wizard) ---
+    from .init_config import DEFAULT_OUTPUT, TEMPLATES
+    ini=sub.add_parser(
+        "init",
+        help="Create a build configuration file from a template or an interactive wizard",
+        description="Write a [build] configuration file offline. Existing files are never replaced "
+        "without --force; the wizard never replaces files.",
+    )
+    mode=ini.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--template","-t",choices=tuple(TEMPLATES),help="Generate a configuration from a template")
+    mode.add_argument("--interactive","-i",action="store_true",help="Answer prompts in a terminal (requires a TTY)")
+    mode.add_argument("--list-templates",action="store_true",help="List the available templates")
+    ini.add_argument("--output","-o",help=f"Relative output path (default: {DEFAULT_OUTPUT})")
+    ini.add_argument("--force",action="store_true",help="Replace an existing output file (templates only)")
+    ini.add_argument("--tag",help="Image tag (default: local/<context directory name>:latest)")
+    ini.add_argument("--base-image",help="Base image (default: python:<requires-python>-slim)")
+    ini.add_argument("--context",dest="context_dir",help="Build context directory (default: .)")
+    ini.add_argument("--app",help="Application target: module:app for fastapi/flask, module for generic")
+    ini.add_argument("--port",type=int,help="Exposed port (default: 8000 fastapi, 5000 flask, none generic)")
+    ini.add_argument("--platform",help="Target platform, e.g. linux/amd64 or linux/arm64")
+    ini.add_argument("--include-deps",action=argparse.BooleanOptionalAction,default=None,help="Stage dependencies (default: on for fastapi/flask)")
+    # --- end init subcommand ---
+    reg=sub.add_parser("registry",help="Delete or prune images in a registry")
+    reg_sub=reg.add_subparsers(dest="registry_cmd",required=True)
+    rd=reg_sub.add_parser("delete",help="Delete one manifest digest (removes every tag pointing to it)")
+    rd.add_argument("reference",help="Image reference with an explicit tag or @sha256 digest")
+    rp=reg_sub.add_parser("prune",help="Delete older semantic-version tags; dry run unless --execute")
+    rp.add_argument("repository",help="Repository without a tag, e.g. ghcr.io/user/app")
+    rp.add_argument("--keep",type=int,required=True,help="Number of highest semantic versions to keep (>= 1)")
+    rp.add_argument("--match",default="*",help="Glob selecting tags to consider (default: *)")
+    rp.add_argument("--protect",action="append",help="Glob of tags never pruned (repeatable)")
+    rp.add_argument("--page-size",type=int,help="Tags requested per page (registry may cap it)")
+    mode=rp.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run",action="store_true",help="Only print the plan (default)")
+    mode.add_argument("--execute",action="store_true",help="Delete the planned digests after confirmation")
+    for command in (rd, rp):
+        command.add_argument("--yes",action="store_true",help="Confirm deletion without prompting")
+        command.add_argument("--username",help="Registry username (or use REGISTRY_USERNAME env var)")
+        command.add_argument("--password",help="Registry password/token (or use env vars)")
+    rd.add_argument("--dry-run",action="store_true",help="Resolve and print the digest without deleting")
+    history=sub.add_parser("history",help="Inspect or delete local build history")
+    history_actions=history.add_subparsers(dest="history_action",required=True)
+    for action in ("list", "clear"):
+        command=history_actions.add_parser(action)
+        command.add_argument("--history-dir",help="Local history directory (default: ~/.pycontainer/history)")
+    gen=sub.add_parser("generate",help="Generate deployment artifacts for an existing image")
+    targets=gen.add_subparsers(dest="target",required=True)
+    kubernetes=targets.add_parser("kubernetes",help="Generate Kubernetes resources and a Helm chart")
+    compose=targets.add_parser("compose",help="Generate a Docker Compose service")
+    for target in (kubernetes,compose):
+        target.add_argument("--image",required=True,help="Existing image reference (no credentials)")
+        target.add_argument("--port",type=int,required=True,help="Container TCP port")
+        target.add_argument("--name",default="app",help="Resource/service name (default: app)")
+        target.add_argument("--output","-o",required=True,help="New output directory or file")
+    kubernetes.add_argument("--service-port",type=int,help="Kubernetes Service port (default: container port)")
+    compose.add_argument("--host-port",type=int,help="Compose loopback host port (default: container port)")
     args=parser.parse_args()
 
+    if args.cmd=="init":
+        _init_command(ini, args)
+        return
+    if args.cmd=="registry":
+        raise SystemExit(_run_registry(parser,args))
+    if args.cmd=="history":
+        try:
+            store=BuildHistory(args.history_dir)
+            if args.history_action=="list":
+                print(json.dumps(store.list(),indent=2))
+            else:
+                store.clear()
+                print("Build history cleared.")
+        except HistoryStorageError as exc:
+            parser.exit(1,f"Build history error: {exc}\n")
+        return
+
     if args.cmd=="import":
-        from .dockerfile_import import run_import
+        from .dockerfile_import import parse_shell_option, run_import_streams
+        if args.strict:
+            for item in args.build_arg:
+                key,separator,_=item.partition("=")
+                if not separator or not ARGUMENT_NAME.fullmatch(key):
+                    parser.error("--build-arg requires KEY=VALUE with a valid argument name.")
         build_args=dict(a.partition("=")[::2] for a in args.build_arg)
         try:
-            message,code=run_import(Path(args.dockerfile),Path(args.output) if args.output else None,args.force,build_args)
+            shell=parse_shell_option(args.shell) if args.shell is not None else None
+            stdout,stderr,code=run_import_streams(
+                Path(args.dockerfile),Path(args.output) if args.output else None,args.force,build_args,shell,
+                strict=args.strict,toml_only=args.format=="toml",
+            )
         except (FileNotFoundError,ValueError) as exc:
             parser.error(str(exc))
-        print(message)
+        if stderr:
+            print(stderr,file=sys.stderr)
+        if stdout:
+            if args.format=="toml":
+                stream=getattr(sys.stdout,"buffer",None)
+                if stream is None:
+                    sys.stdout.write(stdout)
+                else:
+                    sys.stdout.flush()
+                    stream.write(stdout.encode("utf-8"))
+            else:
+                print(stdout)
         raise SystemExit(code)
 
+    if args.cmd=="validate" and args.validate_cmd=="image":
+        _validate_image_command(vi, args)
+        return
+
+    if args.cmd=="build" and args.ignore and not args.validate:
+        b.error("--ignore requires --validate.")
+    if args.cmd=="generate":
+        from .deployment import generate_compose, generate_kubernetes
+        try:
+            if args.target=="kubernetes":
+                output=generate_kubernetes(
+                    args.image,args.port,Path(args.output),name=args.name,service_port=args.service_port
+                )
+            else:
+                output=generate_compose(
+                    args.image,args.port,Path(args.output),name=args.name,host_port=args.host_port
+                )
+        except (ValueError,OSError) as exc:
+            parser.error(str(exc))
+        print("Generated:",output)
+        return
+
     devloop=args.cmd in ("skaffold-build","tilt-build")
-    push=devloop or args.push
+    push=devloop or getattr(args,"push",False)
     username=getattr(args,"username",None)
     password=getattr(args,"password",None)
     if push and username and not (password or os.getenv('REGISTRY_PASSWORD')):
         parser.error("--username requires --password or REGISTRY_PASSWORD.")
+
+    registry_mirrors=None
+    if args.registry_mirrors:
+        registry_mirrors={}
+        for entry in args.registry_mirrors:
+            upstream,separator,mirror=entry.partition("=")
+            if not separator or not upstream or not mirror or "=" in mirror:
+                parser.error(f"Invalid --registry-mirror {entry!r}: expected UPSTREAM=MIRROR, e.g. docker.io=mirror.example.com.")
+            registry_mirrors.setdefault(upstream,[]).append(mirror)
 
     tag_args=getattr(args,"tag",None)
     cli_overrides={
@@ -130,8 +435,14 @@ def main():
         'exclude_defaults': args.exclude_defaults,
         'use_cache': args.use_cache,
         'cache_dir': args.cache_dir,
+        'record_history': args.record_history,
+        'history_dir': args.history_dir,
         'include_deps': args.include_deps,
         'requirements_file': args.requirements_file,
+        'lockfile': args.lockfile,
+        'use_lockfile': args.use_lockfile,
+        'root_extras': args.root_extras,
+        'strip_type_stubs': args.strip_type_stubs,
         'verbose': args.verbose,
         'dry_run': getattr(args,"dry_run",None),
         'platform': getattr(args,"platform",None),
@@ -150,8 +461,55 @@ def main():
         'sign_verify_key': getattr(args,"sign_verify_key",None),
         'sign_certificate_identity': getattr(args,"sign_certificate_identity",None),
         'sign_certificate_oidc_issuer': getattr(args,"sign_certificate_oidc_issuer",None),
+        'squash': args.squash,
+        'analyze_layers': args.analyze_layers,
+        'labels': dict(args.labels) if args.labels is not None else None,
+        'manifest_annotations': dict(args.manifest_annotations) if args.manifest_annotations is not None else None,
+        'index_annotations': dict(args.index_annotations) if args.index_annotations is not None else None,
+        'release_notes_file': args.release_notes_file,
+        'release_notes_label': args.release_notes_label,
+        'scan': args.scan,
+        'scan_executable': args.scan_executable,
+        'scan_threshold': args.scan_threshold,
+        'scan_unknown': args.scan_unknown,
+        'scan_report_format': args.scan_report_format,
+        'scan_report': args.scan_report,
+        'scan_offline': args.scan_offline,
+        'scan_db_dir': args.scan_db_dir,
+        'scan_db_max_age_hours': args.scan_db_max_age_hours,
+        'stop_signal': args.stop_signal,
+        'user': args.user,
+        'volumes': args.volumes,
+        'insecure_registries': args.insecure_registries,
+        'registry_ca_file': args.registry_ca_file,
+        'registry_mirrors': registry_mirrors,
     }
     cli_overrides={k:v for k,v in cli_overrides.items() if v is not None}
+
+    if args.cmd=="validate":
+        if args.config_paths and (len(args.config_paths)>1 or args.paths):
+            vc.error("use positional paths or a single --config path, not both.")
+        sources=args.config_paths or args.paths or [None]
+        invalid=0
+        for path in sources:
+            label=path if path is not None else "defaults (no configuration file)"
+            try:
+                cfg,table=resolve_build_config(Path(path) if path is not None else None,cli_overrides,args.build_arg)
+            except (OSError,ValueError) as exc:
+                invalid+=1
+                if isinstance(exc,ConfigValidationError):
+                    label=exc.redact(label)
+                for line in str(exc).splitlines():
+                    print(f"error: {label}: {line}",file=sys.stderr)
+            else:
+                print(f"ok: {cfg.redact(label)}"+(f" {table}" if table else ""))
+        print("Not performed (offline validation does not prove a successful build):")
+        for check in NOT_PERFORMED:
+            print(f"  - {check}")
+        if invalid:
+            print(f"{invalid} of {len(sources)} configuration(s) invalid.",file=sys.stderr)
+            raise SystemExit(2)
+        return
 
     push_target=getattr(args,"registry",None)
     try:
@@ -164,28 +522,22 @@ def main():
             push_target=tilt_expected_reference(os.environ,args.image)
             if push_target is None and not args.output_ref:
                 raise DevLoopError("--image requires --output-ref so Tilt can read the pushed reference.")
-            platform=single_platform(args.platform,"--platform")
-            if platform: cli_overrides['platform']=platform
             cli_overrides['tag']=push_target or f"{args.image}:{TILT_PLACEHOLDER_TAG}"
     except DevLoopError as exc:
-        parser.error(str(exc))
+        try:
+            file_config=load_config_file(Path(args.config)) if args.config else {}
+            declarations=merge_configs(file_config, {}).get("build_args", {})
+            resolved_args=resolve_arguments(declarations, args.build_arg)
+        except (OSError, ValueError) as config_error:
+            parser.error(str(config_error))
+        parser.error(redact_values(str(exc), resolved_args.values()))
     if devloop:
         # The tool owns the pushed reference; extra tags and dry runs would break its contract.
         cli_overrides.update(tags=[],semver_tags=False,latest_tag=False,dry_run=False)
 
     try:
-        if args.config:
-            cfg=config_from_file(Path(args.config), cli_overrides)
-        else:
-            cfg=BuildConfig(**cli_overrides)
-            if 'base_image' not in cli_overrides:
-                py_ver=detect_python_version(cfg.context_dir)
-                cfg.base_image=f"python:{py_ver}-slim"
-        if devloop:
-            platform=single_platform(cfg.platform,"platform")
-            if not platform: raise DevLoopError("platform must specify a single target platform.")
-            cfg.platform=platform
-    except (FileNotFoundError, ValueError) as exc:
+        cfg,_=resolve_build_config(Path(args.config) if args.config else None,cli_overrides,args.build_arg)
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
     if cfg.sign and not push:
@@ -193,29 +545,91 @@ def main():
     if cfg.sign and cfg.dry_run:
         parser.error("--sign cannot be used with --dry-run.")
 
+    validate = args.cmd=="build" and args.validate
+    if validate and cfg.dry_run:
+        b.error("--validate cannot be used with --dry-run.")
+    ignores=[*cfg.validate.get("ignore", []), *(getattr(args,"ignore",None) or [])]
+    try:
+        validate_ignores(ignores)
+    except ValueError as exc:
+        b.error(cfg.redact(str(exc)))
+    if devloop:
+        try:
+            source="--platform" if args.cmd=="tilt-build" and args.platform is not None else "platform"
+            platform=single_platform(cfg.platform,source)
+            if not platform: raise DevLoopError("platform must specify a single target platform.")
+            cfg.platform=platform
+        except DevLoopError as exc:
+            parser.error(cfg.redact(str(exc)))
+
     if cfg.verbose:
         logging.basicConfig(level=logging.DEBUG, format='%(levelname)s: %(message)s')
     else:
         logging.basicConfig(level=logging.INFO, format='%(message)s')
 
-    builder=ImageBuilder(cfg)
-    out=builder.build()
-    print("Built:", out)
-    
-    if push:
-        if username and not password:
-            password=os.getenv('REGISTRY_PASSWORD')
-        if args.cmd=="tilt-build" and push_target is None:
-            push_target=f"{args.image}:{tilt_content_tag(builder.manifest_digest)}"
-        pushed=builder.push(
-            registry_url=push_target,
-            username=username,
-            password=password,
-            show_progress=not args.no_progress,
-        )
-        if getattr(args,"output_ref",None):
-            write_reference(Path(args.output_ref),pushed)
-            print("Wrote image reference to", args.output_ref)
+    from .scanning import ScanError
+    log_filter = _BuildArgumentLogFilter(cfg)
+    handlers = list(logging.getLogger().handlers) if cfg.build_args else []
+    for handler in handlers:
+        handler.addFilter(log_filter)
+    try:
+        try:
+            builder=ImageBuilder(cfg)
+            out=builder.build()
+        except ReleaseNotesError as exc:
+            parser.error(cfg.redact(str(exc)))
+        except HistoryStorageError as exc:
+            parser.exit(1,f"Build history error: {cfg.redact(str(exc))}\n")
+        print("Built:", cfg.redact(str(out)))
+
+        with ExitStack() as stack:
+            if validate:
+                try:
+                    stack.enter_context(output_directory_lock(builder.config.output_dir))
+                except (OSError, RuntimeError) as exc:
+                    print(f"error: {cfg.redact(str(exc))}", file=sys.stderr)
+                    raise SystemExit(2)
+                images = builder.platform_images
+                multi = len(images) > 1
+                for image in images:
+                    platform = "/".join(image.platform[key] for key in ("os", "architecture") if key in image.platform)
+                    if image.platform.get("variant"):
+                        platform += "/" + image.platform["variant"]
+                    code=_image_validation(
+                        Path(builder.config.output_dir),
+                        "@" + builder.manifest_digest if multi else builder.config.tag,
+                        platform, ignores, "text", "warning", expected_digest=image.manifest_digest,
+                        redact=cfg.redact, base_exposed_ports=image.base_exposed_ports,
+                    )
+                    if code:
+                        raise SystemExit(code)
+
+            if push:
+                if username and not password:
+                    password=os.getenv('REGISTRY_PASSWORD')
+                if args.cmd=="tilt-build" and push_target is None:
+                    push_target=f"{args.image}:{tilt_content_tag(builder.manifest_digest)}"
+                push_options=dict(
+                    registry_url=push_target,
+                    username=username,
+                    password=password,
+                    show_progress=not args.no_progress,
+                )
+                if validate and cfg.scan:
+                    push_options["_output_locked"]=True
+                pushed=builder.push(**push_options)
+                if getattr(args,"output_ref",None):
+                    write_reference(Path(args.output_ref),pushed)
+                    print("Wrote image reference to", cfg.redact(str(args.output_ref)))
+    except ScanError as exc:
+        parser.exit(3 if exc.category == "findings" else 4, f"{cfg.redact(str(exc))}\n")
+    except (OSError, ValueError, RuntimeError) as exc:
+        if not cfg.build_args:
+            raise
+        parser.error(cfg.redact(str(exc)))
+    finally:
+        for handler in handlers:
+            handler.removeFilter(log_filter)
 
 if __name__=="__main__":
     main()

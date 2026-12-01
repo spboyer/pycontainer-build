@@ -1,6 +1,8 @@
+import hashlib
 import importlib.util
 import json
 import re
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,6 +14,14 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 COMMIT = "a" * 40
 RUN_ID = "12345"
 RUN_ATTEMPT = "2"
+
+
+def test_ci_concurrency_supersedes_pr_and_main_but_not_manual_or_release_runs():
+    workflow = (WORKFLOWS / "tests.yml").read_text()
+    assert "group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}" in workflow
+    assert "cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}" in workflow
+    for name in ("release.yml", "runtime-check.yml"):
+        assert "concurrency:" not in (WORKFLOWS / name).read_text()
 
 
 def load_script(name):
@@ -58,7 +68,7 @@ def write_records(directory, records):
         (subdir / "evidence.json").write_text(json.dumps(record))
 
 
-def run_verifier(tmp_path, records):
+def run_verifier(tmp_path, records, dependency_fixture="requirements"):
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     write_records(evidence, records)
@@ -70,9 +80,124 @@ def run_verifier(tmp_path, records):
         "--commit", COMMIT,
         "--run-id", RUN_ID,
         "--run-attempt", RUN_ATTEMPT,
+        "--dependency-fixture", dependency_fixture,
         "--summary", str(summary),
     ])
     return code, summary.read_text()
+
+
+def passing_lock_record(target):
+    record = passing_record(target)
+    digest, packages = verifier.expected_lock_fixture(target)
+    record.update(
+        dependency_fixture="lockfile",
+        fixture_path=verifier.LOCK_FIXTURE_PATH,
+        lock_digest=digest,
+        fixture_app_digest="sha256:" + hashlib.sha256(
+            (verifier.LOCK_FIXTURE / "app.py").read_bytes()
+        ).hexdigest(),
+        locked_packages=packages,
+        lock_archive_verification="passed",
+        lock_runtime_verification="passed",
+        container_stdout=verifier.LOCK_MARKER + "\n",
+    )
+    return record
+
+
+def test_lock_gate_requires_matching_committed_fixture_on_both_targets(tmp_path):
+    code, summary = run_verifier(
+        tmp_path, [passing_lock_record("linux/amd64"), passing_lock_record("linux/arm64")],
+        "lockfile",
+    )
+    assert code == 0
+    assert "| `linux/amd64` |" in summary
+    assert "| `linux/arm64` |" in summary
+    assert "archive hashes were separately verified" in summary
+    assert "Python only, not native binaries" in summary
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("dependency_fixture", "requirements", "dependency fixture"),
+        ("fixture_path", "other/fixture", "fixture path"),
+        ("lock_digest", "sha256:" + "0" * 64, "lock digest"),
+        ("fixture_app_digest", "sha256:" + "0" * 64, "fixture app digest"),
+        ("locked_packages", [], "locked packages"),
+        ("lock_archive_verification", "failed", "lock_archive_verification"),
+        ("lock_runtime_verification", "failed", "lock_runtime_verification"),
+        ("container_stdout", "pycontainer-runtime-dependency-ok\n", "runtime dependency marker"),
+        ("container_stdout", "noise\npycontainer-lockfile-runtime-ok\n", "runtime dependency marker"),
+        ("container_stdout", " pycontainer-lockfile-runtime-ok\n", "runtime dependency marker"),
+        ("commit", "b" * 40, "expected"),
+        ("run_id", "9", "run_id"),
+        ("run_attempt", "1", "run_attempt"),
+    ],
+)
+def test_lock_gate_rejects_mismatched_evidence(tmp_path, field, value, reason):
+    arm = passing_lock_record("linux/arm64")
+    arm[field] = value
+    code, summary = run_verifier(tmp_path, [passing_lock_record("linux/amd64"), arm], "lockfile")
+    assert code == 1
+    assert reason in summary.split("### Not validated")[1]
+
+
+def test_lock_gate_rejects_ordinary_requirements_evidence(tmp_path):
+    code, summary = run_verifier(
+        tmp_path, [passing_record("linux/amd64"), passing_record("linux/arm64")], "lockfile"
+    )
+    assert code == 1
+    assert summary.count("dependency fixture does not match lockfile") == 2
+
+
+@pytest.mark.parametrize("field", ["name", "version", "wheel_sha256", "module_sha256", "metadata_sha256"])
+def test_lock_gate_rejects_altered_locked_package_fields(field):
+    record = passing_lock_record("linux/amd64")
+    record["locked_packages"][0][field] = "altered"
+    assert "locked packages" in verifier.rejection_reason(
+        record, "linux/amd64", COMMIT, RUN_ID, RUN_ATTEMPT, "lockfile"
+    )
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        [],
+        ["--commit", COMMIT],
+        ["--commit", "abc", "--run-id", RUN_ID, "--run-attempt", RUN_ATTEMPT],
+    ],
+)
+def test_lock_gate_requires_exact_run_identity(tmp_path, identity):
+    with pytest.raises(SystemExit):
+        verifier.main([
+            "--evidence-dir", str(tmp_path), "--require", "linux/amd64",
+            "--dependency-fixture", "lockfile", *identity,
+        ])
+
+
+def test_lock_gate_rejects_modified_fixture_wheel(tmp_path, monkeypatch):
+    import shutil
+    fixture = tmp_path / "fixture"
+    shutil.copytree(verifier.LOCK_FIXTURE, fixture)
+    record = passing_lock_record("linux/amd64")
+    wheel = fixture / "wheelhouse" / "runtime_pure-1.0-py3-none-any.whl"
+    wheel.write_bytes(wheel.read_bytes() + b"bad")
+    monkeypatch.setattr(verifier, "LOCK_FIXTURE", fixture)
+    assert "committed lock fixture is invalid" in verifier.rejection_reason(
+        record, "linux/amd64", COMMIT, RUN_ID, RUN_ATTEMPT, "lockfile"
+    )
+
+
+def test_lock_gate_rejects_modified_fixture_assertion_script(tmp_path, monkeypatch):
+    import shutil
+    fixture = tmp_path / "fixture"
+    shutil.copytree(verifier.LOCK_FIXTURE, fixture)
+    record = passing_lock_record("linux/amd64")
+    (fixture / "app.py").write_text('print("pycontainer-lockfile-runtime-ok")\n')
+    monkeypatch.setattr(verifier, "LOCK_FIXTURE", fixture)
+    assert "fixture app digest" in verifier.rejection_reason(
+        record, "linux/amd64", COMMIT, RUN_ID, RUN_ATTEMPT, "lockfile"
+    )
 
 
 def test_gate_passes_only_with_full_evidence_for_every_target(tmp_path):
@@ -84,6 +209,86 @@ def test_gate_passes_only_with_full_evidence_for_every_target(tmp_path):
     assert "| `linux/amd64` |" in summary
     assert "| `linux/arm64` |" in summary
     assert "Not validated" not in summary
+
+
+@pytest.mark.parametrize(
+    ("shell_command", "mode"),
+    [(False, "oci-import-startup"), (True, "shell-command")],
+)
+@pytest.mark.parametrize("startup_fails", [False, True], ids=["passed", "failed-startup"])
+def test_runtime_modes_preserve_release_evidence_boundary(
+    tmp_path, monkeypatch, shell_command, mode, startup_fails
+):
+    configs = []
+    calls = []
+
+    class FakeBuilder:
+        def __init__(self, config):
+            configs.append(config)
+            self.config = config
+            self.manifest_digest = "sha256:" + "b" * 64
+            self.config_digest = "sha256:" + "c" * 64
+            self.layers = [SimpleNamespace(digest="sha256:" + "d" * 64)]
+
+        def build(self):
+            output = Path(self.config.output_dir)
+            output.mkdir()
+            (output / "sbom.json").write_text('{"name": "runtime-fixture"}')
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if command[:2] == ["docker", "version"]:
+            stdout = "linux/arm64" if ".Os" in command[-1] else "28.0.0"
+        elif command[:3] == ["docker", "image", "inspect"]:
+            stdout = "linux/arm64"
+        elif command[:2] == ["skopeo", "--version"]:
+            stdout = "skopeo version 1.13.3"
+        elif command[:2] == ["docker", "run"]:
+            if startup_fails:
+                raise subprocess.CalledProcessError(
+                    1, command, output="startup failed", stderr="container error"
+                )
+            stdout = (
+                runtime_check.SHELL_COMMAND_EXPECTED
+                if shell_command
+                else runtime_check.RUNTIME_MARKER + "\n"
+            )
+        else:
+            stdout = ""
+        return SimpleNamespace(stdout=stdout, stderr="", returncode=0)
+
+    monkeypatch.setattr(runtime_check, "ImageBuilder", FakeBuilder)
+    monkeypatch.setattr(runtime_check.shutil, "which", lambda name: name)
+    monkeypatch.setattr(runtime_check.subprocess, "run", run)
+    monkeypatch.setenv("GITHUB_SHA", COMMIT)
+    monkeypatch.setenv("GITHUB_RUN_ID", RUN_ID)
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", RUN_ATTEMPT)
+    evidence_path = tmp_path / "evidence.json"
+    args = ["--platform", "linux/arm64", "--evidence", str(evidence_path)]
+    if shell_command:
+        args += ["--shell-command", "--shell", '["/bin/bash", "-c"]']
+    if startup_fails:
+        with pytest.raises(subprocess.CalledProcessError):
+            runtime_check.main(args)
+    else:
+        runtime_check.main(args)
+    record = json.loads(evidence_path.read_text())
+
+    assert record["status"] == ("failed" if startup_fails else "passed")
+    assert record["mode"] == mode
+    assert configs[0].platform == "linux/arm64"
+    assert any(command[:3] == ["docker", "image", "rm"] for command in calls)
+    reason = verifier.rejection_reason(
+        record, "linux/arm64", COMMIT, RUN_ID, RUN_ATTEMPT
+    )
+    if startup_fails:
+        assert "CalledProcessError" in record["error"]
+        assert reason.startswith("check failed:")
+    elif shell_command:
+        assert configs[0].entrypoint[:2] == ["/bin/bash", "-c"]
+        assert "not a full OCI import and startup" in reason
+    else:
+        assert reason is None
 
 
 def _failed(record):
@@ -248,7 +453,8 @@ def test_runtime_check_records_failure_when_docker_is_missing(tmp_path, monkeypa
     assert "required executable not found: docker" in record["error"]
 
 
-def test_runtime_check_refuses_emulated_daemon(tmp_path, monkeypatch):
+@pytest.mark.parametrize("extra_args", [[], ["--shell-command"]], ids=["full", "shell"])
+def test_runtime_check_refuses_emulated_daemon(tmp_path, monkeypatch, extra_args):
     monkeypatch.setattr(runtime_check.shutil, "which", lambda name: f"/usr/bin/{name}")
 
     class Result:
@@ -263,11 +469,14 @@ def test_runtime_check_refuses_emulated_daemon(tmp_path, monkeypatch):
     evidence = tmp_path / "evidence.json"
 
     with pytest.raises(RuntimeError, match="emulated runs are not runtime evidence"):
-        runtime_check.main(["--platform", "linux/arm64", "--evidence", str(evidence)])
+        runtime_check.main(
+            ["--platform", "linux/arm64", "--evidence", str(evidence), *extra_args]
+        )
 
     record = json.loads(evidence.read_text())
     assert record["status"] == "failed"
     assert record["daemon_platform"] == "linux/amd64"
+    assert record["mode"] == ("shell-command" if extra_args else "oci-import-startup")
 
 
 def _mock_index_runtime(monkeypatch, target, *, fail_copy=False, wrong_config=False):
@@ -426,6 +635,13 @@ def test_runtime_workflow_requires_native_evidence_for_each_target():
     assert "--commit ${{ github.sha }}" in gate
     assert "--run-id ${{ github.run_id }}" in gate
     assert "--run-attempt ${{ github.run_attempt }}" in gate
+    workflow = (WORKFLOWS / "runtime-check.yml").read_text()
+    assert "dependency_fixture:" in workflow
+    assert "default: requirements" in workflow
+    assert "DEPENDENCY_FIXTURE: ${{ inputs.dependency_fixture || 'requirements' }}" in startup
+    assert "DEPENDENCY_FIXTURE: ${{ inputs.dependency_fixture || 'requirements' }}" in gate
+    assert '--dependency-fixture "$DEPENDENCY_FIXTURE"' in startup
+    assert '--dependency-fixture "$DEPENDENCY_FIXTURE"' in gate
 
 
 def test_pull_request_ci_runs_the_real_runtime_check():
@@ -433,6 +649,25 @@ def test_pull_request_ci_runs_the_real_runtime_check():
 
     assert "uses: ./.github/workflows/runtime-check.yml" in job
     assert "check-index: true" in job
+
+
+def test_pull_request_ci_keeps_bounded_windows_headroom_and_matrix():
+    job = job_block("tests.yml", "tests")
+
+    assert "timeout-minutes: ${{ matrix.os == 'windows-latest' && 20 || 10 }}" in job
+    assert "fail-fast: false" in job
+    assert "continue-on-error" not in job
+    assert "os: [ubuntu-latest, windows-latest]" in job
+    assert 'python-version: ["3.11", "3.15"]' in job
+    assert "pytest tests -q" in job
+    assert '-m "not registry_integration and not scanner_integration"' in job
+    assert "pytest tests/test_pre_commit_hook.py -q" in job
+
+
+def test_windows_squash_build_uses_utf8_output():
+    job = job_block("runtime-check.yml", "windows-squash-build")
+
+    assert "PYTHONIOENCODING: utf-8" in job
 
 
 def test_index_runtime_evidence_is_separate_from_release_evidence():

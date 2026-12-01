@@ -30,7 +30,8 @@ The separately opt-in signing tests publish unique tags and signatures to a
 disposable real registry and independently verify them with Cosign or
 Notation. They require explicit registry, key, OIDC identity and trust-policy
 configuration; see [image signing](image-signing.md#real-registry-tests).
-They do not run in the default suite or CI.
+They do not run in the default suite or automatically in CI. A separately gated
+manual workflow dispatch can exercise Cosign keyless signing.
 
 The opt-in generic artifact test, `tests/test_artifact_integration.py`, pushes
 a subject and a referring OCI 1.1 artifact to the repository named in
@@ -39,7 +40,30 @@ referrers. If `oras` is installed, it also checks the result with ORAS. Hermetic
 coverage of the same flows, using a synthetic loopback registry, is in
 `tests/test_artifact.py`. See [OCI artifacts](oci-artifacts.md#real-registry-tests).
 
-The pull-request workflow checks Linux and Windows on Python 3.11 and 3.15.
+Code pull requests and every main push check Linux and Windows on Python 3.11
+and 3.15. New runs cancel superseded runs of the tests workflow for the same PR
+or main ref, including their in-flight reusable runtime jobs. Manual runs and
+release-tag runs remain independent; release runtime evidence is never reused
+from a cancelled CI run.
+
+The change-selection job reads the complete Git diff (both sides of renames).
+Only PRs limited to `website/**`, root `README.md`/`AGENTS.md`, or `docs/**/*.md`
+skip the Python matrix, packaging, plugin, cache-portability and runtime jobs.
+The separate website build/check gate remains unchanged. Workflow changes,
+unknown paths, and an empty or unavailable push baseline select all checks;
+Git diff errors fail CI. Every main push runs full code/runtime gates even for
+documentation changes, so superseding a code push cannot leave it unvalidated.
+The always-running `CI gate` requires every selected gating job to succeed,
+accepts only intentional skips, and preserves the existing fork-PR runtime
+exception. A manually selected keyless preflight or signing matrix must also
+succeed. Cache-portability jobs remain non-gating.
+
+Main benchmark trends skip documentation/website-only changes; explicit manual
+benchmark and registry-integration inputs retain their behavior. The pinned
+setup-uv action already caches uv downloads on hosted PR/main runners; no second
+pip cache or additional cache service is needed.
+Test logs include the 20 slowest test phases to help
+identify future savings without dropping coverage.
 `uv run --locked --group build python scripts/smoke_distributions.py` builds
 wheel and sdist packages using the pinned build backend, installs each in a
 fresh virtual environment, and checks the installed CLI without installing
@@ -55,6 +79,30 @@ and runtime startup. Per-sample peak RSS includes Python startup/imports;
 `tracemalloc` reports Python-tracked allocations during builder construction,
 build work, or the transfer. Compare only matching environments and fixture
 settings; no timing threshold is enforced.
+
+The `registry-network-*` cases run a separate-process loopback registry with
+injected per-request delay (`--request-delay-ms`) and bandwidth
+(`--bandwidth-mbit`, `0` for unlimited, shared or `--bandwidth-scope
+per-connection`). For each `--layer-layouts` entry (`COUNTxMIB` or
+`MIB+MIB+...`) and `--network-repetitions` sample, they time the real
+sequential base pull, local build, cold push and repeat push, then interleave
+benchmark-only `RegistryClient` probes with one and `--probe-workers` workers.
+Every sample uses fresh repositories, so registry and local caches are cold;
+the sequential and both probe variants pull byte-identical base blobs from
+separate repositories. The projected saving is the paired 1-worker minus
+N-worker probe transfer time, with its share taken against the product pull,
+local build and push total. It is an estimate of concurrency headroom,
+not a measured product speedup. The delay approximates one round trip per HTTP
+request; real HTTPS without connection reuse pays several. Pass
+`--layer-layouts` with no value to skip these cases.
+
+Include client construction when comparing push lifecycles: TLS opener setup
+can dominate small or already-present uploads. The blob opener is initialized
+lazily under a per-client lock, so push-only clients avoid that setup while
+concurrent first blob pulls still share one opener and one verifying TLS
+context retained by the client. The product-path push
+timings include client construction; the probe push timings reuse a client
+constructed outside the timed region.
 
 For a real OCI import and startup check on Linux/WSL, install Skopeo,
 start a Docker daemon, and allow the builder to pull the selected registry base
@@ -77,7 +125,7 @@ workflow runs this check on both native targets and uploads separate
 each target is validated only when its index check actually succeeds.
 
 The `Runtime image check` workflow runs it natively for `linux/amd64` and
-`linux/arm64` on same-repository pull requests, pushes to main and release
+`linux/arm64` on selected same-repository code pull requests, every push to main and release
 tags. Its gate runs `scripts/verify_runtime_evidence.py`, which passes only
 when every required target has exactly one passing full import/startup record
 for the current commit, workflow run and attempt, and every startup job
@@ -89,6 +137,20 @@ produces evidence in the same attempt. A release cannot be created unless the
 gate passes and the release job re-verifies evidence for its own attempt. The
 release notes include the validated targets.
 Licensing and PyPI publication remain separate owner decisions (#79).
+
+For opt-in lockfile startup evidence, choose `dependency_fixture: lockfile`
+when manually dispatching `Runtime image check`, or add
+`--dependency-fixture lockfile` to the command above. The committed
+`tests/fixtures/runtime-lock` fixture contains offline wheels and a hashed
+uv lock. The script checks each selected wheel archive against the lock before
+staging; the started container separately checks distribution names and
+versions, imports, and installed module and METADATA hashes derived from those
+verified wheels. The platform-tagged wheels contain Python only and do not test
+native binaries. The evidence records the fixture path, lock digest,
+assertion-script digest, package hashes and the two checks separately. The lock
+gate compares these with its committed fixture and requires the same commit,
+run and attempt for both native targets. Manual lock runs do not replace the
+default requirements release gate.
 
 ## Overview
 

@@ -4,10 +4,13 @@ import hashlib
 import io
 import json
 import logging
+import ssl
+import threading
 import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from email.message import Message
@@ -16,6 +19,7 @@ import pytest
 
 from pycontainer.blob_store import BlobIntegrityError
 from pycontainer.registry_client import (
+    MAX_ERROR_BODY_BYTES,
     MAX_REQUEST_RETRIES,
     TRANSFER_CHUNK_SIZE,
     RegistryAuthenticationError,
@@ -23,7 +27,6 @@ from pycontainer.registry_client import (
     RegistryQuotaError,
     RegistryRateLimitError,
     RegistryRequestError,
-    SafeRegistryRedirect,
     _retry_delay,
     parse_image_reference,
 )
@@ -59,87 +62,119 @@ def _http_error(url, status, headers=None, body=b""):
     )
 
 
-def test_registry_redirect_preserves_same_origin_auth_and_strips_cross_origin_auth():
-    handler = SafeRegistryRedirect()
-    request = urllib.request.Request(
-        "https://registry.example/v2/app/manifests/test",
-        headers={"Authorization": "Bearer synthetic-secret", "Cookie": "secret=synthetic"},
-    )
-    same = handler.redirect_request(
-        request, None, 302, "redirect", {}, "https://registry.example/new"
-    )
-    cross = handler.redirect_request(
-        request, None, 302, "redirect", {}, "https://storage.example/new"
-    )
-    assert same.get_header("Authorization") == "Bearer synthetic-secret"
-    assert cross.get_header("Authorization") is None
-    assert cross.get_header("Cookie") is None
-
-
-@pytest.mark.parametrize(
-    "target", ["http://storage.example/blob", "https://user:secret@storage.example/blob", "https://[bad"]
-)
-def test_registry_redirect_rejects_insecure_or_embedded_credentials(target):
-    handler = SafeRegistryRedirect()
-    request = urllib.request.Request("https://registry.example/v2/app")
-    with pytest.raises(RegistryRequestError, match="HTTPS"):
-        handler.redirect_request(request, None, 302, "redirect", {}, target)
-
-
-def test_manifest_and_token_requests_use_safe_redirect_handler(monkeypatch):
-    client = RegistryClient("registry.example", "team/app", auth_token="synthetic-secret")
-    redirected = []
-
-    def fake_opener(handler):
-        assert isinstance(handler, SafeRegistryRedirect)
-
-        class Opener:
-            def open(self, request, timeout):
-                target = handler.redirect_request(
-                    request, None, 302, "redirect", {}, "https://storage.example/resource"
-                )
-                redirected.append(target)
-                return _Response(b'{"token":"temporary"}')
-
-        return Opener()
-
-    monkeypatch.setattr("pycontainer.registry_client.urllib.request.build_opener", fake_opener)
-    client._make_request("GET", "https://registry.example/v2/team/app/manifests/latest")
-    assert client._get_bearer_token({"realm": "https://auth.example/token"}) == "temporary"
-    assert all(request.get_header("Authorization") is None for request in redirected)
-
-
-@pytest.mark.parametrize("realm", ["http://auth.example/token", "https://user:secret@auth.example/token"])
-def test_token_exchange_rejects_unsafe_realms(monkeypatch, realm):
-    client = RegistryClient("registry.example", "team/app", username="user", password="secret")
-    monkeypatch.setattr(
-        "pycontainer.registry_client._open_registry_request",
-        lambda *args, **kwargs: pytest.fail("unsafe token realm must not be contacted"),
-    )
-    with pytest.raises(RegistryAuthenticationError, match="HTTPS"):
-        client._get_bearer_token({"realm": realm})
-
-
-def test_only_unauthenticated_same_origin_loopback_http_is_allowed(monkeypatch):
+@pytest.mark.parametrize("blob", [False, True])
+def test_auth_replay_failure_does_not_expose_challenge_context(monkeypatch, blob):
     client = RegistryClient("registry.example", "team/app")
-    client.base_url = "http://127.0.0.1:12345/v2"
-    monkeypatch.setattr(
-        "pycontainer.registry_client._open_registry_request",
-        lambda request, timeout: _Response(b"ok"),
-    )
-    assert client._make_request("GET", "http://127.0.0.1:12345/v2/test")[0] == 200
-    with pytest.raises(RegistryRequestError, match="HTTPS"):
-        client._make_request(
-            "GET", "http://127.0.0.1:12345/v2/test",
-            headers={"Authorization": "Bearer synthetic-secret"},
+    secret = "synthetic-challenge-secret"
+    attempts = 0
+
+    def open_request(request, timeout):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            headers = Message()
+            headers["Www-Authenticate"] = 'Bearer realm="https://auth.example/token"'
+            raise urllib.error.HTTPError(
+                request.full_url, 401, secret, headers, io.BytesIO()
+            )
+        raise ValueError("replay failed")
+
+    monkeypatch.setattr(client, "_get_bearer_token", lambda params: "token")
+    monkeypatch.setattr(client._get_blob_opener() if blob else client._opener, "open", open_request)
+    with pytest.raises(ValueError) as error:
+        if blob:
+            client._open_blob_response(f"{client.base_url}/blobs/test")
+        else:
+            client._make_request("GET", f"{client.base_url}/test")
+    assert secret not in "".join(traceback.format_exception(error.value))
+
+
+def test_upload_auth_rewind_failure_does_not_expose_challenge_context(monkeypatch):
+    client = RegistryClient("registry.example", "team/app")
+    secret = "synthetic-challenge-secret"
+
+    class BrokenRewind(io.BytesIO):
+        seeks = 0
+
+        def seek(self, offset, whence=0):
+            self.seeks += 1
+            if self.seeks > 1:
+                raise ValueError("rewind failed")
+            return super().seek(offset, whence)
+
+    def reject(request, timeout):
+        headers = Message()
+        headers["Www-Authenticate"] = 'Bearer realm="https://auth.example/token"'
+        raise urllib.error.HTTPError(request.full_url, 401, secret, headers, io.BytesIO())
+
+    monkeypatch.setattr(client, "_get_bearer_token", lambda params: "token")
+    monkeypatch.setattr(client._opener, "open", reject)
+    with pytest.raises(ValueError) as error:
+        client._make_request("PUT", f"{client.base_url}/upload", data=BrokenRewind(b"x"))
+    assert secret not in "".join(traceback.format_exception(error.value))
+
+
+def test_concurrent_initial_challenges_reuse_acquired_token(monkeypatch):
+    client = RegistryClient("registry.example", "team/app")
+    initial_requests = threading.Barrier(2)
+    replay_completed = threading.Event()
+    acquisitions = []
+
+    def acquire(_params):
+        acquisitions.append(True)
+        return "shared-token"
+
+    def open_request(request, timeout):
+        if request.get_header("Authorization") == "Bearer shared-token":
+            replay_completed.set()
+            return _Response(b"ok")
+        if initial_requests.wait(timeout=10) == 1:
+            assert replay_completed.wait(timeout=10)
+        raise _http_error(
+            request.full_url, 401,
+            {"Www-Authenticate": 'Bearer realm="https://auth.example/token"'},
         )
-    with pytest.raises(RegistryRequestError, match="HTTPS"):
-        client._make_request("GET", "http://127.0.0.1:12346/v2/test")
-    client.auth_token = "synthetic-secret"
-    with pytest.raises(RegistryRequestError, match="HTTPS"):
-        client._make_request("GET", "http://127.0.0.1:12345/v2/test")
-    with pytest.raises(RegistryRequestError, match="HTTPS"):
-        client._open_blob_response("http://127.0.0.1:12345/v2/test")
+
+    monkeypatch.setattr(client, "_get_bearer_token", acquire)
+    monkeypatch.setattr(client._opener, "open", open_request)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        futures = [
+            workers.submit(client._make_request, "GET", f"{client.base_url}/test")
+            for _ in range(2)
+        ]
+        results = [future.result(timeout=15) for future in futures]
+    assert [result[0] for result in results] == [200, 200]
+    assert len(acquisitions) == 1
+
+
+@pytest.mark.parametrize("method", ["GET", "PUT"])
+@pytest.mark.parametrize("existing_token", [None, "rejected-token"])
+@pytest.mark.parametrize("auth_token", [None, "rejected-token"])
+def test_rejected_bearer_token_does_not_loop_or_refresh(
+    monkeypatch, method, existing_token, auth_token
+):
+    client = RegistryClient("registry.example", "team/app", auth_token=auth_token)
+    client._bearer_token = existing_token
+    requests = []
+    acquisitions = []
+
+    def acquire(_params):
+        acquisitions.append(True)
+        return "rejected-token"
+
+    def reject(request, timeout):
+        requests.append(request)
+        raise _http_error(
+            request.full_url, 401,
+            {"Www-Authenticate": 'Bearer realm="https://auth.example/token"'},
+        )
+
+    monkeypatch.setattr(client, "_get_bearer_token", acquire)
+    monkeypatch.setattr(client._opener, "open", reject)
+    assert client._make_request(method, f"{client.base_url}/test")[0] == 401
+    assert len(requests) == (1 if existing_token else 2)
+    assert len(acquisitions) == (0 if existing_token else 1)
+
 
 def test_parse_image_reference():
     """Test parsing various image reference formats."""
@@ -212,16 +247,14 @@ def test_pull_manifest_verifies_digest_and_size(monkeypatch):
 def test_pull_manifest_bounds_read_to_expected_size(monkeypatch):
     client = RegistryClient("registry.example", "team/app")
     response = _Response(b"{}" + b" " * 4096)
-    monkeypatch.setattr(
-        "pycontainer.registry_client._open_registry_request",
-        lambda request, timeout: response,
-    )
-    with pytest.raises(RegistryRequestError, match="exceeded 2 bytes"):
+    monkeypatch.setattr(client._opener, "open", lambda request, timeout: response)
+    with pytest.raises(RegistryRequestError, match="exceeds 2 bytes"):
         client.pull_manifest("sha256:" + "a" * 64, expected_size=2)
     assert response.read_sizes == [3]
 
 
-def test_manifest_bound_survives_bearer_auth_retry(monkeypatch):
+@pytest.mark.parametrize("operation", ["image", "artifact", "referrers"])
+def test_manifest_bound_survives_bearer_auth_retry(monkeypatch, operation):
     client = RegistryClient("registry.example", "team/app")
     response = _Response(b"{}extra")
 
@@ -237,9 +270,32 @@ def test_manifest_bound_survives_bearer_auth_retry(monkeypatch):
         return response
 
     _patch_urlopen(monkeypatch, handler)
-    with pytest.raises(RegistryRequestError, match="exceeded 2 bytes"):
-        client.pull_manifest("latest", expected_size=2)
+    with pytest.raises(RegistryRequestError, match="exceeds 2 bytes"):
+        if operation == "image":
+            client.pull_manifest("latest", expected_size=2)
+        elif operation == "artifact":
+            client.fetch_manifest_bytes("latest", "application/test", 2)
+        else:
+            client.get_referrers(f"{client.base_url}/team/app/referrers/sha256:abc", 2)
     assert response.read_sizes == [3]
+
+
+def test_artifact_put_bound_does_not_change_image_push(monkeypatch):
+    client = RegistryClient("registry.example", "team/app")
+    responses = []
+
+    def open_request(request, timeout):
+        response = _Response(b" " * (MAX_ERROR_BODY_BYTES * 16 + 1), status=201)
+        responses.append(response)
+        return response
+
+    monkeypatch.setattr(client._opener, "open", open_request)
+
+    assert client.push_manifest("latest", b"{}")
+    assert responses[0].read_sizes == [-1]
+    with pytest.raises(RegistryRequestError, match="exceeds"):
+        client.put_manifest("artifact", b"{}", "application/test")
+    assert responses[1].read_sizes == [MAX_ERROR_BODY_BYTES * 16 + 1]
 
 
 @pytest.mark.parametrize("operation", ["blob", "manifest_get", "manifest_put"])
@@ -293,6 +349,35 @@ def test_head_manifest_verifies_signer_visible_descriptor(monkeypatch, mismatch)
     else:
         with pytest.raises(BlobIntegrityError, match="HEAD descriptor"):
             client.verify_manifest_descriptor(digest, digest, 42, media_type)
+
+def _manifest_with_header(monkeypatch, header):
+    client = RegistryClient("registry.example", "team/app")
+    body = json.dumps({"schemaVersion": 2, "mediaType": "application/test"}).encode()
+    monkeypatch.setattr(
+        client, "_make_request",
+        lambda *args, **kwargs: (200, body, {"Docker-Content-Digest": header(body)}),
+    )
+    return client, body
+
+
+def test_pull_manifest_verifies_sha512_digest_header(monkeypatch):
+    client, body = _manifest_with_header(
+        monkeypatch, lambda body: "sha512:" + hashlib.sha512(body).hexdigest()
+    )
+    _, digest = client.pull_manifest("latest")
+    assert digest == "sha512:" + hashlib.sha512(body).hexdigest()
+
+    forged = "sha512:" + hashlib.sha512(b"other").hexdigest()
+    client, _ = _manifest_with_header(monkeypatch, lambda body: forged)
+    with pytest.raises(BlobIntegrityError, match="digest does not match") as error:
+        client.pull_manifest("latest")
+    assert forged not in str(error.value)
+
+
+def test_pull_manifest_returns_unsupported_digest_header_opaquely(monkeypatch):
+    client, body = _manifest_with_header(monkeypatch, lambda body: "blake3:" + "0" * 64)
+    _, digest = client.pull_manifest("latest")
+    assert digest == "blake3:" + "0" * 64
 
 def test_registry_client_construction():
     """Test RegistryClient initialization."""
@@ -379,9 +464,7 @@ def test_basic_credentials_exchange_for_bearer_token(monkeypatch, caplog):
         )
         return Response(b'{"token":"exchanged-token"}')
 
-    monkeypatch.setattr(
-        "pycontainer.registry_client._open_registry_request", fake_urlopen
-    )
+    monkeypatch.setattr(client._opener, "open", fake_urlopen)
 
     status, body, _=client._make_request(
         "GET", f"{client.base_url}/{client.repository}/manifests/latest"
@@ -429,9 +512,7 @@ def test_bearer_exchange_failure_is_explicit_without_exposing_credentials(
             )
         raise _http_error(request.full_url, 403)
 
-    monkeypatch.setattr(
-        "pycontainer.registry_client._open_registry_request", fake_urlopen
-    )
+    monkeypatch.setattr(client._opener, "open", fake_urlopen)
 
     with pytest.raises(
         RegistryAuthenticationError, match="exchange failed with HTTP 403"
@@ -475,9 +556,7 @@ def test_bearer_exchange_retries_retry_after(monkeypatch):
             )
         return _Response(b'{"token":"access-token"}')
 
-    monkeypatch.setattr(
-        "pycontainer.registry_client._open_registry_request", fake_urlopen
-    )
+    monkeypatch.setattr(client._opener, "open", fake_urlopen)
     monkeypatch.setattr(
         "pycontainer.registry_client.time.sleep", delays.append
     )
@@ -506,12 +585,9 @@ def test_pull_blob_streams_and_atomically_publishes_verified_content(
             requests.append((request, timeout))
             return response
 
-    monkeypatch.setattr(
-        "pycontainer.registry_client.urllib.request.build_opener",
-        lambda *_handlers: Opener(),
-    )
     destination = tmp_path / "blobs" / digest.split(":", 1)[1]
     client = RegistryClient("registry.example", "team/app", auth_token="secret")
+    client._blob_opener = Opener()
 
     assert client.pull_blob(digest, destination, len(content))
     assert destination.read_bytes() == content
@@ -520,6 +596,121 @@ def test_pull_blob_streams_and_atomically_publishes_verified_content(
     assert all(0 < size <= TRANSFER_CHUNK_SIZE for size in response.read_sizes)
     assert not list(destination.parent.glob(".*.tmp"))
     assert not client.pull_blob(digest, destination, len(content))
+
+
+def test_pull_blob_reuses_one_opener_per_client(tmp_path, monkeypatch):
+    contents = [b"first blob", b"second blob"]
+    openers = []
+    requests = []
+
+    class Opener:
+        def open(self, request, timeout):
+            content = contents[len(requests)]
+            requests.append(request)
+            return _Response(content, headers={"Content-Length": str(len(content))})
+
+    def build_opener(*handlers):
+        openers.append((Opener(), handlers))
+        return openers[-1][0]
+
+    client = RegistryClient("registry.example", "team/app")
+    monkeypatch.setattr(
+        "pycontainer.registry_client.urllib.request.build_opener", build_opener
+    )
+
+    for content in contents:
+        digest = f"sha256:{hashlib.sha256(content).hexdigest()}"
+        assert client.pull_blob(digest, tmp_path / digest.split(":", 1)[1], len(content))
+
+    assert len(requests) == 2
+    assert len(openers) == 1
+    https_handlers = [
+        handler for handler in openers[0][1]
+        if isinstance(handler, urllib.request.HTTPSHandler)
+    ]
+    assert isinstance(client._ssl_context, ssl.SSLContext)
+    assert client._ssl_context.verify_mode == ssl.CERT_REQUIRED
+    assert [handler._context for handler in https_handlers] == [client._ssl_context]
+    context = client._ssl_context
+    assert client._get_blob_opener() is openers[0][0]
+    assert client._ssl_context is context
+
+
+def test_push_only_client_does_not_build_blob_opener(tmp_path, monkeypatch):
+    def unexpected_opener(*_handlers):
+        pytest.fail("Push-only clients must not initialize the blob TLS opener")
+
+    client = RegistryClient("registry.example", "team/app")
+    monkeypatch.setattr(
+        "pycontainer.registry_client.urllib.request.build_opener", unexpected_opener
+    )
+    monkeypatch.setattr(
+        "pycontainer.registry_client.ssl.create_default_context", unexpected_opener
+    )
+
+    def make_request(method, *_args, **_kwargs):
+        if method == "POST":
+            return 202, b"", {"Location": "/v2/team/app/blobs/uploads/test"}
+        return 201, b"", {}
+
+    monkeypatch.setattr(
+        client, "_make_request", make_request
+    )
+    blob = tmp_path / "blob"
+    blob.write_bytes(b"push-only")
+    digest = f"sha256:{hashlib.sha256(blob.read_bytes()).hexdigest()}"
+    assert client.push_blob(digest, blob, check_exists=False)
+    assert client.push_manifest("latest", b"{}")
+
+
+def test_concurrent_first_blob_pulls_share_one_opener(tmp_path, monkeypatch):
+    import threading
+
+    contents = [b"first blob", b"second blob"]
+    openers = []
+    both_building = threading.Barrier(2, timeout=0.5)
+
+    class Opener:
+        def open(self, request, timeout):
+            content = contents[int(request.full_url.endswith(digests[1]))]
+            return _Response(content, headers={"Content-Length": str(len(content))})
+
+    def build_opener(*handlers):
+        openers.append((Opener(), handlers))
+        try:
+            both_building.wait()
+        except threading.BrokenBarrierError:
+            pass
+        return openers[-1][0]
+
+    digests = [f"sha256:{hashlib.sha256(c).hexdigest()}" for c in contents]
+    client = RegistryClient("registry.example", "team/app")
+    monkeypatch.setattr(
+        "pycontainer.registry_client.urllib.request.build_opener", build_opener
+    )
+    results = []
+
+    def pull(index):
+        digest, content = digests[index], contents[index]
+        results.append(
+            client.pull_blob(digest, tmp_path / digest.split(":", 1)[1], len(content))
+        )
+
+    threads = [threading.Thread(target=pull, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert results == [True, True]
+    assert len(openers) == 1
+    assert isinstance(client._ssl_context, ssl.SSLContext)
+    https_handlers = [
+        handler for handler in openers[0][1]
+        if isinstance(handler, urllib.request.HTTPSHandler)
+    ]
+    assert [handler._context for handler in https_handlers] == [client._ssl_context]
+    assert client._get_blob_opener() is openers[0][0]
 
 
 def test_pull_blob_rejects_corrupt_existing_blob_without_overwriting(
@@ -569,12 +760,9 @@ def test_pull_blob_rejects_digest_or_size_mismatch_without_publishing(
         def open(self, request, timeout):
             return response
 
-    monkeypatch.setattr(
-        "pycontainer.registry_client.urllib.request.build_opener",
-        lambda *_handlers: Opener(),
-    )
     destination = tmp_path / "blob"
     client = RegistryClient("registry.example", "team/app")
+    client._blob_opener = Opener()
     digest = f"sha256:{hashlib.sha256(expected_content).hexdigest()}"
 
     with pytest.raises(BlobIntegrityError):
@@ -598,15 +786,12 @@ def test_pull_blob_cleans_only_owned_temp_after_interrupted_download(
         def open(self, request, timeout):
             return InterruptedResponse()
 
-    monkeypatch.setattr(
-        "pycontainer.registry_client.urllib.request.build_opener",
-        lambda *_handlers: Opener(),
-    )
     monkeypatch.setattr("pycontainer.registry_client.time.sleep", lambda _delay: None)
     destination = tmp_path / "blob"
     sentinel = tmp_path / ".blob-another-writer.tmp"
     sentinel.write_bytes(b"other writer")
     client = RegistryClient("registry.example", "team/app")
+    client._blob_opener = Opener()
     content = b"complete"
     digest = f"sha256:{hashlib.sha256(content).hexdigest()}"
 
@@ -624,73 +809,54 @@ def test_blob_download_rejects_insecure_redirect(monkeypatch):
         def open(self, request, timeout):
             raise _http_error(request.full_url, 302, {"Location": "http://storage.example/blob"})
 
-    monkeypatch.setattr(
-        "pycontainer.registry_client.urllib.request.build_opener",
-        lambda *_handlers: Opener(),
-    )
-    with pytest.raises(RegistryRequestError, match="HTTPS"):
+    client._blob_opener = Opener()
+    with pytest.raises(RegistryRequestError, match="HTTPS-to-HTTP"):
         client._open_blob_response("https://registry.example/v2/team/app/blobs/sha256:abc")
 
 
 @pytest.mark.parametrize(
-    "target",
-    ["http://storage.example/blob", "https://user:secret@storage.example/blob"],
+    "location",
+    ["http://storage.example/blob", "https://user:password@storage.example/blob"],
 )
-def test_blob_response_redirect_rejects_unsafe_target(monkeypatch, target):
-    class Opener:
-        def open(self, request, timeout):
-            return _Response(status=302, headers={"Location": target})
-
-    monkeypatch.setattr(
-        "pycontainer.registry_client.urllib.request.build_opener",
-        lambda *_handlers: Opener(),
-    )
-    monkeypatch.setattr(
-        "pycontainer.registry_client._open_registry_request",
-        lambda *args, **kwargs: pytest.fail("unsafe redirect must not be followed"),
-    )
-    monkeypatch.setattr(
-        "pycontainer.registry_client.urllib.request.urlopen",
-        lambda *args, **kwargs: pytest.fail("unsafe redirect must not be followed"),
-    )
-    client = RegistryClient("registry.example", "team/app", auth_token="secret")
-
-    with pytest.raises(RegistryRequestError, match="HTTPS"):
-        client._open_blob_response("https://registry.example/v2/team/app/blobs/sha256:abc")
-
-
-def test_blob_response_redirect_strips_registry_authorization(monkeypatch):
-    requests = []
+def test_blob_response_redirect_rejects_downgrade_and_userinfo(monkeypatch, location):
+    client = RegistryClient("127.0.0.1:5000", "team/app", auth_token="secret", insecure=True)
 
     class Opener:
         def open(self, request, timeout):
-            requests.append(request)
-            return _Response(
-                status=302, headers={"Location": "https://storage.example/blob"}
-            )
+            return _Response(status=307, headers={"Location": location})
 
-    def follow_redirect(request, timeout):
-        requests.append(request)
-        return _Response(b"blob")
+    client._blob_opener = Opener()
+    monkeypatch.setattr(
+        client._opener, "open",
+        lambda *args, **kwargs: pytest.fail("unsafe redirect must not be contacted"),
+    )
+    with pytest.raises(RegistryRequestError):
+        client._open_blob_response("https://127.0.0.1:5000/v2/team/app/blobs/sha256:abc")
 
-    monkeypatch.setattr(
-        "pycontainer.registry_client.urllib.request.build_opener",
-        lambda *_handlers: Opener(),
-    )
-    monkeypatch.setattr(
-        "pycontainer.registry_client._open_registry_request", follow_redirect
-    )
-    monkeypatch.setattr(
-        "pycontainer.registry_client.urllib.request.urlopen",
-        lambda *args, **kwargs: pytest.fail("redirect bypassed the safe opener"),
-    )
-    client = RegistryClient("registry.example", "team/app", auth_token="secret")
 
-    assert client._open_blob_response(
-        "https://registry.example/v2/team/app/blobs/sha256:abc"
-    ).read() == b"blob"
-    assert requests[0].get_header("Authorization") == "Bearer secret"
-    assert requests[1].get_header("Authorization") is None
+@pytest.mark.parametrize("insecure", [False, True])
+def test_blob_response_redirect_never_forwards_auth(monkeypatch, insecure):
+    host = "127.0.0.1:5000" if insecure else "registry.example"
+    client = RegistryClient(host, "team/app", auth_token="secret", insecure=insecure)
+    scheme = "http" if insecure else "https"
+    initial = []
+    redirected = []
+
+    class Opener:
+        def open(self, request, timeout):
+            initial.append(request)
+            return _Response(status=307, headers={"Location": f"{scheme}://storage.example/blob"})
+
+    client._blob_opener = Opener()
+    monkeypatch.setattr(
+        client._opener, "open",
+        lambda request, timeout: redirected.append(request) or _Response(),
+    )
+    client._open_blob_response(f"{scheme}://{host}/v2/team/app/blobs/sha256:abc")
+    assert initial[0].get_header("Authorization") == "Bearer secret"
+    assert len(redirected) == 1
+    for header in ("Authorization", "Proxy-Authorization", "Cookie"):
+        assert redirected[0].get_header(header) is None
 
 
 def test_pull_blob_retries_retry_after_and_preserves_no_auth_redirect(
@@ -724,17 +890,12 @@ def test_pull_blob_retries_retry_after_and_preserves_no_auth_redirect(
         )
 
     monkeypatch.setattr(
-        "pycontainer.registry_client.urllib.request.build_opener",
-        lambda *_handlers: Opener(),
-    )
-    monkeypatch.setattr(
-        "pycontainer.registry_client._open_registry_request", fake_urlopen
-    )
-    monkeypatch.setattr(
         "pycontainer.registry_client.time.sleep", delays.append
     )
     destination = tmp_path / "blob"
     client = RegistryClient("registry.example", "team/app", auth_token="registry-secret")
+    client._blob_opener = Opener()
+    monkeypatch.setattr(client._opener, "open", fake_urlopen)
 
     assert client.pull_blob(digest, destination, len(content))
     assert destination.read_bytes() == content
@@ -779,9 +940,7 @@ def test_upload_streams_and_appends_digest_to_location_query(
 
     client = RegistryClient("registry.example", "team/app", auth_token="token")
     monkeypatch.setattr(client, "initiate_blob_upload", lambda: location)
-    monkeypatch.setattr(
-        "pycontainer.registry_client._open_registry_request", fake_urlopen
-    )
+    monkeypatch.setattr(client._opener, "open", fake_urlopen)
 
     assert client.upload_blob_monolithic(digest, source)
     request, timeout = requests[0]
@@ -814,9 +973,7 @@ def test_upload_does_not_forward_registry_auth_to_external_location(
         request.data.read()
         return _Response(status=201)
 
-    monkeypatch.setattr(
-        "pycontainer.registry_client._open_registry_request", fake_urlopen
-    )
+    monkeypatch.setattr(client._opener, "open", fake_urlopen)
 
     client.upload_blob_monolithic(
         f"sha256:{hashlib.sha256(content).hexdigest()}", source
@@ -836,10 +993,10 @@ def test_upload_rejects_insecure_external_location_without_exposing_query(
         lambda: "http://storage.example/upload?token=synthetic-secret",
     )
     monkeypatch.setattr(
-        "pycontainer.registry_client._open_registry_request",
+        client._opener, "open",
         lambda *args, **kwargs: pytest.fail("insecure upload must not be contacted"),
     )
-    with pytest.raises(RegistryRequestError, match="HTTPS") as raised:
+    with pytest.raises(RegistryRequestError, match="HTTPS-to-HTTP") as raised:
         client.upload_blob_monolithic(
             f"sha256:{hashlib.sha256(b'upload').hexdigest()}", source
         )
@@ -883,9 +1040,7 @@ def test_safe_control_requests_retry_with_timeout_and_clear_error(
         requests.append((request, timeout))
         raise TimeoutError("not included in public error")
 
-    monkeypatch.setattr(
-        "pycontainer.registry_client._open_registry_request", fake_urlopen
-    )
+    monkeypatch.setattr(client._opener, "open", fake_urlopen)
     monkeypatch.setattr(
         "pycontainer.registry_client.time.sleep", delays.append
     )
@@ -908,21 +1063,18 @@ def _patch_urlopen(monkeypatch, handler):
     requests = []
     delays = []
 
-    def fake_urlopen(request, timeout):
+    def fake_open(_opener, request, timeout):
         requests.append(request)
         return handler(request, len(requests))
 
     monkeypatch.setattr(
-        "pycontainer.registry_client.urllib.request.urlopen", fake_urlopen
-    )
-    monkeypatch.setattr(
-        "pycontainer.registry_client._open_registry_request", fake_urlopen
+        "pycontainer.registry_client.urllib.request.OpenerDirector.open", fake_open
     )
     monkeypatch.setattr("pycontainer.registry_client.time.sleep", delays.append)
     return requests, delays
 
 
-def test_denied_manifest_push_reports_registry_operation_code_and_message(
+def test_denied_manifest_push_reports_operation_and_permission_hint(
     monkeypatch,
 ):
     client = RegistryClient("registry.example", "team/app")
@@ -943,7 +1095,8 @@ def test_denied_manifest_push_reports_registry_operation_code_and_message(
     message = str(error.value)
     assert not isinstance(error.value, (RegistryRateLimitError, RegistryQuotaError))
     assert "Manifest push failed with HTTP 403 from registry.example" in message
-    assert "DENIED: requested access to the resource is denied" in message
+    assert "(response details omitted)" in message
+    assert "requested access to the resource is denied" not in message
     assert "push permission" in message
     assert len(requests) == 1
     assert delays == []
@@ -974,7 +1127,8 @@ def test_rate_limit_with_long_retry_after_fails_fast_with_reset_time(monkeypatch
     message = str(error.value)
     assert error.value.retry_after_seconds == 3600
     assert "registry-1.docker.io" in message
-    assert "TOOMANYREQUESTS: You have reached your pull rate limit." in message
+    assert "(response details omitted)" in message
+    assert "You have reached your pull rate limit." not in message
     assert "resets in about 3600 seconds" in message
     assert "0 of 100 remaining" in message
     assert "Authenticate" in message
@@ -1183,7 +1337,7 @@ def test_error_bodies_are_truncated_sanitized_and_redacted(monkeypatch):
     )
 
     with pytest.raises(RegistryRequestError) as error:
-        client.push_manifest("latest", b"{}")
+        client._get_bearer_token({"realm": "https://auth.example/token"})
 
     message = str(error.value)
     assert len(message) < 1000
@@ -1216,7 +1370,7 @@ def test_error_body_redacts_complete_credential_fields(monkeypatch, detail):
     )
 
     with pytest.raises(RegistryRequestError) as error:
-        client.push_manifest("latest", b"{}")
+        client._get_bearer_token({"realm": "https://auth.example/token"})
 
     assert "marker-first" not in str(error.value)
     assert "marker-second" not in str(error.value)
@@ -1243,7 +1397,7 @@ def test_error_body_redacts_overlapping_credentials_and_username(monkeypatch):
     )
 
     with pytest.raises(RegistryRequestError) as error:
-        client.push_manifest("latest", b"{}")
+        client._get_bearer_token({"realm": "https://auth.example/token"})
 
     assert "sensitive-user" not in str(error.value)
     assert "distinct-suffix" not in str(error.value)
@@ -1265,7 +1419,7 @@ def test_error_body_redacts_credentials_and_query_in_urls(monkeypatch, structure
     )
 
     with pytest.raises(RegistryRequestError) as error:
-        client.push_manifest("latest", b"{}")
+        client._get_bearer_token({"realm": "https://auth.example/token"})
 
     assert "storage.example/layer" in str(error.value)
     for secret in ("marker-user", "marker-password", "marker-signature", "marker-token"):
@@ -1283,7 +1437,7 @@ def test_error_body_redacts_malformed_url(monkeypatch):
     )
 
     with pytest.raises(RegistryRequestError) as error:
-        client.push_manifest("latest", b"{}")
+        client._get_bearer_token({"realm": "https://auth.example/token"})
 
     assert "[REDACTED URL]" in str(error.value)
     for secret in ("marker-user", "marker-password", "marker-signature"):
@@ -1302,9 +1456,9 @@ def test_malformed_and_oversized_error_json_is_summarized(monkeypatch):
     )
 
     with pytest.raises(RegistryRequestError) as malformed:
-        client.push_manifest("latest", b"{}")
+        client._get_bearer_token({"realm": "https://auth.example/token"})
     with pytest.raises(RegistryRequestError) as oversized:
-        client.push_manifest("latest", b"{}")
+        client._get_bearer_token({"realm": "https://auth.example/token"})
 
     assert '{"errors": [{"code": "DENIED"' in str(malformed.value)
     message = str(oversized.value)
@@ -1324,7 +1478,7 @@ def test_deeply_nested_error_body_is_summarized(monkeypatch):
     )
 
     with pytest.raises(RegistryRequestError) as error:
-        client.push_manifest("latest", b"{}")
+        client._get_bearer_token({"realm": "https://auth.example/token"})
 
     assert "HTTP 400" in str(error.value)
     assert "..." in str(error.value)
@@ -1355,7 +1509,7 @@ def test_omitted_distribution_error_still_controls_classification(
         client.push_manifest("latest", b"{}")
 
     assert hint in str(error.value).lower()
-    assert "1 more error(s) omitted" in str(error.value)
+    assert "(response details omitted)" in str(error.value)
 
 
 @pytest.mark.parametrize("structured", [True, False])
@@ -1494,27 +1648,31 @@ def test_token_exchange_rate_limit_reports_reset_without_echoing_secrets(
     assert len(requests) == 2
 
 
-def test_token_exchange_rejects_url_credentials_and_hides_http_error_traceback(monkeypatch):
+@pytest.mark.parametrize("userinfo", ["synthetic-user:synthetic-password@", ""])
+def test_token_exchange_redacts_url_credentials_and_http_error_traceback(
+    monkeypatch, userinfo
+):
     client = RegistryClient("registry.example", "team/app")
     reason_token = "synthetic-status-token"
 
     def fake_urlopen(request, timeout):
-        assert request.full_url.startswith(client.base_url)
-        challenge = Message()
-        challenge["Www-Authenticate"] = (
-            'Bearer realm="https://synthetic-user:synthetic-password'
-            '@auth.example/token"'
-        )
+        if request.full_url.startswith(client.base_url):
+            challenge = Message()
+            challenge["Www-Authenticate"] = (
+                f'Bearer realm="https://{userinfo}auth.example/token"'
+            )
+            raise urllib.error.HTTPError(
+                request.full_url, 401, f"Bearer {reason_token}", challenge, io.BytesIO(b"")
+            )
+        headers = Message()
+        headers["Retry-After"] = "120"
         raise urllib.error.HTTPError(
-            request.full_url,
-            401,
-            f"Bearer {reason_token}",
-            challenge,
-            io.BytesIO(b""),
+            request.full_url, 429, f"Bearer {reason_token}", headers, io.BytesIO(b"")
         )
 
-    monkeypatch.setattr("pycontainer.registry_client._open_registry_request", fake_urlopen)
-    with pytest.raises(RegistryAuthenticationError, match="without embedded credentials") as error:
+    monkeypatch.setattr(client._opener, "open", fake_urlopen)
+    expected = RegistryAuthenticationError if userinfo else RegistryRateLimitError
+    with pytest.raises(expected) as error:
         client.pull_manifest("latest")
 
     rendered = "".join(traceback.format_exception(error.value))
@@ -1534,7 +1692,7 @@ def test_invalid_token_challenge_hides_http_error_traceback(monkeypatch):
             request.full_url, 401, f"Bearer {reason_token}", headers, io.BytesIO(b"")
         )
 
-    monkeypatch.setattr("pycontainer.registry_client._open_registry_request", fake_urlopen)
+    monkeypatch.setattr(client._opener, "open", fake_urlopen)
     with pytest.raises(RegistryAuthenticationError, match="token realm") as error:
         client.pull_manifest("latest")
 
@@ -1554,15 +1712,12 @@ def test_blob_redirect_rejects_url_credentials_and_hides_http_traceback(
         def open(self, request, timeout):
             raise _http_error(request.full_url, 307, {"Location": redirect})
 
-    monkeypatch.setattr(
-        "pycontainer.registry_client.urllib.request.build_opener",
-        lambda *_handlers: Opener(),
-    )
     client = RegistryClient("registry.example", "team/app")
+    client._blob_opener = Opener()
     digest = f"sha256:{hashlib.sha256(b'x').hexdigest()}"
 
     with caplog.at_level(logging.DEBUG, logger="pycontainer.registry_client"):
-        with pytest.raises(RegistryRequestError, match="without embedded credentials") as error:
+        with pytest.raises(RegistryRequestError, match="embedded credentials") as error:
             client.pull_blob(digest, tmp_path / "blob", 1)
 
     rendered = "".join(traceback.format_exception(error.value))
@@ -1575,6 +1730,179 @@ def test_blob_redirect_rejects_url_credentials_and_hides_http_traceback(
         assert secret not in str(error.value)
         assert secret not in caplog.text
         assert secret not in rendered
+
+
+@pytest.mark.parametrize("operation", ["manifest", "blob"])
+def test_auth_replay_failure_hides_initial_http_error_traceback(
+    tmp_path, monkeypatch, operation
+):
+    reason_token = "synthetic-initial-challenge-secret"
+    client = RegistryClient("registry.example", "team/app")
+    requests = []
+    acquisitions = []
+
+    def acquire(params):
+        acquisitions.append(params)
+        return "synthetic-replay-token"
+
+    def open_request(request, timeout):
+        requests.append(request)
+        if len(requests) == 1:
+            headers = Message()
+            headers["Www-Authenticate"] = (
+                'Bearer realm="https://auth.example/token"'
+            )
+            raise urllib.error.HTTPError(
+                request.full_url, 401, f"Bearer {reason_token}", headers,
+                io.BytesIO(b""),
+            )
+        assert request.get_header("Authorization") == "Bearer synthetic-replay-token"
+        if operation == "manifest":
+            return _Response(b"oversized")
+        return _Response(
+            status=307,
+            headers={"Location": "https://user:synthetic-password@storage.example/blob"},
+        )
+
+    monkeypatch.setattr(client, "_get_bearer_token", acquire)
+    monkeypatch.setattr(client._opener, "open", open_request)
+    monkeypatch.setattr(client, "_blob_opener", client._opener)
+    monkeypatch.setattr("pycontainer.registry_client.MAX_MANIFEST_BYTES", 1)
+    expected = "exceeds 1 bytes" if operation == "manifest" else "credentials"
+    with pytest.raises(RegistryRequestError, match=expected) as error:
+        if operation == "manifest":
+            client.pull_manifest("latest")
+        else:
+            digest = f"sha256:{hashlib.sha256(b'x').hexdigest()}"
+            client.pull_blob(digest, tmp_path / "blob", 1)
+
+    assert len(requests) == 2
+    assert len(acquisitions) == 1
+    assert reason_token not in str(error.value)
+    assert reason_token not in "".join(traceback.format_exception(error.value))
+    assert error.value.__context__ is None
+    assert error.value.__cause__ is None
+    if operation == "blob":
+        assert not (tmp_path / "blob").exists()
+
+
+class _SyntheticExchangeFailure(Exception):
+    pass
+
+
+@pytest.mark.parametrize("operation", ["manifest", "blob"])
+@pytest.mark.parametrize("failure", ["invalid-utf8", "unexpected"])
+def test_token_exchange_failure_hides_initial_http_error_traceback(
+    tmp_path, monkeypatch, operation, failure
+):
+    reason_token = "synthetic-401-reason-secret"
+    client = RegistryClient("registry.example", "team/app")
+    requests = []
+
+    def open_request(request, timeout):
+        requests.append(request.full_url)
+        if request.full_url.startswith("https://auth.example/"):
+            if failure == "unexpected":
+                raise _SyntheticExchangeFailure("synthetic exchange failure")
+            return _Response(b"\xff")
+        headers = Message()
+        headers["Www-Authenticate"] = 'Bearer realm="https://auth.example/token"'
+        raise urllib.error.HTTPError(
+            request.full_url, 401, f"Bearer {reason_token}", headers, io.BytesIO(b"")
+        )
+
+    monkeypatch.setattr(client._opener, "open", open_request)
+    monkeypatch.setattr(client, "_blob_opener", client._opener)
+    expected = (
+        (RegistryAuthenticationError, "not valid JSON")
+        if failure == "invalid-utf8"
+        else (_SyntheticExchangeFailure, "synthetic exchange failure")
+    )
+    with pytest.raises(expected[0], match=expected[1]) as error:
+        if operation == "manifest":
+            client.pull_manifest("latest")
+        else:
+            digest = f"sha256:{hashlib.sha256(b'x').hexdigest()}"
+            client.pull_blob(digest, tmp_path / "blob", 1)
+
+    assert len(requests) == 2
+    assert client._bearer_token is None
+    rendered = "".join(traceback.format_exception(error.value))
+    assert reason_token not in str(error.value)
+    assert reason_token not in rendered
+    assert "HTTPError" not in rendered
+
+
+def test_blob_redirect_error_hides_redirect_http_error_traceback(
+    tmp_path, monkeypatch
+):
+    reason_token = "synthetic-redirect-reason-secret"
+    headers = Message()
+    headers["Location"] = "https://user:synthetic-password@storage.example/blob"
+
+    class Opener:
+        def open(self, request, timeout):
+            raise urllib.error.HTTPError(
+                request.full_url, 307, f"Redirect {reason_token}", headers,
+                io.BytesIO(b""),
+            )
+
+    client = RegistryClient("registry.example", "team/app")
+    client._blob_opener = Opener()
+    monkeypatch.setattr(client._opener, "open", lambda request, timeout: pytest.fail())
+    digest = f"sha256:{hashlib.sha256(b'x').hexdigest()}"
+    with pytest.raises(RegistryRequestError, match="credentials") as error:
+        client.pull_blob(digest, tmp_path / "blob", 1)
+
+    rendered = "".join(traceback.format_exception(error.value))
+    for secret in (reason_token, "synthetic-password"):
+        assert secret not in str(error.value)
+        assert secret not in rendered
+    assert error.value.__context__ is None
+
+
+@pytest.mark.parametrize("rewind_fails", [False, True])
+def test_auth_upload_replay_preserves_nonzero_body_offset(monkeypatch, rewind_fails):
+    reason_token = "synthetic-upload-challenge-secret"
+    requests = []
+
+    class UploadBody(io.BytesIO):
+        def seek(self, offset, whence=0):
+            if rewind_fails and requests:
+                raise OSError("Upload rewind failed")
+            return super().seek(offset, whence)
+
+    body = UploadBody(b"prefix-payload")
+    body.seek(len(b"prefix-"))
+    client = RegistryClient("registry.example", "team/app")
+
+    def open_request(request, timeout):
+        requests.append((request, request.data.read()))
+        if len(requests) == 1:
+            headers = Message()
+            headers["Www-Authenticate"] = (
+                'Bearer realm="https://auth.example/token"'
+            )
+            raise urllib.error.HTTPError(
+                request.full_url, 401, f"Bearer {reason_token}", headers,
+                io.BytesIO(b""),
+            )
+        assert request.get_header("Authorization") == "Bearer synthetic-upload-token"
+        return _Response(status=201)
+
+    monkeypatch.setattr(client._opener, "open", open_request)
+    monkeypatch.setattr(client, "_get_bearer_token", lambda params: "synthetic-upload-token")
+    url = f"{client.base_url}/team/app/blobs/uploads/test"
+    if rewind_fails:
+        with pytest.raises(OSError, match="Upload rewind failed") as error:
+            client._make_request("PUT", url, data=body)
+        assert len(requests) == 1
+        assert reason_token not in str(error.value)
+        assert reason_token not in "".join(traceback.format_exception(error.value))
+        assert error.value.__context__ is None
+    else:
+        assert client._make_request("PUT", url, data=body)[0] == 201
+        assert [payload for _, payload in requests] == [b"payload", b"payload"]
 
 
 def test_blob_redirect_rate_limit_redacts_url_and_http_traceback(
@@ -1595,12 +1923,9 @@ def test_blob_redirect_rate_limit_redacts_url_and_http_traceback(
             request.full_url, 429, f"Bearer {reason_token}", headers, io.BytesIO(b"")
         )
 
-    monkeypatch.setattr(
-        "pycontainer.registry_client.urllib.request.build_opener",
-        lambda *_handlers: Opener(),
-    )
-    monkeypatch.setattr("pycontainer.registry_client._open_registry_request", fake_open)
     client = RegistryClient("registry.example", "team/app")
+    client._blob_opener = Opener()
+    monkeypatch.setattr(client._opener, "open", fake_open)
     digest = f"sha256:{hashlib.sha256(b'x').hexdigest()}"
 
     with caplog.at_level(logging.DEBUG, logger="pycontainer.registry_client"):
@@ -1631,11 +1956,8 @@ def test_missing_blob_redirect_location_hides_http_error_traceback(
                 io.BytesIO(b""),
             )
 
-    monkeypatch.setattr(
-        "pycontainer.registry_client.urllib.request.build_opener",
-        lambda *_handlers: Opener(),
-    )
     client = RegistryClient("registry.example", "team/app")
+    client._blob_opener = Opener()
     digest = f"sha256:{hashlib.sha256(b'x').hexdigest()}"
 
     with pytest.raises(RegistryRequestError, match="did not include a Location") as error:
@@ -1661,8 +1983,7 @@ def test_network_error_traceback_does_not_expose_credentials(
     def fail(*_args, **_kwargs):
         raise urllib.error.URLError(f"Bearer {token}")
 
-    monkeypatch.setattr("pycontainer.registry_client.urllib.request.urlopen", fail)
-    monkeypatch.setattr("pycontainer.registry_client._open_registry_request", fail)
+    monkeypatch.setattr(client._opener, "open", fail)
     monkeypatch.setattr(client, "_open_blob_response", fail)
     monkeypatch.setattr("pycontainer.registry_client.time.sleep", delays.append)
     error_type = (
@@ -1701,12 +2022,12 @@ def test_url_encoded_credentials_are_redacted(monkeypatch, operation):
             request.full_url, 400, body=f"Failed at {url}".encode()
         )
 
-    monkeypatch.setattr("pycontainer.registry_client._open_registry_request", fail)
+    monkeypatch.setattr(client._opener, "open", fail)
     with pytest.raises(RegistryRequestError) as error:
         if operation == "network":
             client._make_request("PUT", url, data=b"")
         else:
-            client.push_manifest("latest", b"{}")
+            client._get_bearer_token({"realm": "https://auth.example/token"})
 
     assert token not in str(error.value)
     assert encoded_token not in str(error.value)
@@ -1733,13 +2054,10 @@ def test_pull_blob_rate_limit_fails_fast_and_observes_redirect_headers(
                 _errors_body(("TOOMANYREQUESTS", "slow down")),
             )
 
-    monkeypatch.setattr(
-        "pycontainer.registry_client.urllib.request.build_opener",
-        lambda *_handlers: Opener(),
-    )
     delays = []
     monkeypatch.setattr("pycontainer.registry_client.time.sleep", delays.append)
     client = RegistryClient("registry.example", "team/app")
+    client._blob_opener = Opener()
     digest = f"sha256:{hashlib.sha256(b'x').hexdigest()}"
 
     with caplog.at_level(logging.DEBUG, logger="pycontainer.registry_client"):

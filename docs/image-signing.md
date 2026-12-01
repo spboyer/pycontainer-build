@@ -17,14 +17,22 @@ remain unverified.
 
 - `--push` and an HTTPS registry that accepts and serves manifests by digest.
   Signing a local-only layout and signing during `--dry-run` are not supported.
-  Registry redirects require HTTPS; authorization is not forwarded across
-  origins. Bearer-token exchange endpoints must also use HTTPS.
+  Signed pushes reject targets listed with `--insecure-registry`. HTTPS-to-HTTP
+  redirects are rejected; authorization is not forwarded across origins.
+  Bearer-token exchange endpoints must use HTTPS. `--registry-ca-file` configures
+  only the builder; the signer and verifier need separately configured trust.
+- When `--scan` is also enabled, push scans and signs the same private
+  single-platform image snapshot. Scanning multi-platform indexes is unsupported
+  and fails before publication.
 - A trusted `cosign` or `notation` executable on `PATH`, plus registry access
   and the provider's signing credentials. Pycontainer's registry credentials
   are not translated into signer credentials: configure the signer's Docker
   credential helper or its own supported environment separately. For Notation,
   `NOTATION_USERNAME` and `NOTATION_PASSWORD` are also supported by Notation.
-  On Windows, use a native executable, not a `.bat` or `.cmd` wrapper. Signer
+  Signer and verifier processes, and any plugins they start, inherit the
+  builder's environment unchanged, including unrelated variables such as
+  `REGISTRY_PASSWORD`; run signed pushes only with signer executables you trust
+  with that environment. On Windows, use a native executable, not a `.bat` or `.cmd` wrapper. Signer
   lookup ignores the current directory and relative `PATH` entries.
   Do not put passwords, tokens, private keys or secret-bearing URLs in flags,
   TOML, key references or logs.

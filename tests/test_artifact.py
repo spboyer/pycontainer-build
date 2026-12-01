@@ -349,8 +349,10 @@ def registry():
     server = _Registry()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    client = RegistryClient("registry.example", "team/artifacts", timeout=5)
-    client.base_url = f"http://127.0.0.1:{server.server_address[1]}/v2"
+    client = RegistryClient(
+        f"127.0.0.1:{server.server_address[1]}", "team/artifacts",
+        timeout=5, insecure=True,
+    )
     try:
         yield server, client
     finally:
@@ -373,7 +375,7 @@ def test_registry_round_trip_with_subject_and_referrers(tmp_path, registry):
     base, referrer, result = _push_subject_and_referrer(tmp_path, client)
     assert result.subject_status == SUBJECT_CONFIRMED
     assert result.tags == ("r1", "r2")
-    assert result.reference == f"registry.example/team/artifacts@{referrer.descriptor.digest}"
+    assert result.reference == f"{client.registry}/team/artifacts@{referrer.descriptor.digest}"
 
     found = list_referrers(client, base.descriptor.digest, ARTIFACT_TYPE)
     assert found.supported and found.registry_filter_applied
@@ -605,5 +607,5 @@ def test_require_referrer_is_fail_closed_and_bounded(monkeypatch):
 def test_oversized_manifest_response_is_rejected(tmp_path, registry, monkeypatch):
     server, client = registry
     server.manifests["huge"] = (b" " * 5000, MANIFEST)
-    with pytest.raises(RegistryRequestError, match="exceeded 4096 bytes"):
+    with pytest.raises(RegistryRequestError, match="exceeds 4096 bytes"):
         client.fetch_manifest_bytes("huge", MANIFEST, 4096)

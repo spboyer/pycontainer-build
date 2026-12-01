@@ -183,8 +183,9 @@ this project. Their behavior, including whether they accept unknown
   after upload, and requires a matching `Content-Length` and any reported
   digest. A mismatch fails before the manifest is published.
 - **Auth and redirects.** Registry authentication and redirect behavior are
-  the same as for image push and pull. Blob redirects must use HTTPS, and
-  authorization is never forwarded to redirected storage hosts.
+  the same as for image push and pull. Blob redirects use HTTPS unless plain
+  HTTP was explicitly enabled; HTTPS-to-HTTP downgrades are always rejected.
+  Authorization is never forwarded to redirected storage hosts.
 
 ## Real-registry tests
 
