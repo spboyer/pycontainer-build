@@ -137,6 +137,7 @@ jobs:
           overwrite: true
           retention-days: 90
       - name: Start named and numeric image User identities
+        id: process-identity
         if: github.event_name == 'pull_request' && matrix.slug == 'linux-amd64'
         working-directory: cmd-only-pr-head
         env:
@@ -156,6 +157,13 @@ jobs:
           if-no-files-found: warn
           overwrite: true
           retention-days: 90
+      - name: Summarize process-identity outcome
+        if: always() && github.event_name == 'pull_request' && matrix.slug == 'linux-amd64'
+        env:
+          OUTCOME: ${{ steps.process-identity.outcome }}
+        run: |
+          echo "Process-identity runtime check (linux/amd64 only; arm64 not validated): $OUTCOME" \
+            >> "$GITHUB_STEP_SUMMARY"
 
   gate:
     name: Runtime evidence gate
