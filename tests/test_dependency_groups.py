@@ -1341,6 +1341,9 @@ def test_explicit_group_diagnostics_redact_build_arguments_on_miss_hit_and_dry_r
     assert secret not in warm
     assert "Dependency group assignment skipped: <redacted>" in warm
     assert "Dependency group cache hit" in warm
+    cached = [path for path in (tmp_path / "cache").rglob("*") if path.is_file()]
+    assert cached
+    assert not [path for path in cached if secret.encode() in path.read_bytes()]
 
     _builder(tmp_path, monkeypatch, context, "redact-dry", dry_run=True, **options).build()
     dry = capsys.readouterr().out

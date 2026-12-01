@@ -14,7 +14,7 @@ from .lockfiles import LockSelection, SpecifierSet, canonical_name
 
 GROUPS = ("stable", "frequent")
 GROUP_POLICY_VERSION = 1
-GROUP_CACHE_VERSION = 2
+GROUP_CACHE_VERSION = 3
 MAX_METADATA_BYTES = 1024 * 1024
 MAX_RECORD_BYTES = 16 * 1024 * 1024
 HASH_CHUNK_SIZE = 1024 * 1024
@@ -50,6 +50,11 @@ def _cache_key(prefix: str, identity: dict) -> str:
     return f"{prefix}:sha256:{hashlib.sha256(content).hexdigest()}"
 
 
+def _plan_digest(plan: GroupPlan) -> str:
+    # Persist only a digest: overrides are user input and may coincide with redacted values.
+    return _cache_key("plan", plan.identity())
+
+
 def group_bundle_key(selection_key: str, plan: GroupPlan) -> str:
     return _cache_key(
         f"deps-group-bundle-v{GROUP_CACHE_VERSION}",
@@ -79,7 +84,7 @@ def encode_group_bundle(
         {
             "version": GROUP_CACHE_VERSION,
             "selection": selection_key,
-            "plan": plan.identity(),
+            "plan": _plan_digest(plan),
             "layers": layers,
             "packages": packages,
         },
@@ -96,12 +101,11 @@ def decode_group_bundle(
         document = json.loads(content.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         return None
-    expected_plan = json.loads(json.dumps(plan.identity()))
     if (
         not isinstance(document, dict)
         or document.get("version") != GROUP_CACHE_VERSION
         or document.get("selection") != selection_key
-        or document.get("plan") != expected_plan
+        or document.get("plan") != _plan_digest(plan)
         or not isinstance(document.get("layers"), list)
         or not isinstance(document.get("packages"), list)
     ):
