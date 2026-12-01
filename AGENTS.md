@@ -163,9 +163,12 @@ Real scanner checks are separately marked `scanner_integration` and excluded
 by default. They require an explicitly selected Grype executable and controlled
 database digest; see [vulnerability scanning](docs/vulnerability-scanning.md)
 for the opt-in command and coverage limits. Fake-executable tests do not prove
-real Grype compatibility or OS/Python whiteout handling. A real Grype 0.119.0
-`linux/amd64` acceptance run passed on 2026-11-22; native Windows is rejected
-and macOS/arm64 scanner hosts remain unvalidated.
+real Grype compatibility or OS/Python whiteout handling. The adapter pins
+Grype 0.122.1 and allows `windows/amd64` scanner hosts for Linux image layouts;
+other Windows hosts are rejected. Paired real 0.122.1 acceptance on
+Linux/amd64 and Windows/amd64 with the same controlled database is required
+before merge; historical runs do not validate this revision.
+macOS/arm64 scanner hosts remain unvalidated.
 
 The pull-request workflow runs hermetic tests on Linux and Windows with Python
 3.11 and 3.15. The test-job timeout is 10 minutes on Linux and 20 minutes on

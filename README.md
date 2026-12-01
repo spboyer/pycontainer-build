@@ -78,7 +78,7 @@ pycontainer build --tag ghcr.io/user/myapp:v1 --push --sign --sign-provider cosi
   --sign-certificate-identity '<expected-identity>' \
   --sign-certificate-oidc-issuer '<expected-issuer>'
 
-# Experimental opt-in vulnerability gate (requires Grype 0.119.0)
+# Experimental opt-in vulnerability gate (requires Grype 0.122.1)
 pycontainer build --tag ghcr.io/user/myapp:v1 --scan --push
 
 # Build for different platform (e.g., amd64 from ARM Mac)
@@ -165,7 +165,7 @@ docker run -p 8000:8000 ghcr.io/user/myapp:latest
 
 ### Optional vulnerability gate
 
-`--scan` uses an external **Grype 0.119.0** executable against the complete
+`--scan` uses an external **Grype 0.122.1** executable against the complete
 selected OCI image, not the Python-only SBOM. It defaults to failing on
 high/critical findings and unknown severity, and blocks registry publication
 before authentication or uploads. Multi-platform indexes cannot be scanned;
@@ -179,10 +179,12 @@ pycontainer build --scan --scan-threshold critical --scan-unknown ignore
 JSON/SARIF reports include image digest, scanner version, database content
 digest/build time, policy and coverage limits, and are retained on findings
 failures. Database freshness is enforced even offline. **The adapter is
-experimental: a real Grype 0.119.0 acceptance run passed on linux/amd64 with
-a pinned database (OS and staged Python findings, whiteouts, JSON and SARIF);
-native Windows is rejected because of an upstream `oci-dir:` cache-path
-failure, and macOS/arm64 scanner hosts are unvalidated.**
+experimental: `windows/amd64` scanner hosts are allowed for Linux image
+layouts, not Windows container images; other Windows hosts are rejected.
+Real Grype 0.122.1 acceptance on Linux/amd64 and Windows/amd64 with the same
+controlled database is required before merge. Historical 0.119.0 Linux
+acceptance and isolated 0.122.1 Windows research do not validate this revision;
+macOS/arm64 scanner hosts remain unvalidated.**
 See [Vulnerability scanning](docs/vulnerability-scanning.md) for prerequisites,
 offline preparation, error behavior and the opt-in acceptance test.
 
