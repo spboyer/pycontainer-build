@@ -1033,6 +1033,9 @@ This builds and starts all six forms plus unset/empty inheritance against the
 Debian Python base's `nobody`/`nogroup` accounts, checking actual process IDs
 without a `docker run --user` override. It is not part of default pytest or
 the release evidence gate; hermetic harness tests do not prove runtime behavior.
+Same-repository pull requests also run it on the native `linux/amd64` runner in
+`runtime-check.yml` and upload `process-identity-runtime-evidence`; `arm64` is
+not exercised.
 
 `--config` also accepts a `pyproject.toml` whose settings live under
 `[tool.pycontainer]` (with `[tool.pycontainer.env]` and

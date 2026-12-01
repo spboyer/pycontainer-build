@@ -136,6 +136,26 @@ jobs:
           if-no-files-found: warn
           overwrite: true
           retention-days: 90
+      - name: Start named and numeric image User identities
+        if: github.event_name == 'pull_request' && matrix.slug == 'linux-amd64'
+        working-directory: cmd-only-pr-head
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PYTHONPATH: src
+        run: |
+          test "$(git rev-parse HEAD)" = "$PR_HEAD"
+          env HOME="$(mktemp -d)" GITHUB_SHA="$PR_HEAD" \
+            timeout 600 python scripts/check_process_identity_runtime.py \
+            --evidence ../process-identity-evidence.json
+      - name: Upload process-identity evidence
+        if: always() && github.event_name == 'pull_request' && matrix.slug == 'linux-amd64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: process-identity-runtime-evidence
+          path: process-identity-evidence.json
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 90
 
   gate:
     name: Runtime evidence gate
