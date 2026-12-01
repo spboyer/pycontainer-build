@@ -883,6 +883,45 @@ def test_cosign_verifies_exact_digest_with_configured_trust(monkeypatch, options
     assert kwargs["timeout"] > 0
 
 
+@pytest.mark.parametrize(
+    ("provider", "options", "policy"),
+    [
+        ("cosign", COSIGN_KEYLESS, None),
+        ("notation", {"sign_key": "release-key"}, {
+            "trustPolicies": [{
+                "registryScopes": ["registry.example/team/app"],
+                "signatureVerification": {"level": "strict"},
+            }],
+        }),
+    ],
+)
+def test_signer_processes_do_not_inherit_pycontainer_registry_credentials(
+    monkeypatch, provider, options, policy
+):
+    for name in ("REGISTRY_USERNAME", "REGISTRY_PASSWORD", "REGISTRY_TOKEN"):
+        monkeypatch.setenv(name, "pycontainer-registry-secret")
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://oidc.example/token")
+    monkeypatch.setenv("COSIGN_EXPERIMENTAL", "1")
+    monkeypatch.setenv("NOTATION_USERNAME", "notation-user")
+    commands = []
+    signer = _create_signer(
+        monkeypatch, commands, provider, options,
+        policy=policy, verify_output=f"Successfully verified signature for {SUBJECT}",
+    )
+
+    signer.sign(SUBJECT)
+    signer.verify(SUBJECT)
+
+    assert len(commands) >= 3
+    for _, kwargs in commands:
+        environment = kwargs["env"]
+        assert "pycontainer-registry-secret" not in environment.values()
+        assert environment["ACTIONS_ID_TOKEN_REQUEST_URL"] == "https://oidc.example/token"
+        assert environment["COSIGN_EXPERIMENTAL"] == "1"
+        assert environment["NOTATION_USERNAME"] == "notation-user"
+        assert environment["PATH"] == os.environ["PATH"]
+
+
 def test_cosign_verification_failure_is_explicit_and_redacted(monkeypatch):
     commands = []
     signer = _create_signer(monkeypatch, commands, "cosign", COSIGN_KEYLESS)

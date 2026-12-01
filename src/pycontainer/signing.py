@@ -18,10 +18,19 @@ COSIGN_MIN_VERSION = (2, 6, 1)
 COSIGN_MAX_VERSION = (4, 0, 0)
 NOTATION_MIN_VERSION = (1, 3, 2)
 NOTATION_MAX_VERSION = (2, 0, 0)
+# Pycontainer's own registry credentials; signers authenticate through their own configuration.
+_SIGNER_EXCLUDED_ENVIRONMENT = frozenset({"REGISTRY_USERNAME", "REGISTRY_PASSWORD", "REGISTRY_TOKEN"})
 
 
 class SigningError(RuntimeError):
     """Raised when an optional signing provider cannot complete signing."""
+
+
+def _signer_environment() -> dict:
+    return {
+        name: value for name, value in os.environ.items()
+        if name.upper() not in _SIGNER_EXCLUDED_ENVIRONMENT
+    }
 
 
 def _check_version(executable: str, provider: str) -> None:
@@ -30,7 +39,7 @@ def _check_version(executable: str, provider: str) -> None:
         args.append("--json")
     try:
         result = subprocess.run(
-            args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_signer_environment(),
             text=True, errors="replace", timeout=VERSION_TIMEOUT_SECONDS, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -99,7 +108,8 @@ class Signer:
         try:
             result = subprocess.run(
                 args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, timeout=SIGN_TIMEOUT_SECONDS, check=False,
+                stderr=subprocess.DEVNULL, env=_signer_environment(),
+                timeout=SIGN_TIMEOUT_SECONDS, check=False,
             )
         except subprocess.TimeoutExpired:
             raise SigningError(
@@ -142,7 +152,7 @@ class Signer:
                 args, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, text=capture, errors="replace" if capture else None,
-                timeout=VERIFY_TIMEOUT_SECONDS, check=False,
+                env=_signer_environment(), timeout=VERIFY_TIMEOUT_SECONDS, check=False,
             )
         except subprocess.TimeoutExpired:
             raise SigningError(f"{self.provider} signature verification timed out.") from None
@@ -161,7 +171,8 @@ class Signer:
             result = subprocess.run(
                 [self.executable, "policy", "show"], stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                errors="replace", timeout=VERSION_TIMEOUT_SECONDS, check=False,
+                errors="replace", env=_signer_environment(),
+                timeout=VERSION_TIMEOUT_SECONDS, check=False,
             )
             policy = json.loads(result.stdout) if result.returncode == 0 else None
         except (OSError, subprocess.TimeoutExpired, ValueError):
