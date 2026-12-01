@@ -291,6 +291,8 @@ def config_from_file(
     table, file_config = _load_config_table(
         path, threshold_overrides=(cli_overrides or {}).get("validate")
     )
+    if "allow_dirty" in _normalize_config_keys(file_config, "Config file"):
+        raise ValueError(f"{table}.allow_dirty is not supported; pass --allow-dirty explicitly.")
     config = merge_configs(file_config, cli_overrides or {})
     _validate_config(config, table)
     config["build_args"] = resolve_arguments(config.get("build_args", {}), build_arg_overrides)
