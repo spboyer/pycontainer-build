@@ -366,12 +366,13 @@ jobs:
             throw 'Unexpected scanner version or native host platform'
           }
           $url = "https://grype.anchore.io/databases/v6/$env:DB_ARCHIVE"
-          Invoke-WebRequest $url -OutFile "$work/$env:DB_ARCHIVE"
-          $actual = (Get-FileHash "$work/$env:DB_ARCHIVE" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $databaseArchive = Join-Path $work 'controlled-db.tar.zst'
+          Invoke-WebRequest $url -OutFile $databaseArchive
+          $actual = (Get-FileHash $databaseArchive -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $env:DB_ARCHIVE_SHA256) { throw 'Controlled database archive checksum mismatch' }
           $record.database_archive_url = $url
           $record.database_archive_sha256 = $actual
-          & $grype db import "$work/$env:DB_ARCHIVE" --config "$work/grype.yaml"
+          & $grype db import $databaseArchive --config "$work/grype.yaml"
           if ($LASTEXITCODE -ne 0) { throw 'Controlled database import failed' }
           $status = & $grype db status -o json --config "$work/grype.yaml"
           if ($LASTEXITCODE -ne 0) { throw 'Controlled database status failed' }
