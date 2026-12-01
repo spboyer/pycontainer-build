@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from .base_trust import TrustVerificationError, resolve_verifier_executable, run_bounded_verifier
 from .blob_store import BlobIntegrityError
-from .registry_client import RegistryRequestError
+from .registry_client import MAX_REFERRER_DESCRIPTORS, RegistryRequestError
 
 
 class NotationTrustError(RuntimeError):
@@ -36,7 +36,7 @@ _ENVELOPES = {"application/cose", "application/jose+json"}
 _MAX_MANIFEST = 4 * 1024 * 1024
 _MAX_ENVELOPE = 16 * 1024 * 1024
 _MAX_ENVELOPE_TOTAL = 64 * 1024 * 1024
-_MAX_REFERRERS = 1000
+_MAX_REFERRERS = MAX_REFERRER_DESCRIPTORS
 _MAX_CANDIDATES = 16
 _MAX_CERTIFICATES = 16
 _MAX_CERTIFICATE = 1024 * 1024

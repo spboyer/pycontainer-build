@@ -17,6 +17,7 @@ from email.message import Message
 
 import pytest
 
+from pycontainer import registry_client as registry_module
 from pycontainer.blob_store import BlobIntegrityError
 from pycontainer.registry_client import (
     MAX_REQUEST_RETRIES,
@@ -235,6 +236,239 @@ def test_registry_client_construction():
     client_dockerhub=RegistryClient("docker.io","library/python")
     assert client_dockerhub.registry=="registry-1.docker.io"
     assert client_dockerhub.base_url=="https://registry-1.docker.io/v2"
+
+
+def test_registry_client_preserves_legacy_positional_transport_arguments(monkeypatch):
+    observed_ca_files = []
+    context = ssl.create_default_context()
+
+    def create_context(ca_file):
+        observed_ca_files.append(ca_file)
+        return context
+
+    monkeypatch.setattr(registry_module, "create_registry_ssl_context", create_context)
+    client = RegistryClient(
+        "localhost:5000", "team/app", None, None, None, 12, True, "test-ca.pem"
+    )
+    assert client.timeout == 12
+    assert client.insecure is True
+    assert client.base_url == "http://localhost:5000/v2"
+    assert client.strict_auth is False
+    assert observed_ca_files == ["test-ca.pem"]
+
+
+_REFERRER_MEDIA = "application/vnd.oci.image.index.v1+json"
+_REFERRER_ARTIFACT = "application/vnd.cncf.notary.signature"
+_REFERRER_DIGEST = "sha256:" + "a" * 64
+_REFERRER_PATH = f"/v2/team/app/referrers/{_REFERRER_DIGEST}"
+_REFERRER_QUERY = urllib.parse.urlencode({"artifactType": _REFERRER_ARTIFACT})
+
+
+def _referrer_page(manifests):
+    return json.dumps({
+        "schemaVersion": 2, "mediaType": _REFERRER_MEDIA, "manifests": manifests,
+    }, separators=(",", ":")).encode()
+
+
+def _referrer_client(monkeypatch, responses):
+    client = RegistryClient("registry.example", "team/app", auth_token="synthetic-token")
+    requests = []
+
+    def open_request(request, timeout):
+        requests.append(request)
+        assert len(requests) <= len(responses), "unexpected registry request"
+        return responses[len(requests) - 1]
+
+    monkeypatch.setattr(client._opener, "open", open_request)
+    return client, requests
+
+
+def test_referrers_collect_all_pages_and_preserve_multiple_link_headers(monkeypatch):
+    first = _referrer_page([{"artifactType": "first"}])
+    second = _referrer_page([{"artifactType": "second"}])
+    headers = Message()
+    headers["Link"] = f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=0>; rel="prev"'
+    headers["Link"] = (
+        f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; '
+        'rel="next last"; title="two, pages"'
+    )
+    responses = [
+        _Response(first, headers=headers),
+        _Response(second, headers={"Link": f'<{_REFERRER_PATH}>; rel="prev"'}),
+    ]
+    client, requests = _referrer_client(monkeypatch, responses)
+    limit = len(first) + len(second)
+
+    index, body = client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, limit)
+
+    assert index["manifests"] == [{"artifactType": "first"}, {"artifactType": "second"}]
+    assert json.loads(body) == index
+    assert len(body) <= limit
+    assert len(requests) == 2
+    assert all(request.get_header("Authorization") == "Bearer synthetic-token"
+               for request in requests)
+    assert responses[0].read_sizes == [limit + 1]
+    assert responses[1].read_sizes == [len(second) + 1]
+
+
+@pytest.mark.parametrize("target", [
+    f"https://other.example{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2",
+    f"http://registry.example{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2",
+    f"https://user:password@registry.example{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2",
+    f"/v2/team/other/referrers/{_REFERRER_DIGEST}?{_REFERRER_QUERY}&page=2",
+    f"/v2/team/app/referrers/sha256:{'b' * 64}?{_REFERRER_QUERY}&page=2",
+    f"{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2#fragment",
+    f"{_REFERRER_PATH}?artifactType=application%2Fother&page=2",
+    f"{_REFERRER_PATH}?page=2",
+    f"{_REFERRER_PATH}?{_REFERRER_QUERY}&{_REFERRER_QUERY}&page=2",
+])
+def test_referrers_reject_unsafe_or_changed_page_targets(monkeypatch, target):
+    response = _Response(_referrer_page([]), headers={"Link": f'<{target}>; rel="next"'})
+    client, requests = _referrer_client(monkeypatch, [response])
+
+    with pytest.raises(RegistryRequestError) as error:
+        client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, 4096)
+
+    assert len(requests) == 1
+    assert "password" not in str(error.value)
+    assert "synthetic-token" not in str(error.value)
+
+
+@pytest.mark.parametrize("link", [
+    "not a link",
+    f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; rel="next',
+    f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; rel="next"; rel="last"',
+    f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; rel="next"; anchor="/other"',
+    (f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; rel="next", '
+     f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=3>; rel="next"'),
+])
+def test_referrers_reject_malformed_or_ambiguous_link_headers(monkeypatch, link):
+    response = _Response(_referrer_page([]), headers={"Link": link})
+    client, requests = _referrer_client(monkeypatch, [response])
+
+    with pytest.raises(RegistryRequestError):
+        client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, 4096)
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("failure", [
+    "not-found", "invalid-json", "invalid-schema", "invalid-list",
+    "duplicate-key", "duplicate-descriptor-key", "invalid-constant",
+])
+def test_referrers_later_page_failure_never_looks_like_api_absence(monkeypatch, failure):
+    first = _Response(
+        _referrer_page([]),
+        headers={"Link": f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; rel="next"'},
+    )
+    if failure == "not-found":
+        second = _Response(b"{}", status=404)
+    elif failure == "invalid-json":
+        second = _Response(b"{invalid")
+    elif failure == "invalid-schema":
+        second = _Response(b'{"schemaVersion":1,"mediaType":"' + _REFERRER_MEDIA.encode()
+                           + b'","manifests":[]}')
+    elif failure == "invalid-list":
+        second = _Response(b'{"schemaVersion":2,"mediaType":"' + _REFERRER_MEDIA.encode()
+                           + b'","manifests":{}}')
+    elif failure == "duplicate-key":
+        second = _Response(
+            b'{"schemaVersion":2,"mediaType":"' + _REFERRER_MEDIA.encode()
+            + b'","manifests":[],"manifests":[]}')
+    elif failure == "duplicate-descriptor-key":
+        second = _Response(
+            b'{"schemaVersion":2,"mediaType":"' + _REFERRER_MEDIA.encode()
+            + b'","manifests":[{"artifactType":"other","artifactType":"other"}]}')
+    else:
+        second = _Response(
+            b'{"schemaVersion":2,"mediaType":"' + _REFERRER_MEDIA.encode()
+            + b'","manifests":[NaN]}')
+    client, requests = _referrer_client(monkeypatch, [first, second])
+
+    with pytest.raises(RegistryRequestError):
+        client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, 4096)
+    assert len(requests) == 2
+
+
+def test_referrers_reject_repeated_pages(monkeypatch):
+    link = f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; rel="next"'
+    responses = [_Response(_referrer_page([]), headers={"Link": link}) for _ in range(2)]
+    client, requests = _referrer_client(monkeypatch, responses)
+
+    with pytest.raises(RegistryRequestError, match="repeated"):
+        client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, 4096)
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize("has_extra_page", [False, True])
+def test_referrers_bound_page_count(monkeypatch, has_extra_page):
+    responses = []
+    for page in range(1, registry_module.MAX_REFERRER_PAGES + 1):
+        headers = {}
+        if page < registry_module.MAX_REFERRER_PAGES or has_extra_page:
+            headers["Link"] = (
+                f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page={page + 1}>; rel="next"'
+            )
+        responses.append(_Response(_referrer_page([]), headers=headers))
+    client, requests = _referrer_client(monkeypatch, responses)
+
+    if has_extra_page:
+        with pytest.raises(RegistryRequestError, match="pages"):
+            client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, 4096)
+    else:
+        index, _ = client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, 4096)
+        assert index["manifests"] == []
+    assert len(requests) == registry_module.MAX_REFERRER_PAGES
+
+
+def test_referrers_bound_cumulative_response_bytes(monkeypatch):
+    first = _referrer_page([])
+    second = _referrer_page([{"artifactType": "other"}])
+    responses = [
+        _Response(first, headers={
+            "Link": f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; rel="next"'
+        }),
+        _Response(second),
+    ]
+    client, requests = _referrer_client(monkeypatch, responses)
+
+    with pytest.raises(RegistryRequestError, match="exceeds"):
+        client.pull_referrers(
+            _REFERRER_DIGEST, _REFERRER_ARTIFACT, len(first) + len(second) - 1
+        )
+    assert len(requests) == 2
+
+
+def test_referrers_bound_total_descriptors_before_deduplication(monkeypatch):
+    monkeypatch.setattr(registry_module, "MAX_REFERRER_DESCRIPTORS", 2, raising=False)
+    response = _referrer_page([{"artifactType": "other"}] * 2)
+    responses = [
+        _Response(response, headers={
+            "Link": f'<{_REFERRER_PATH}?{_REFERRER_QUERY}&page=2>; rel="next"'
+        }),
+        _Response(response),
+    ]
+    client, requests = _referrer_client(monkeypatch, responses)
+
+    with pytest.raises(RegistryRequestError, match="referrers"):
+        client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, 4096)
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_referrers_descriptor_limit_boundary(monkeypatch, extra):
+    entries = [{"artifactType": "other"}] * (
+        registry_module.MAX_REFERRER_DESCRIPTORS + int(extra)
+    )
+    body = _referrer_page(entries)
+    client, _ = _referrer_client(monkeypatch, [_Response(body)])
+
+    if extra:
+        with pytest.raises(RegistryRequestError, match="referrers"):
+            client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, len(body))
+    else:
+        index, _ = client.pull_referrers(_REFERRER_DIGEST, _REFERRER_ARTIFACT, len(body))
+        assert len(index["manifests"]) == registry_module.MAX_REFERRER_DESCRIPTORS
+
 
 def test_registry_url_construction():
     """Test URL construction for registry operations."""

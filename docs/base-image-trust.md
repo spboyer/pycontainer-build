@@ -111,6 +111,10 @@ Multi-signer envelopes (COSE_Sign, general JWS) are outside the Notary Project
 signature profile and are rejected, as are arbitrary Notation policies and
 plugins. pycontainer discovers signatures through the OCI referrers API, falling
 back to the `sha256-<digest>` tag schema only when that API is absent (HTTP 404).
+Referrer pagination is limited to 32 pages, 1,000 descriptors, and 4 MiB in
+total. Continuation links and redirects must remain on the same registry,
+repository and subject endpoint and retain the original `artifactType` filter;
+unsupported or ambiguous links and failures on later pages fail closed.
 Registry thumbprint annotations are ignored: every candidate (at most 16, 64 MiB
 in total) is parsed, and exactly one envelope's leaf certificate must match
 `signer_fingerprint`. A malformed candidate fails closed, even if another

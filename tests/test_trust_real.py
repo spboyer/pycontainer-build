@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import urllib.parse
 
 import pytest
 
@@ -246,10 +247,14 @@ def _private_mirror(image, provider, bearer=False):
 
 @pytest.mark.parametrize("provider", ["cosign", "notation"])
 @pytest.mark.parametrize("bearer", [False, True])
-def test_real_verifier_with_authenticated_private_registry(tmp_path, monkeypatch, provider, bearer):
+@pytest.mark.parametrize("paginated", [False, True])
+def test_real_verifier_with_authenticated_private_registry(
+        tmp_path, monkeypatch, provider, bearer, paginated):
     from test_trust_private_registry import BASIC, PASSWORD, TOKEN, USERNAME
     from pycontainer import trust_notation
 
+    if paginated and provider != "notation":
+        pytest.skip("Cosign uses tag-based signature discovery")
     if provider == "cosign":
         image = QUAY
         policy = {"provider": "cosign", "repository": QUAY[0],
@@ -272,6 +277,17 @@ def test_real_verifier_with_authenticated_private_registry(tmp_path, monkeypatch
         }
         module, name = trust_notation, "_run"
     server = _private_mirror(image, provider, bearer=bearer)
+    if paginated:
+        path = f"/v2/{server.repository}/referrers/{image[1]}"
+        _, body, headers = server.routes[path]
+        index = json.loads(body)
+        first = dict(index, manifests=[])
+        query = urllib.parse.urlencode({"artifactType": trust_notation._SIGNATURE})
+        next_path = f"{path}?{query}&page=2"
+        server.routes[path] = (
+            200, json.dumps(first, separators=(",", ":")).encode(),
+            {"Link": f'<{next_path}>; rel="next"'})
+        server.routes[next_path] = (200, body, headers)
     secret = base64.b64encode(f"{USERNAME}:{PASSWORD}".encode()).decode()
     verifier_calls = []
     real_run = getattr(module, name)
@@ -312,6 +328,8 @@ def test_real_verifier_with_authenticated_private_registry(tmp_path, monkeypatch
         with pytest.raises(_BaseBlobReached):
             ImageBuilder(config)._pull_base_image(layers, "linux", "amd64")
         assert len(verifier_calls) == 1
+        if paginated:
+            assert next_path in server.targets
         if bearer:
             assert server.requests[0][1] == BASIC
             assert server.requests[1] == ("/token", BASIC)

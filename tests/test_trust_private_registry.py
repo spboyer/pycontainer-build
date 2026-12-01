@@ -60,6 +60,7 @@ class _Server:
         self.repository = repository
         self.routes = {}
         self.requests = []
+        self.targets = []
         self.credentials = credentials
         self.bearer = bearer
         self.challenge_realm = None
@@ -76,6 +77,7 @@ class _Server:
                 url = urllib.parse.urlsplit(self.path)
                 path = url.path
                 server.requests.append((path, self.headers.get("Authorization")))
+                server.targets.append(self.path)
                 if server.bearer and path == "/token":
                     query = urllib.parse.parse_qs(url.query)
                     server.token_queries.append(query)
@@ -95,7 +97,8 @@ class _Server:
                     if not server.bearer:
                         self._reply(401, b"{}", {"WWW-Authenticate": 'Basic realm="test"'})
                         return
-                status, body, headers = server.routes.get(path, (404, b"{}", {}))
+                status, body, headers = server.routes.get(
+                    self.path, server.routes.get(path, (404, b"{}", {})))
                 self._reply(status, body, headers)
 
             def _reply(self, status, body, headers=None):
@@ -268,6 +271,138 @@ def test_notation_private_signatures_use_authenticated_client_only(registry, mon
     assert all(auth == BASIC for _, auth in registry.requests)
     assert [path for path, _ in registry.requests if "/blobs/" in path] == [
         f"/v2/team/base/blobs/{_digest(envelope)}"]
+
+
+def _paginate_notation(server, first_manifests, later_manifests):
+    path = f"/v2/team/base/referrers/{server.subject_digest}"
+    query = urllib.parse.urlencode({"artifactType": notation._SIGNATURE})
+    next_path = f"{path}?{query}&page=2"
+    first = _encoded({"schemaVersion": 2, "mediaType": INDEX, "manifests": first_manifests})
+    second = _encoded({"schemaVersion": 2, "mediaType": INDEX, "manifests": later_manifests})
+    server.routes[path] = (200, first, {"Link": f'<{next_path}>; rel="next"'})
+    server.routes[next_path] = (200, second, {"Content-Type": INDEX})
+    return path, next_path
+
+
+def test_builder_discovers_later_notation_page_with_scoped_bearer(
+        tmp_path, monkeypatch):
+    server = _Server(bearer=True)
+    try:
+        _set_subject(server)
+        envelope = _serve_notation(server)
+        path = f"/v2/team/base/referrers/{server.subject_digest}"
+        index = json.loads(server.routes[path][1])
+        path, next_path = _paginate_notation(server, [], index["manifests"])
+        repository = f"127.0.0.1:{server.httpd.server_address[1]}/team/base"
+        policy = _notation_policy(tmp_path)
+        policy["repository"] = repository
+        events = []
+
+        def verify(args, environment):
+            _assert_no_secret([*args, *environment.values()])
+            assert all(TOKEN not in value for value in [*args, *environment.values()])
+            paths = [target for target, _ in server.requests]
+            assert paths.count(path) == 2
+            fetched = {target.rsplit("/", 1)[1] for target in paths if "/blobs/" in target}
+            assert fetched == {_digest(envelope)}
+            assert not fetched & server.base_blobs
+            events.append("verified")
+            return ("Successfully verified signature for " + args[-1] + "\n").encode()
+
+        _credential_environment(monkeypatch)
+        monkeypatch.setenv("REGISTRY_TOKEN", TOKEN)
+        monkeypatch.setattr(notation, "_run", verify)
+        monkeypatch.setattr(
+            builder_module, "get_registry_auth",
+            lambda *_, **__: RegistryAuth(username=USERNAME, password=PASSWORD),
+        )
+        config = BuildConfig(
+            context_dir=str(tmp_path), output_dir=str(tmp_path / "output"),
+            base_image=f"{repository}:latest", base_image_trust=policy,
+            registry_ca_file=server.ca_file, use_cache=False,
+        )
+        layers = tmp_path / "layers"
+        layers.mkdir()
+        pulled, _ = ImageBuilder(config)._pull_base_image(layers, "linux", "amd64")
+
+        assert len(pulled) == 1
+        assert events == ["verified"]
+        assert next_path in server.targets
+        assert all(auth == f"Bearer {TOKEN}" for request_path, auth in server.requests
+                   if request_path == path)
+        assert server.base_blobs <= {
+            request_path.rsplit("/", 1)[1]
+            for request_path, _ in server.requests if "/blobs/" in request_path
+        }
+    finally:
+        server.close()
+
+
+def test_notation_later_page_failure_does_not_use_tag_fallback(
+        registry, monkeypatch, tmp_path):
+    _serve_notation(registry)
+    path = f"/v2/team/base/referrers/{registry.subject_digest}"
+    _, original, _ = registry.routes[path]
+    registry.manifest(f"sha256-{registry.subject_digest[7:]}", original, INDEX)
+    _, next_path = _paginate_notation(registry, [], [])
+    registry.routes.pop(next_path)
+    monkeypatch.setattr(notation, "_run", lambda *args: pytest.fail("verifier ran"))
+
+    with pytest.raises(TrustVerificationError):
+        _verify(registry, _notation_policy(tmp_path))
+
+    paths = [request_path for request_path, _ in registry.requests]
+    assert paths.count(path) == 2
+    assert not any("/manifests/" in request_path or "/blobs/" in request_path
+                   for request_path in paths)
+
+
+@pytest.mark.parametrize("redirect", ["other-origin", "other-repository"])
+def test_notation_referrer_redirect_cannot_leave_scoped_endpoint(
+        registry, monkeypatch, tmp_path, redirect):
+    storage = _Server(credentials=None, ca=registry.ca)
+    try:
+        _serve_notation(registry)
+        path = f"/v2/team/base/referrers/{registry.subject_digest}"
+        query = urllib.parse.urlencode({"artifactType": notation._SIGNATURE})
+        if redirect == "other-origin":
+            location = f"{storage.url}{path}?{query}"
+        else:
+            location = f"{registry.url}/v2/team/other/referrers/{registry.subject_digest}?{query}"
+        registry.routes[path] = (307, b"", {"Location": location})
+        monkeypatch.setattr(notation, "_run", lambda *args: pytest.fail("verifier ran"))
+
+        with pytest.raises(TrustVerificationError):
+            _verify(registry, _notation_policy(tmp_path))
+
+        assert storage.requests == []
+        assert [request_path for request_path, _ in registry.requests] == [path]
+    finally:
+        storage.close()
+
+
+def test_notation_rejects_duplicate_pinned_signers_on_different_pages(
+        registry, monkeypatch, tmp_path):
+    envelope = _serve_notation(registry)
+    path = f"/v2/team/base/referrers/{registry.subject_digest}"
+    first = json.loads(registry.routes[path][1])["manifests"][0]
+    signature_path = f"/v2/team/base/manifests/{first['digest']}"
+    signature = json.loads(registry.routes[signature_path][1])
+    second_envelope = envelope[:-1] + b"X"
+    signature["layers"] = [_descriptor(second_envelope, "application/cose")]
+    second_body = _encoded(signature)
+    second = dict(_descriptor(second_body, MANIFEST), artifactType=notation._SIGNATURE)
+    registry.manifest(_digest(second_body), second_body, MANIFEST)
+    registry.blob(second_envelope)
+    _paginate_notation(registry, [first], [second])
+    monkeypatch.setattr(notation, "_run", lambda *args: pytest.fail("verifier ran"))
+
+    with pytest.raises(TrustVerificationError, match="exactly one"):
+        _verify(registry, _notation_policy(tmp_path))
+
+    assert [request_path for request_path, _ in registry.requests].count(path) == 2
+    assert not any(request_path.endswith(digest) for request_path, _ in registry.requests
+                   for digest in registry.base_blobs)
 
 
 def test_notation_private_discovery_falls_back_to_tag_schema(registry, monkeypatch, tmp_path):
