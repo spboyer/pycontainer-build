@@ -23,7 +23,7 @@ from .artifact import (
     Descriptor, EMPTY_CONFIG as OCI_EMPTY_DATA, EMPTY_DIGEST,
     EMPTY_MEDIA_TYPE as OCI_EMPTY_MEDIA_TYPE, build_artifact_manifest,
 )
-from .signing import SigningError, _check_version, _find_executable
+from .signing import SigningError, _check_version, _find_executable, _signer_environment
 
 if TYPE_CHECKING:
     from .config import BuildConfig
@@ -247,7 +247,8 @@ class CosignAttestor:
         try:
             return subprocess.run(
                 args, stdin=subprocess.DEVNULL, stdout=stdout,
-                stderr=subprocess.DEVNULL, timeout=ATTEST_TIMEOUT_SECONDS, check=False,
+                stderr=subprocess.DEVNULL, env=_signer_environment(),
+                timeout=ATTEST_TIMEOUT_SECONDS, check=False,
             ).returncode
         except subprocess.TimeoutExpired:
             raise ProvenanceError("cosign timed out; attestation state is unknown.") from None

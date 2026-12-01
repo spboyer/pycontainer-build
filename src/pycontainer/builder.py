@@ -1327,8 +1327,7 @@ class ImageBuilder:
 
         if signer:
             self._push_signed_image(
-                client, layers_dir, push_tags, f"{registry}/{repo}", signer, show_progress,
-                attestor=attestor,
+                client, layers_dir, push_tags, f"{registry}/{repo}", signer, show_progress, attestor,
             )
             return f"{registry}/{repo}:{tag}"
 

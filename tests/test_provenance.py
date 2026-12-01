@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -377,6 +378,26 @@ def test_attestor_signs_exact_v1_statement_publishes_then_verifies(monkeypatch):
     ]
     signed = json.loads(base64.b64decode(json.loads(fake.published[0])["dsseEnvelope"]["payload"]))
     assert signed == STATEMENT and signed["_type"] == STATEMENT_V1
+
+
+def test_attestor_processes_do_not_inherit_pycontainer_registry_credentials(monkeypatch):
+    for name in ("REGISTRY_USERNAME", "REGISTRY_PASSWORD", "REGISTRY_TOKEN"):
+        monkeypatch.setenv(name, "pycontainer-registry-secret")
+    fake = FakeCosign()
+    environments = []
+
+    def run(args, stdout=None, **kwargs):
+        environments.append(kwargs["env"])
+        return fake(args, stdout, **kwargs)
+
+    monkeypatch.setattr(provenance.subprocess, "run", run)
+
+    _attestor().attest_and_verify(SUBJECT, STATEMENT, fake.publish, require_complete_evidence=True)
+
+    assert len(environments) == 2
+    for environment in environments:
+        assert "pycontainer-registry-secret" not in environment.values()
+        assert environment["PATH"] == os.environ["PATH"]
 
 
 def test_attestor_rejects_other_statements_tampered_bundles_and_failures(monkeypatch):
