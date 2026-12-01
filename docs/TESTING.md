@@ -4,7 +4,7 @@
 
 The strategy below records proposed coverage; its sample paths, tools, targets,
 and CI configuration are not all implemented. The current pytest suite is under
-`tests/`. Registry-pulling tests carry the `registry_integration` marker and are
+`tests/`. Real-registry tests carry the `registry_integration` marker and are
 excluded by default:
 
 The SBOM schema regressions require the test-only `jsonschema` package. SPDX
@@ -26,6 +26,13 @@ time:
 uv run --locked --group test python -m pytest tests -q -o addopts= -m registry_integration
 ```
 
+The separately opt-in signing tests publish unique tags and signatures to a
+disposable real registry and independently verify them with Cosign or
+Notation. They require explicit registry, key, OIDC identity and trust-policy
+configuration; see [image signing](image-signing.md#real-registry-tests).
+They do not run in the default suite or automatically in CI. A separately gated
+manual workflow dispatch can exercise Cosign keyless signing.
+
 Code pull requests and every main push check Linux and Windows on Python 3.11
 and 3.15. New runs cancel superseded runs of the tests workflow for the same PR
 or main ref, including their in-flight reusable runtime jobs. Manual runs and
@@ -41,7 +48,8 @@ Git diff errors fail CI. Every main push runs full code/runtime gates even for
 documentation changes, so superseding a code push cannot leave it unvalidated.
 The always-running `CI gate` requires every selected gating job to succeed,
 accepts only intentional skips, and preserves the existing fork-PR runtime
-exception. Cache-portability jobs remain non-gating.
+exception. A manually selected keyless preflight or signing matrix must also
+succeed. Cache-portability jobs remain non-gating.
 
 Main benchmark trends skip documentation/website-only changes; explicit manual
 benchmark and registry-integration inputs retain their behavior. The pinned

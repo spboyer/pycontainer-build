@@ -88,6 +88,10 @@ def job_block(name):
 def test_every_core_job_uses_selection_and_summary():
     gate = job_block("gate")
     assert "if: always()" in gate
+    gate_needs = next(line for line in gate.splitlines() if line.strip().startswith("needs:"))
+    gate_dependencies = {name.strip() for name in gate_needs.split(":", 1)[1].strip(" []").split(",")}
+    assert {"keyless-signing-preflight", "keyless-signing"} <= gate_dependencies
+    assert "KEYLESS_SELECTED: ${{ github.event_name == 'workflow_dispatch' && inputs['keyless-signing'] || 'off' }}" in gate
     for name in (
         "tests", "package-smoke", "poetry-plugin", "hatch-plugin",
         "vscode-extension", "reusable-workflow-smoke", "runtime-check",
@@ -104,7 +108,7 @@ def test_every_core_job_uses_selection_and_summary():
 
 
 def check_gate(monkeypatch, *, core="true", fork=False, results=None,
-               registry=False, benchmark=False, selection_result="success"):
+               registry=False, benchmark=False, keyless="off", selection_result="success"):
     needs = {
         "changes": {"result": selection_result, "outputs": {"core": core}},
         **{name: {"result": "success" if core == "true" else "skipped"} for name in (
@@ -114,6 +118,8 @@ def check_gate(monkeypatch, *, core="true", fork=False, results=None,
            for name in ("runtime-check", "reusable-workflow-smoke")},
         "registry-integration": {"result": "success" if registry else "skipped"},
         "performance-baseline": {"result": "success" if benchmark else "skipped"},
+        "keyless-signing-preflight": {"result": "success" if keyless in {"preflight", "run"} else "skipped"},
+        "keyless-signing": {"result": "success" if keyless == "run" else "skipped"},
     }
     for name, result in (results or {}).items():
         needs[name]["result"] = result
@@ -122,6 +128,7 @@ def check_gate(monkeypatch, *, core="true", fork=False, results=None,
         ("FORK_PR", fork), ("REGISTRY_SELECTED", registry), ("BENCHMARK_SELECTED", benchmark),
     ):
         monkeypatch.setenv(name, str(selected).lower())
+    monkeypatch.setenv("KEYLESS_SELECTED", keyless)
     code = job_block("gate").split("python3 - <<'PY'\n", 1)[1].rsplit("          PY", 1)[0]
     exec(compile(textwrap.dedent(code), "CI summary", "exec"), {})
 
@@ -129,6 +136,7 @@ def check_gate(monkeypatch, *, core="true", fork=False, results=None,
 @pytest.mark.parametrize("kwargs", [
     {}, {"core": "false"}, {"fork": True},
     {"registry": True, "benchmark": True},
+    {"keyless": "preflight"}, {"keyless": "run"},
 ])
 def test_summary_accepts_only_expected_successes_and_skips(monkeypatch, kwargs):
     check_gate(monkeypatch, **kwargs)
@@ -142,6 +150,13 @@ def test_summary_accepts_only_expected_successes_and_skips(monkeypatch, kwargs):
     {"core": "false", "results": {"tests": "success"}},
     {"registry": True, "results": {"registry-integration": "skipped"}},
     {"benchmark": True, "results": {"performance-baseline": "failure"}},
+    {"keyless": "preflight", "results": {"keyless-signing-preflight": "skipped"}},
+    {"keyless": "preflight", "results": {"keyless-signing-preflight": "failure"}},
+    {"keyless": "run", "results": {"keyless-signing-preflight": "failure"}},
+    {"keyless": "run", "results": {"keyless-signing": "skipped"}},
+    {"keyless": "run", "results": {"keyless-signing": "failure"}},
+    {"results": {"keyless-signing": "success"}},
+    {"keyless": "invalid"},
 ])
 def test_summary_rejects_missing_failed_or_cancelled_checks(monkeypatch, kwargs):
     with pytest.raises(SystemExit):
