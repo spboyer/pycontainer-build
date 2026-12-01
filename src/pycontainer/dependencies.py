@@ -696,7 +696,8 @@ def _placeholder_names(requirement_files: Iterable[Path]) -> List[str]:
 
 _PROXY_AUTH_FAILURE = re.compile(r"\b407\b[^\n]*proxy authentication", re.IGNORECASE)
 _INDEX_AUTH_FAILURE = re.compile(
-    r"\b(401|403)\b[^\n]*(unauthori[sz]ed|forbidden|client error|credentials not correct)",
+    r"\b(401|403)[ \t]+(?:Error,[ \t]+)?"
+    r"(unauthori[sz]ed|forbidden|client error|credentials not correct)",
     re.IGNORECASE,
 )
 _CONNECTION_FAILURE = re.compile(
