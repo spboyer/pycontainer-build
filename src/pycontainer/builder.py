@@ -246,6 +246,7 @@ from .dependencies import (
     target_wheel_platform,
     validate_target_platform,
 )
+from .locked_artifacts import install_locked_artifacts
 from .lockfiles import (
     _locked_verification_backend,
     _locked_verification_roots,
@@ -406,6 +407,7 @@ class ImageBuilder:
     def __init__(self, config: BuildConfig):
         config.validate_build_platforms()
         config.validate_metadata()
+        config.validate_healthcheck()
         self._history = (
             BuildHistory(config.history_dir)
             if config.record_history and not config.dry_run
@@ -501,6 +503,7 @@ class ImageBuilder:
         self.config.validate_build_platforms()
         validate_exposed_ports(self.config.exposed_ports)
         self.config.validate_metadata()
+        self.config.validate_healthcheck()
         self._conda_warning_emitted = False
         self._dependency_source_cache = None
         if self.config.scan and len(self.config.target_platforms()) > 1:
@@ -781,7 +784,8 @@ class ImageBuilder:
                                 labels=self.config.labels,user=self.config.user,cmd=self.config.cmd,base_config=base_config,
                                 layer_diff_ids=[layer.digest for layer in app_layers],
                                 stop_signal=self.config.stop_signal,volumes=self.config.volumes,
-                                generated_labels=self.release_notes_labels)
+                                generated_labels=self.release_notes_labels,
+                                healthcheck=self.config.healthcheck)
         if squash_stats is not None:
             _append_squash_history(cfg, len(base_layers), len(source_layers))
         if variant:
@@ -1436,6 +1440,12 @@ class ImageBuilder:
             self._print(f"  Stop Signal: {self.config.stop_signal}")
         if self.config.volumes:
             self._print(f"  Volumes (metadata, merged with base): {', '.join(self.config.volumes)}")
+        if self.config.healthcheck is not None:
+            hc = self.config.healthcheck
+            detail = f" {json.dumps(hc['command'])}" if hc["mode"] == "exec" else ""
+            timings = ", ".join(f"{k}={v}" for k, v in hc.items() if k not in ("mode", "command"))
+            self._print(f"  Health Check (Docker metadata): {hc['mode']}{detail}"
+                        + (f" ({timings})" if timings else ""))
         self._print(f"  Include Dependencies: {self.config.include_deps}")
         if self.config.squash:
             self._print("  Squash: builder-created layers flattened into one (base layers unchanged)")
@@ -1639,7 +1649,17 @@ class ImageBuilder:
         layers_dir=Path(layers_dir)
         cache_key = None
         verification_roots = None
-        if self.cache:
+        static_lock = source_kind == "lock" and self._lock_selection(
+            base_config, os_name, arch, variant=variant,
+            base_image_tag_verified=base_image_tag_verified,
+        ).static_urls
+        if self.cache and static_lock:
+            # The cache key does not yet cover recorded artifact URLs, so never read or store.
+            self._print(
+                "Dependency layer cache bypassed: the lockfile records artifact URLs, "
+                "which the dependency cache does not key yet."
+            )
+        elif self.cache:
             try:
                 cache_key, verification_roots = self._dependency_cache_key(
                     source_kind, source_value, base_config, os_name, arch, version,
@@ -1681,19 +1701,33 @@ class ImageBuilder:
                     f"Staging {len(selection.packages)} locked packages from "
                     f"{selection.path.as_posix()}..."
                 )
-                install_locked_requirements(
-                    selection.requirement_sets(),
-                    site_packages,
-                    ctx,
-                    os_name,
-                    arch,
-                    version,
-                    base_image_name,
-                    base_config,
-                    variant=variant,
-                    base_image_tag_verified=base_image_tag_verified,
-                    environment_snapshot=cache_key.environment if cache_key else None,
-                )
+                if selection.static_urls:
+                    install_locked_artifacts(
+                        selection.packages,
+                        site_packages,
+                        ctx,
+                        os_name,
+                        arch,
+                        version,
+                        base_image_name,
+                        base_config,
+                        variant=variant,
+                        base_image_tag_verified=base_image_tag_verified,
+                    )
+                else:
+                    install_locked_requirements(
+                        selection.requirement_sets(),
+                        site_packages,
+                        ctx,
+                        os_name,
+                        arch,
+                        version,
+                        base_image_name,
+                        base_config,
+                        variant=variant,
+                        base_image_tag_verified=base_image_tag_verified,
+                        environment_snapshot=cache_key.environment if cache_key else None,
+                    )
                 verify_locked_installation(
                     selection,
                     ctx,

@@ -27,7 +27,7 @@ def _digest(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def _builder(tmp_path, monkeypatch, platform="linux/amd64"):
+def _builder(tmp_path, monkeypatch, platform="linux/amd64", *, healthcheck=None):
     context = tmp_path / "context"
     context.mkdir()
     (context / "app.py").write_text("print('hello')\n")
@@ -39,6 +39,7 @@ def _builder(tmp_path, monkeypatch, platform="linux/amd64"):
         include_paths=["app.py"],
         use_cache=False,
         platform=platform,
+        healthcheck=healthcheck,
         sign=True,
         sign_provider="cosign",
         **COSIGN_KEYLESS,
@@ -200,6 +201,30 @@ def test_signed_push_progress_redacts_build_argument_values(tmp_path, monkeypatc
     assert "✓ Signed registry.example/team/app@sha256:" in output
     assert "✓ Pushed signed image tag registry.example/team/app:<redacted>" in output
     assert "private-v2" not in output
+
+
+@pytest.mark.parametrize("platform", ["linux/amd64", "linux/amd64,linux/arm64"])
+def test_signed_subject_contains_healthcheck_metadata(tmp_path, monkeypatch, platform):
+    healthcheck = {"mode": "exec", "command": ["python", "-c", "print(1)"], "interval-ms": 1000}
+    builder = _builder(tmp_path, monkeypatch, platform, healthcheck=healthcheck)
+    registry = FakeRegistry()
+    _use_registry(monkeypatch, registry)
+
+    builder.push(show_progress=False)
+
+    digest = builder.index_digest or builder.manifest_digest
+    subject = f"registry.example/team/app@{digest}"
+    kind = "index" if builder.index_digest else "manifest"
+    assert registry.events.index(("sign", subject)) < registry.events.index(("verify", subject))
+    assert registry.events.index(("verify", subject)) < registry.events.index((kind, "v1"))
+    for image in builder.platform_images:
+        manifest = json.loads(registry.manifests[image.manifest_digest])
+        config_path = tmp_path / "out" / "blobs" / "sha256" / image.config_digest.split(":", 1)[1]
+        config_bytes = config_path.read_bytes()
+        assert manifest["config"]["digest"] == _digest(config_bytes)
+        assert json.loads(config_bytes)["config"]["Healthcheck"] == {
+            "Test": ["CMD", "python", "-c", "print(1)"], "Interval": 1_000_000_000,
+        }
 
 
 @pytest.mark.parametrize("platform", ["linux/amd64", "linux/amd64,linux/arm64"])

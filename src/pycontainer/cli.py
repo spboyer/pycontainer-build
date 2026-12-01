@@ -6,7 +6,7 @@ from .config_loader import _declared_default_values, _validate_config, load_expl
 from .builder import ImageBuilder
 from .config_loader import load_config_file, merge_configs
 from .history import BuildHistory, HistoryStorageError
-from .build_args import redact_values, resolve_arguments
+from .build_args import ARGUMENT_NAME, redact_values, resolve_arguments
 from .effective_config import ConfigValidationError, NOT_PERFORMED, resolve_build_config
 from .fs_utils import output_directory_lock
 from .image_validation import finding_exit_code, validate_ignores, validate_image
@@ -271,6 +271,8 @@ def main():
     imp.add_argument("--force",action="store_true",help="Merge into an existing output file")
     imp.add_argument("--build-arg",action="append",default=[],metavar="KEY=VALUE",help="Value for a Dockerfile ARG (repeatable)")
     imp.add_argument("--shell",metavar="JSON",help='Shell for shell-form CMD/ENTRYPOINT conversion as a JSON array, e.g. \'["/bin/bash", "-c"]\' (default: ["/bin/sh", "-c"]); a later Dockerfile SHELL still applies')
+    imp.add_argument("--format",choices=("text","toml"),default="text",help="text (default): report and snippet; toml: TOML on stdout unless --output, report on stderr")
+    imp.add_argument("--strict",action="store_true",help="Fail on import warnings before writing or emitting configuration (exit 3)")
     # --- end import subcommand ---
     # --- init subcommand (templates and interactive wizard) ---
     from .init_config import DEFAULT_OUTPUT, TEMPLATES
@@ -348,14 +350,33 @@ def main():
         return
 
     if args.cmd=="import":
-        from .dockerfile_import import parse_shell_option, run_import
+        from .dockerfile_import import parse_shell_option, run_import_streams
+        if args.strict:
+            for item in args.build_arg:
+                key,separator,_=item.partition("=")
+                if not separator or not ARGUMENT_NAME.fullmatch(key):
+                    parser.error("--build-arg requires KEY=VALUE with a valid argument name.")
         build_args=dict(a.partition("=")[::2] for a in args.build_arg)
         try:
             shell=parse_shell_option(args.shell) if args.shell is not None else None
-            message,code=run_import(Path(args.dockerfile),Path(args.output) if args.output else None,args.force,build_args,shell)
+            stdout,stderr,code=run_import_streams(
+                Path(args.dockerfile),Path(args.output) if args.output else None,args.force,build_args,shell,
+                strict=args.strict,toml_only=args.format=="toml",
+            )
         except (FileNotFoundError,ValueError) as exc:
             parser.error(str(exc))
-        print(message)
+        if stderr:
+            print(stderr,file=sys.stderr)
+        if stdout:
+            if args.format=="toml":
+                stream=getattr(sys.stdout,"buffer",None)
+                if stream is None:
+                    sys.stdout.write(stdout)
+                else:
+                    sys.stdout.flush()
+                    stream.write(stdout.encode("utf-8"))
+            else:
+                print(stdout)
         raise SystemExit(code)
 
     if args.cmd=="validate" and args.validate_cmd=="image":
