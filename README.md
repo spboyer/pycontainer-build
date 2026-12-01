@@ -1026,6 +1026,14 @@ user = "1000:1000"
   create users, enforce the identity or configure host/container UID or GID
   mappings. OCI `uidMappings`/`gidMappings` remain out of scope (#162, #51).
 
+Opt-in runtime verification on Linux/WSL with Skopeo and a native
+`linux/amd64` Docker daemon:
+`PYTHONPATH=src timeout 600 python scripts/check_process_identity_runtime.py --evidence user-runtime.json`.
+This builds and starts all six forms plus unset/empty inheritance against the
+Debian Python base's `nobody`/`nogroup` accounts, checking actual process IDs
+without a `docker run --user` override. It is not part of default pytest or
+the release evidence gate; hermetic harness tests do not prove runtime behavior.
+
 `--config` also accepts a `pyproject.toml` whose settings live under
 `[tool.pycontainer]` (with `[tool.pycontainer.env]` and
 `[tool.pycontainer.labels]`), which is what `pycontainer import` generates.
