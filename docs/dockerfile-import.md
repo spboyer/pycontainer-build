@@ -10,13 +10,58 @@ pycontainer import Dockerfile --output pyproject.toml  # write a new file
 pycontainer import Dockerfile -o pyproject.toml --force
 pycontainer import Dockerfile --build-arg PY=3.12
 pycontainer import Dockerfile --shell '["/bin/bash", "-c"]'
+pycontainer import Dockerfile --format toml > imported.toml
+pycontainer import Dockerfile --strict --output pyproject.toml
 ```
+
+## Output formats and strict mode
+
+| Successful invocation | stdout | stderr |
+| --- | --- | --- |
+| Default `--format text`, no `--output` | Report and TOML snippet | Empty |
+| `--format text --output FILE` | Report and confirmation | Empty |
+| `--format toml`, no `--output` | UTF-8 TOML only | Report |
+| `--format toml --output FILE` | Empty | Report and confirmation |
+
+Both formats write the same configuration to `--output`. In `toml` mode, use
+a shell that preserves native byte streams when redirecting stdout; some
+shells transcode redirected output. Alternatively, use `--output` to write
+UTF-8 directly. Without `--strict`, imports with warnings can still produce
+partial configuration.
+
+`--strict` exits with status 3 if any warnings are recorded. It emits the
+report but no TOML, and checks for warnings before inspecting, creating or
+overwriting `--output`, including when `--force` is used. Notes alone do not
+fail strict mode. The report goes to stdout in `text` mode and stderr in
+`toml` mode. Shell redirection can create or truncate its destination before
+pycontainer runs, even on strict failure; use `--output` when that matters.
+
+Strict mode additionally warns on bare `ARG` declarations without an explicit
+`--build-arg`, undefined variables or escaped dollars in ARG defaults,
+unresolved variables in `FROM --platform`, and unverified global ARG default
+expansion. Automatic platform arguments such as `$TARGETPLATFORM` are not
+inferred; use a literal platform when they cannot be resolved. Stage `ARG`
+inheritance is not verified; supply an explicit build argument even if a
+global default exists. Strict mode requires `--build-arg KEY=VALUE` with a
+valid argument name; an explicitly empty value is permitted. These extra
+checks do not change the default text report or add ARG translation. Strict
+mode only rejects recorded warnings: success is not proof of complete Dockerfile
+equivalence, supported syntax, or a working runtime.
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | Import completed; non-strict imports may have warnings |
+| 1 | Existing output was not overwritten without `--force` |
+| 2 | Invalid input, usage or unsafe merge |
+| 3 | Strict import rejected warnings; no configuration was emitted or written by pycontainer |
 
 ## Output safety
 
-- Without `--output`, the snippet is printed and nothing is written.
+- Without `--output`, pycontainer does not write a file.
 - If the output file exists and `--force` is not given, it is left untouched,
-  the snippet is printed, and the command exits with status 1.
+  and the command exits with status 1. In `text` mode, the report and snippet
+  are printed on stdout; in `toml` mode, stdout is empty and the refusal is
+  reported on stderr. A strict warning takes precedence and exits with status 3.
 - With `--force`, only the `[tool.pycontainer]` tables (including
   `[tool.pycontainer.env]` and `[tool.pycontainer.labels]`) are replaced; the
   rest of the file is preserved and the result is validated as TOML.
@@ -135,12 +180,13 @@ bodies are handled. Only the final stage of a multi-stage build is imported.
 
 ## Warnings
 
-Nothing is dropped silently. Each of these produces a `WARNING` line with the
-Dockerfile line number: `RUN`, `COPY`/`ADD` (including `--from`), `HEALTHCHECK`,
+The importer reports each of these with a `WARNING` and the relevant line
+number: `RUN`, `COPY`/`ADD` (including `--from`), `HEALTHCHECK`,
 `SHELL` (even when applied), `ONBUILD`, `MAINTAINER`, unknown instructions,
 non-final stages (including their `VOLUME`/`STOPSIGNAL`), `FROM scratch`, UDP
 ports, undefined variables, invalid `STOPSIGNAL`/`VOLUME` values and
-shell-form commands on distroless bases.
+shell-form commands on distroless bases. `HEALTHCHECK` is not translated
+(#40); set it manually with a [`[build.healthcheck]`](health-checks.md) table.
 
 Because `RUN` is never executed, install dependencies on the host and use
 `include_deps = true` / `requirements_file`; project files are selected with

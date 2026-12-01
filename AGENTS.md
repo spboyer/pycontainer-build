@@ -21,6 +21,9 @@ daemon without discussing the trade-off first.
 - `project.py`, `framework.py`, `fs_utils.py`: discovery and file selection.
 - `builder.py`: base pull, dependency/app tar layers, layout assembly, push.
 - `oci.py`: image configuration, descriptors, manifest and index serialization.
+- `healthcheck.py`: optional Docker `Healthcheck` metadata (`exec`/`none`);
+  replaces the base object wholesale, never interpolated; opt-in runtime check
+  `scripts/check_healthcheck_runtime.py`, see `docs/health-checks.md`.
 - `cache.py`: optional local application- and dependency-layer cache.
 - `dependency_cache.py`: dependency-layer cache key, eligibility and inventory.
 - `auth.py`, `registry_client.py`: credential providers and Registry v2 I/O.
@@ -151,9 +154,12 @@ Real scanner checks are separately marked `scanner_integration` and excluded
 by default. They require an explicitly selected Grype executable and controlled
 database digest; see [vulnerability scanning](docs/vulnerability-scanning.md)
 for the opt-in command and coverage limits. Fake-executable tests do not prove
-real Grype compatibility or OS/Python whiteout handling. A real Grype 0.119.0
-`linux/amd64` acceptance run passed on 2026-11-22; native Windows is rejected
-and macOS/arm64 scanner hosts remain unvalidated.
+real Grype compatibility or OS/Python whiteout handling. The adapter pins
+Grype 0.122.1 and allows `windows/amd64` scanner hosts for Linux image layouts;
+other Windows hosts are rejected. Paired real 0.122.1 acceptance on
+Linux/amd64 and Windows/amd64 with the same controlled database is required
+before merge; historical runs do not validate this revision.
+macOS/arm64 scanner hosts remain unvalidated.
 
 The pull-request workflow runs hermetic tests on Linux and Windows with Python
 3.11 and 3.15. The test-job timeout is 10 minutes on Linux and 20 minutes on
@@ -411,8 +417,15 @@ markers for the target (never the host) and installs the selection through
 index (`--isolated --no-deps --require-hashes`, `PIP_*` and pip config
 ignored), merged only when files are byte-identical. A format that cannot
 establish a package's index fails closed (PDM allows one effective index).
-PDM `static_urls` locks and any package/file `url` rows (active or inactive)
-fail with `LockfileError` before selection, cache lookup or staging (#59, open).
+PDM `static_urls` locks (#59, partial) install through `locked_artifacts.py`:
+the most specific target-compatible wheel per package is fetched from its
+recorded plain-HTTPS URL (no credentials, placeholders, query, fragment or
+redirects; no other source), hash-verified in host temp space and installed
+by name with `--isolated --no-deps --require-hashes --no-index --find-links`.
+Package-level `url`, file `url` without `static_urls`, mixed `url`/`file` rows,
+sdist-only packages and unsafe URLs fail with `LockfileError` before staging
+(active or inactive); diagnostics never echo URLs. Static locks bypass
+dependency-cache reads and writes until the key records their artifact URLs.
 For `linux/arm/v7`, lock selection and staged-wheel closure use the
 `platform_machine=armv7l` marker and the same variant-specific wheel tags as
 ordinary requirements.

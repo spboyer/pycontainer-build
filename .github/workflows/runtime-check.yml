@@ -26,6 +26,10 @@ on:
         description: Compare Windows-built plain and squashed layouts on Linux
         type: boolean
         default: false
+      scanner-acceptance:
+        description: Run only paired Grype acceptance with a pinned historical database
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -33,6 +37,7 @@ permissions:
 jobs:
   startup:
     name: OCI import and startup (${{ matrix.platform }})
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs['scanner-acceptance']) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ inputs['check-index'] && 30 || 20 }}
     strategy:
@@ -136,11 +141,30 @@ jobs:
           if-no-files-found: warn
           overwrite: true
           retention-days: 90
+      - name: Check Docker health-check metadata
+        if: github.event_name == 'pull_request' && matrix.slug == 'linux-amd64'
+        working-directory: cmd-only-pr-head
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PYTHONPATH: src
+        run: |
+          test "$(git rev-parse HEAD)" = "$PR_HEAD"
+          env HOME="$(mktemp -d)" timeout 600 python scripts/check_healthcheck_runtime.py \
+            --platform linux/amd64 --evidence ../healthcheck-evidence.json
+      - name: Upload health-check evidence
+        if: always() && github.event_name == 'pull_request' && matrix.slug == 'linux-amd64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: healthcheck-runtime-evidence
+          path: healthcheck-evidence.json
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 90
 
   gate:
     name: Runtime evidence gate
     needs: startup
-    if: always()
+    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs['scanner-acceptance']) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -180,7 +204,7 @@ jobs:
 
   windows-squash-build:
     name: Build plain and squashed layouts on Windows
-    if: github.event_name == 'workflow_dispatch' && inputs['windows-squash-equivalence']
+    if: github.event_name == 'workflow_dispatch' && inputs['windows-squash-equivalence'] && !inputs['scanner-acceptance']
     runs-on: windows-latest
     timeout-minutes: 30
     outputs:
@@ -219,7 +243,7 @@ jobs:
 
   windows-squash-verify:
     name: Verify Windows-built layouts on Linux
-    if: github.event_name == 'workflow_dispatch' && inputs['windows-squash-equivalence']
+    if: github.event_name == 'workflow_dispatch' && inputs['windows-squash-equivalence'] && !inputs['scanner-acceptance']
     needs: windows-squash-build
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -260,5 +284,157 @@ jobs:
         with:
           name: windows-squash-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/squash-evidence.json
+          if-no-files-found: error
+          retention-days: 90
+
+  scanner-acceptance:
+    name: Grype acceptance (${{ matrix.platform }})
+    if: github.event_name == 'workflow_dispatch' && inputs['scanner-acceptance']
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux/amd64
+            archive: linux_amd64.tar.gz
+            executable: grype
+          - runner: windows-latest
+            platform: windows/amd64
+            archive: windows_amd64.zip
+            executable: grype.exe
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONPATH: src
+      PYTHONIOENCODING: utf-8
+      # Deliberate historical-fixture exception; product freshness stays 120h.
+      PYCONTAINER_SCAN_DB_MAX_AGE_HOURS: "8760"
+      SCANNER_PLATFORM: ${{ matrix.platform }}
+      SCANNER_ARCHIVE: grype_0.122.1_${{ matrix.archive }}
+      SCANNER_EXECUTABLE: ${{ matrix.executable }}
+      DB_ARCHIVE: vulnerability-db_v6.1.10_2026-11-22T00:23:04Z_1795328399.tar.zst
+      # Independently recorded in #14's 2026-11-24 research, not a TOFU hash.
+      DB_ARCHIVE_SHA256: baa591108fd0fafa273503769dea65bf0334ad337e84aeb7f08197849cea9f87
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.6"
+      - name: Sync locked test dependencies
+        run: uv sync --locked --group test
+      - name: Verify and import controlled scanner inputs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) {
+            throw 'Checkout does not match the workflow revision'
+          }
+          $work = Join-Path $env:RUNNER_TEMP 'scanner-acceptance'
+          $evidence = Join-Path $env:GITHUB_WORKSPACE 'scanner-evidence'
+          New-Item -ItemType Directory -Force $work, $evidence | Out-Null
+          $record = [ordered]@{
+            status = 'incomplete'
+            revision = $env:GITHUB_SHA
+            run_id = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+            host = $env:SCANNER_PLATFORM
+            database_archive = $env:DB_ARCHIVE
+            expected_archive_sha256 = $env:DB_ARCHIVE_SHA256
+            database_max_age_hours = [int]$env:PYCONTAINER_SCAN_DB_MAX_AGE_HOURS
+          }
+          $record | ConvertTo-Json -Depth 10 | Set-Content "$evidence/acceptance.json" -Encoding utf8
+          $release = 'https://github.com/anchore/grype/releases/download/v0.122.1'
+          Invoke-WebRequest "$release/grype_0.122.1_checksums.txt" -OutFile "$evidence/grype-checksums.txt"
+          Invoke-WebRequest "$release/$env:SCANNER_ARCHIVE" -OutFile "$work/$env:SCANNER_ARCHIVE"
+          $checksumRows = @(Get-Content "$evidence/grype-checksums.txt" | Where-Object {
+            ($_ -split '\s+')[-1] -eq $env:SCANNER_ARCHIVE
+          })
+          if ($checksumRows.Count -ne 1) { throw 'Missing or ambiguous published Grype checksum' }
+          $expected = ($checksumRows[0] -split '\s+')[0]
+          $actual = (Get-FileHash "$work/$env:SCANNER_ARCHIVE" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw 'Grype release checksum mismatch' }
+          $record.scanner_archive = $env:SCANNER_ARCHIVE
+          $record.scanner_archive_sha256 = $actual
+          if ($IsWindows) {
+            Expand-Archive "$work/$env:SCANNER_ARCHIVE" -DestinationPath $work
+          } else {
+            tar -xzf "$work/$env:SCANNER_ARCHIVE" -C $work grype
+            if ($LASTEXITCODE -ne 0) { throw 'Grype extraction failed' }
+          }
+          Get-ChildItem Env: | Where-Object { $_.Name -match '^(GRYPE|SYFT)_' } |
+            ForEach-Object { Remove-Item "Env:$($_.Name)" }
+          $grype = Join-Path $work $env:SCANNER_EXECUTABLE
+          $env:GRYPE_CHECK_FOR_APP_UPDATE = 'false'
+          $env:GRYPE_DB_AUTO_UPDATE = 'false'
+          $env:GRYPE_DB_VALIDATE_AGE = 'false'
+          $env:GRYPE_DB_CACHE_DIR = Join-Path $work 'db'
+          Set-Content "$work/grype.yaml" '{}' -Encoding utf8
+          $version = & $grype version -o json --config "$work/grype.yaml"
+          if ($LASTEXITCODE -ne 0) { throw 'Grype version command failed' }
+          $version | Set-Content "$evidence/scanner-version.json" -Encoding utf8
+          $record.scanner = $version | ConvertFrom-Json
+          if ($record.scanner.version -ne '0.122.1' -or
+              $record.scanner.platform -ne $env:SCANNER_PLATFORM) {
+            throw 'Unexpected scanner version or native host platform'
+          }
+          $url = "https://grype.anchore.io/databases/v6/$env:DB_ARCHIVE"
+          $databaseArchive = Join-Path $work 'controlled-db.tar.zst'
+          Invoke-WebRequest $url -OutFile $databaseArchive
+          $actual = (Get-FileHash $databaseArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:DB_ARCHIVE_SHA256) { throw 'Controlled database archive checksum mismatch' }
+          $record.database_archive_url = $url
+          $record.database_archive_sha256 = $actual
+          & $grype db import $databaseArchive --config "$work/grype.yaml"
+          if ($LASTEXITCODE -ne 0) { throw 'Controlled database import failed' }
+          $status = & $grype db status -o json --config "$work/grype.yaml"
+          if ($LASTEXITCODE -ne 0) { throw 'Controlled database status failed' }
+          $status | Set-Content "$evidence/database-status.json" -Encoding utf8
+          $record.database = $status | ConvertFrom-Json
+          if ($record.database.valid -ne $true) { throw 'Controlled database is invalid' }
+          $db = Join-Path $env:GRYPE_DB_CACHE_DIR '6/vulnerability.db'
+          $digest = 'sha256:' + (Get-FileHash $db -Algorithm SHA256).Hash.ToLowerInvariant()
+          $record.database_file_sha256 = $digest
+          $record | ConvertTo-Json -Depth 10 | Set-Content "$evidence/acceptance.json" -Encoding utf8
+          "PYCONTAINER_GRYPE=$grype" >> $env:GITHUB_ENV
+          "PYCONTAINER_SCAN_DB_DIR=$env:GRYPE_DB_CACHE_DIR" >> $env:GITHUB_ENV
+          "PYCONTAINER_SCAN_DB_SHA256=$digest" >> $env:GITHUB_ENV
+      - name: Run real scanner acceptance (JSON, whiteouts, SARIF)
+        id: integration
+        run: |
+          uv run --locked --group test python -m pytest tests/test_scanner_integration.py `
+            -v -o addopts= -m scanner_integration --tb=short `
+            --basetemp=scanner-cases --junitxml=scanner-evidence/pytest.xml 2>&1 |
+            Tee-Object -FilePath scanner-evidence/pytest.log
+          exit $LASTEXITCODE
+      - name: Record acceptance outcome
+        if: always()
+        env:
+          TEST_OUTCOME: ${{ steps.integration.outcome }}
+        run: |
+          $path = 'scanner-evidence/acceptance.json'
+          if (Test-Path $path) {
+            $record = Get-Content $path -Raw | ConvertFrom-Json
+            $record.status = if ($env:TEST_OUTCOME -eq 'success') { 'passed' } else { 'failed' }
+            $record | ConvertTo-Json -Depth 10 | Set-Content $path -Encoding utf8
+            Get-Content $path
+          } else {
+            throw 'Scanner prerequisite setup did not produce evidence'
+          }
+      - name: Upload scanner acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scanner-acceptance-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            scanner-evidence/
+            scanner-cases/**/vulnerabilities.json
+            scanner-cases/**/vulnerabilities.sarif
           if-no-files-found: error
           retention-days: 90

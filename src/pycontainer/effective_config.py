@@ -71,6 +71,7 @@ CONSTRUCTOR_GROUPS = (
     ("tag", "tags", "semver_tags", "latest_tag"),
     ("platform",),
     ("root_extras", "include_deps"),
+    ("healthcheck",),
 )
 
 

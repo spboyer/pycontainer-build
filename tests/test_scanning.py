@@ -43,7 +43,7 @@ db['built'] = stamp.read_text()
 if 'version' in args:
     print(json.dumps({'application': 'grype', 'supportedDbSchema': 6,
                       'platform': mode.get('host', 'linux/amd64'),
-                      'version': mode.get('version', '0.119.0')}))
+                      'version': mode.get('version', '0.122.1')}))
 elif 'db' in args:
     if mode.get('db_error'): sys.exit(1)
     print(json.dumps(db))
@@ -69,12 +69,12 @@ else:
             'manifest': base64.b64encode(blob.read_bytes()).decode(),
             'config': base64.b64encode(configblob.read_bytes()).decode(),
             'architecture': imagecfg['architecture'], 'os': imagecfg['os'],
-            # Observed Grype 0.119.0 contract: uncompressed diffIDs and cataloged sizes.
+            # Observed Grype 0.122.1 contract: uncompressed diffIDs and cataloged sizes.
             'layers': [{'mediaType': layer['mediaType'], 'digest': diff_id, 'size': 0}
                        for layer, diff_id in zip(manifest['layers'],
                                                  imagecfg['rootfs']['diff_ids'])]}},
         'distro': {'name': 'debian', 'version': '12'},
-        'descriptor': {'name': 'grype', 'version': '0.119.0',
+        'descriptor': {'name': 'grype', 'version': '0.122.1',
                        'db': {'status': db, 'providers': {'debian': {'captured': built}}},
                        'configuration': cfg}}
     if mode.get('missing_matches'): del doc['matches']
@@ -93,7 +93,7 @@ else:
     cfg['db']['max-allowed-built-age'] = int(cfg['db']['max-allowed-built-age'][:-1]) * 3600 * 1000000000
     cfg['db']['max-update-check-frequency'] = 0
     if not cfg.get('match-upstream-kernel-headers'):
-        # Real Grype 0.119.0 default: inject kernel-header ignore rules.
+        # Real Grype 0.122.1 default: inject kernel-header ignore rules.
         cfg['ignore'] = cfg.get('ignore', []) + [{'package': {'name': 'linux-libc-dev', 'type': 'deb'},
                                                   'match-type': 'exact-indirect-match'}]
     if mode.get('kernel_option_dropped'): cfg.pop('match-upstream-kernel-headers', None)
@@ -186,7 +186,10 @@ def test_policy_overrides(tmp_path, monkeypatch, scanner, policy):
 
 @pytest.mark.parametrize("mode,category", [
     ({"version": "0.118.0"}, "scanner"),
-    ({"host": "windows/amd64"}, "unsupported"),
+    ({"version": "0.119.0"}, "scanner"),
+    ({"version": "0.122.0"}, "scanner"),
+    ({"host": "windows/arm64"}, "unsupported"),
+    ({"host": "windows/386"}, "unsupported"),
     ({"error": True}, "scanner"), ({"malformed": True}, "scanner"),
     ({"missing_matches": True}, "scanner"),
     ({"bad_config": True}, "scanner"),
@@ -214,6 +217,19 @@ def test_operational_errors_never_authorize_push(tmp_path, monkeypatch, scanner,
     with pytest.raises(ScanError):
         builder.push(show_progress=False)
     assert transfers == []
+
+
+def test_windows_amd64_scanner_host_scans_linux_image(tmp_path, monkeypatch, scanner):
+    scanner[1].write_text(json.dumps({"host": "windows/amd64"}))
+    builder = make_builder(tmp_path, monkeypatch, scanner)
+    builder.build()
+    report = json.loads((tmp_path / "output" / "vulnerabilities.json").read_text())
+    assert report["pycontainer"]["scanner"]["version"] == "0.122.1"
+    assert report["pycontainer"]["platform"] == "linux/amd64"
+    assert report["pycontainer"]["scan_status"] == "complete"
+    assert report["pycontainer"]["image_digest"] == builder.manifest_digest
+    calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
+    assert any(call[0].startswith("oci-dir:") for call in calls)
 
 
 def test_sarif_and_offline(tmp_path, monkeypatch, scanner):

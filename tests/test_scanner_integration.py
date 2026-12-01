@@ -79,7 +79,7 @@ def test_real_generated_layout_os_python_and_whiteouts(tmp_path, monkeypatch, wh
         return layers, {
             "architecture": "amd64", "os": "linux",
             "config": {"Env": ["PYTHON_VERSION=3.11.0", "PYTHON_IMPLEMENTATION=CPython",
-                               "PYTHON_LIBC=glibc"], "WorkingDir": "/"},
+                               "PYTHON_LIBC=glibc-2.36"], "WorkingDir": "/"},
             "rootfs": {"type": "layers", "diff_ids": diff_ids},
         }
 
@@ -120,4 +120,4 @@ def test_real_generated_layout_os_python_and_whiteouts(tmp_path, monkeypatch, wh
         assert {"urllib3", "jinja2"} <= packages, "control must prove the removed packages were detectable"
     assert metadata["database"]["digest"] == digest
     assert metadata["image_digest"] == builder.manifest_digest
-    assert metadata["scanner"]["version"] == "0.119.0" and metadata["scan_status"] == "complete"
+    assert metadata["scanner"]["version"] == "0.122.1" and metadata["scan_status"] == "complete"
