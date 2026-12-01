@@ -308,12 +308,14 @@ from real end-to-end builds. Do not promise speedups from synthetic results.
 
 ## Current limitations and work plan
 
+The core is published on version tags via PyPI Trusted Publishing in
+`release.yml` (environment `pypi`), after tests, exact-distribution smoke checks,
+native runtime evidence and GitHub release creation. See
+`docs/github-actions.md#package-releases` for approval and recovery rules.
+Plugins are published separately.
+
 These are known gaps, **not fixed behavior**:
 
-- PyPI installation of this project returned HTTP 404 during the 2026-11-19
-  audit; publication remains pending in #79. The plugins now declare the core
-  package dependency, so source installs must place the core and plugin in the
-  same host environment until publication.
 - The registry client does not read Docker `credsStore`, `credHelpers` or
   `DOCKER_CONFIG`. Skaffold/Tilt local-daemon handoff (`PUSH_IMAGE=false`,
   `custom_build(tag=...)`) and multi-platform dev-loop requests are rejected,

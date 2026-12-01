@@ -16,14 +16,15 @@ A Poetry plugin that integrates [pycontainer-build](https://github.com/spboyer/p
 `poetry-pycontainer` depends on `pycontainer-build`, so the core is installed
 into the same Poetry environment that loads the plugin.
 
-After both packages are published:
+After the separately released plugin is published:
 
 ```bash
 poetry self add poetry-pycontainer
 ```
 
-Until the core package is published to PyPI, install both packages from a
-repository checkout into Poetry's own environment:
+For source development or before plugin publication, install both packages from
+a repository checkout into Poetry's own environment. The plugin accepts core
+0.3.1 through 0.4.x:
 
 ```bash
 poetry self add /path/to/pycontainer-build
