@@ -32,6 +32,7 @@ EMPTY_MEDIA_TYPE = "application/vnd.oci.empty.v1+json"
 EMPTY_CONFIG = b"{}"
 EMPTY_DIGEST = "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+MAX_JSON_DEPTH = 64
 DEFAULT_MAX_PAYLOAD_BYTES = 1024 * 1024 * 1024
 MAX_REFERRERS_PAGES = 16
 REF_NAME_ANNOTATION = "org.opencontainers.image.ref.name"
@@ -269,8 +270,30 @@ def _reject_json_constant(value):
 
 def _load_json(data: bytes, role: str):
     try:
+        text = data.decode("utf-8")
+        depth = 0
+        in_string = False
+        escaped = False
+        for character in text:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif character == "\\":
+                    escaped = True
+                elif character == '"':
+                    in_string = False
+            elif character == '"':
+                in_string = True
+            elif character in "{[":
+                depth += 1
+                if depth > MAX_JSON_DEPTH:
+                    raise InvalidArtifactError(
+                        f"{role} exceeds the JSON nesting limit of {MAX_JSON_DEPTH}."
+                    )
+            elif character in "}]":
+                depth -= 1
         return json.loads(
-            data.decode("utf-8"),
+            text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_json_constant,
         )

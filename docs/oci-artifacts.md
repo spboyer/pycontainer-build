@@ -44,7 +44,9 @@ has the following shape:
   decodes to bytes that match the descriptor digest and size.
 - **`subject`:** optional. It must be an OCI or Docker image manifest or index
   descriptor with a lowercase `sha256` digest and a non-negative integer size.
-- **Parsing:** strict. Duplicate JSON keys, non-JSON numeric constants, boolean
+- **Parsing:** strict, with at most 64 nested JSON objects or arrays (including
+  the root object), independent of the Python interpreter's recursion limit.
+  Duplicate JSON keys, non-JSON numeric constants, boolean
   sizes, the wrong `schemaVersion`, missing fields and non-empty configs are
   rejected. JSON nesting or integer conversions beyond Python's parser limits
   fail explicitly. Unknown extra fields are ignored, as OCI requires.

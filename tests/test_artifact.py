@@ -13,6 +13,7 @@ import pytest
 from pycontainer.artifact import (
     EMPTY_DIGEST,
     EMPTY_MEDIA_TYPE,
+    MAX_JSON_DEPTH,
     MAX_MANIFEST_BYTES,
     REFERRERS_NOT_FOUND,
     SUBJECT_CONFIRMED,
@@ -135,6 +136,22 @@ def test_manifest_rejects_unsupported_json_values(value):
     data = _manifest()[:-1] + b', "unknown": ' + value + b"}"
     with pytest.raises(InvalidArtifactError):
         parse_artifact_manifest(data)
+
+
+@pytest.mark.parametrize("opening, closing", [(b"[", b"]"), (b'{"value":', b"}")])
+def test_manifest_enforces_json_nesting_limit(opening, closing):
+    def nested_manifest(depth):
+        value = opening * depth + b"0" + closing * depth
+        return _manifest()[:-1] + b', "unknown": ' + value + b"}"
+
+    parse_artifact_manifest(nested_manifest(MAX_JSON_DEPTH - 1))
+    with pytest.raises(InvalidArtifactError, match="nesting limit"):
+        parse_artifact_manifest(nested_manifest(MAX_JSON_DEPTH))
+
+
+def test_manifest_nesting_ignores_escaped_string_delimiters():
+    value = '\\"' + "[{" * MAX_JSON_DEPTH + '}"\\'
+    parse_artifact_manifest(_manifest(unknown=value))
 
 
 def test_manifest_reports_integer_conversion_limit():
