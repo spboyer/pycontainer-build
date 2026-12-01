@@ -29,7 +29,10 @@ remain unverified.
   are not translated into signer credentials: configure the signer's Docker
   credential helper or its own supported environment separately. For Notation,
   `NOTATION_USERNAME` and `NOTATION_PASSWORD` are also supported by Notation.
-  On Windows, use a native executable, not a `.bat` or `.cmd` wrapper. Signer
+  Signer and verifier processes, and any plugins they start, inherit the
+  builder's environment unchanged, including unrelated variables such as
+  `REGISTRY_PASSWORD`; run signed pushes only with signer executables you trust
+  with that environment. On Windows, use a native executable, not a `.bat` or `.cmd` wrapper. Signer
   lookup ignores the current directory and relative `PATH` entries.
   Do not put passwords, tokens, private keys or secret-bearing URLs in flags,
   TOML, key references or logs.
