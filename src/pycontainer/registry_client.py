@@ -36,6 +36,7 @@ RETRY_BACKOFF_SECONDS = 0.25
 TRANSFER_CHUNK_SIZE = 1024 * 1024
 MAX_ERROR_BODY_BYTES = 4096
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+MAX_ARTIFACT_CONTROL_RESPONSE_BYTES = 64 * 1024
 RETRYABLE_STATUSES = {408, 429, 500, 502, 503, 504}
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 MANIFEST_ACCEPT = (
@@ -1009,10 +1010,14 @@ class RegistryClient:
             )
         return True
 
-    def initiate_blob_upload(self, blob_size: Optional[int] = None) -> str:
+    def initiate_blob_upload(
+        self, blob_size: Optional[int] = None, *, max_response_bytes: Optional[int] = None
+    ) -> str:
         """Initiate blob upload and return its absolute upload URL."""
         url = f"{self.base_url}/{self.repository}/blobs/uploads/"
-        status, body, headers = self._make_request("POST", url, data=b"")
+        status, body, headers = self._make_request(
+            "POST", url, data=b"", max_response_bytes=max_response_bytes
+        )
         if status not in (200, 202):
             raise self._error(
                 "Blob upload initiation", url, status, body, headers, blob_size=blob_size
@@ -1024,7 +1029,9 @@ class RegistryClient:
             )
         return _join_url(url, location, self.insecure)
 
-    def upload_blob_monolithic(self, digest: str, blob_path: Path) -> bool:
+    def upload_blob_monolithic(
+        self, digest: str, blob_path: Path, *, max_response_bytes: Optional[int] = None
+    ) -> bool:
         """Upload a content-addressed file without loading it into memory."""
         if blob_path.is_symlink() or not blob_path.is_file():
             raise FileNotFoundError(f"Registry blob is not a regular file: {blob_path}")
@@ -1035,7 +1042,10 @@ class RegistryClient:
             )
 
         try:
-            upload_url = self.initiate_blob_upload()
+            if max_response_bytes is None:
+                upload_url = self.initiate_blob_upload()
+            else:
+                upload_url = self.initiate_blob_upload(max_response_bytes=max_response_bytes)
         except RegistryQuotaError as error:
             if error.blob_size is not None:
                 raise
@@ -1049,7 +1059,8 @@ class RegistryClient:
         }
         with blob_path.open("rb") as source:
             status, body, response_headers = self._make_request(
-                "PUT", final_url, data=source, headers=headers
+                "PUT", final_url, data=source, headers=headers,
+                max_response_bytes=max_response_bytes,
             )
         if status not in (201, 202):
             raise self._error(
@@ -1090,7 +1101,7 @@ class RegistryClient:
         headers = {"Content-Type": media_type}
         status, body, response_headers = self._make_request(
             "PUT", url, data=manifest_data, headers=headers,
-            max_response_bytes=MAX_ERROR_BODY_BYTES * 16,
+            max_response_bytes=MAX_ARTIFACT_CONTROL_RESPONSE_BYTES,
         )
         if status not in (200, 201):
             raise self._error(

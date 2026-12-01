@@ -19,7 +19,7 @@ import pytest
 
 from pycontainer.blob_store import BlobIntegrityError
 from pycontainer.registry_client import (
-    MAX_ERROR_BODY_BYTES,
+    MAX_ARTIFACT_CONTROL_RESPONSE_BYTES,
     MAX_REQUEST_RETRIES,
     TRANSFER_CHUNK_SIZE,
     RegistryAuthenticationError,
@@ -285,7 +285,7 @@ def test_artifact_put_bound_does_not_change_image_push(monkeypatch):
     responses = []
 
     def open_request(request, timeout):
-        response = _Response(b" " * (MAX_ERROR_BODY_BYTES * 16 + 1), status=201)
+        response = _Response(b" " * (MAX_ARTIFACT_CONTROL_RESPONSE_BYTES + 1), status=201)
         responses.append(response)
         return response
 
@@ -295,7 +295,24 @@ def test_artifact_put_bound_does_not_change_image_push(monkeypatch):
     assert responses[0].read_sizes == [-1]
     with pytest.raises(RegistryRequestError, match="exceeds"):
         client.put_manifest("artifact", b"{}", "application/test")
-    assert responses[1].read_sizes == [MAX_ERROR_BODY_BYTES * 16 + 1]
+    assert responses[1].read_sizes == [MAX_ARTIFACT_CONTROL_RESPONSE_BYTES + 1]
+
+
+def test_image_blob_upload_accepts_large_control_responses(tmp_path, monkeypatch):
+    client = RegistryClient("registry.example", "team/app")
+    blob = tmp_path / "blob"
+    blob.write_bytes(b"image layer")
+
+    def open_request(request, timeout):
+        if request.get_method() == "POST":
+            return _Response(
+                b" " * (MAX_ARTIFACT_CONTROL_RESPONSE_BYTES + 1),
+                status=202, headers={"Location": "/v2/team/app/blobs/uploads/test"},
+            )
+        return _Response(b" " * (MAX_ARTIFACT_CONTROL_RESPONSE_BYTES + 1), status=201)
+
+    monkeypatch.setattr(client._opener, "open", open_request)
+    assert client.push_blob(f"sha256:{hashlib.sha256(blob.read_bytes()).hexdigest()}", blob, check_exists=False)
 
 
 @pytest.mark.parametrize("operation", ["blob", "manifest_get", "manifest_put"])

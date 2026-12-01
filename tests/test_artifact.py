@@ -3,6 +3,7 @@ import base64
 import hashlib
 import http.server
 import json
+import sys
 import threading
 import urllib.parse
 import uuid
@@ -12,6 +13,7 @@ import pytest
 from pycontainer.artifact import (
     EMPTY_DIGEST,
     EMPTY_MEDIA_TYPE,
+    MAX_MANIFEST_BYTES,
     REFERRERS_NOT_FOUND,
     SUBJECT_CONFIRMED,
     REFERRERS_SUPPORTED,
@@ -43,6 +45,7 @@ MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 INDEX = "application/vnd.oci.image.index.v1+json"
 ARTIFACT_TYPE = "application/vnd.example.report.v1"
 PAYLOAD_TYPE = "application/vnd.example.report.v1+json"
+UPLOAD_RESPONSE_LIMIT = 64 * 1024
 
 
 def _digest(data):
@@ -122,6 +125,27 @@ def test_malformed_or_unsupported_manifests_are_rejected(data, error):
         parse_artifact_manifest(data)
 
 
+@pytest.mark.parametrize("value", [
+    b"[" * 5000 + b"0" + b"]" * 5000,
+    b"NaN",
+    b"Infinity",
+    b"-Infinity",
+], ids=["deep", "nan", "infinity", "negative-infinity"])
+def test_manifest_rejects_unsupported_json_values(value):
+    data = _manifest()[:-1] + b', "unknown": ' + value + b"}"
+    with pytest.raises(InvalidArtifactError):
+        parse_artifact_manifest(data)
+
+
+def test_manifest_reports_integer_conversion_limit():
+    limit = sys.get_int_max_str_digits()
+    if limit == 0:
+        pytest.skip("Python's integer conversion limit is disabled.")
+    data = _manifest()[:-1] + b', "unknown": ' + b"9" * (limit + 1) + b"}"
+    with pytest.raises(InvalidArtifactError):
+        parse_artifact_manifest(data)
+
+
 def test_payload_urls_are_unsupported_and_embedded_data_is_verified():
     layer = json.loads(_manifest())["layers"][0]
     with pytest.raises(UnsupportedArtifactError, match="URLs"):
@@ -162,6 +186,25 @@ def test_rewriting_a_tag_replaces_only_that_index_entry(tmp_path):
     assert read_artifact_layout(layout, "a") == newest
     with pytest.raises(InvalidArtifactError, match="matched 2"):
         read_artifact_layout(layout)
+
+
+def test_oversized_index_update_preserves_existing_layout(tmp_path):
+    layout = tmp_path / "layout"
+    write_artifact_layout(layout, _payload(tmp_path, b"one"), ARTIFACT_TYPE, PAYLOAD_TYPE, tag="a")
+    index_path = layout / "index.json"
+    index = json.loads(index_path.read_bytes())
+    index["padding"] = ""
+    base_size = len(json.dumps(index, separators=(",", ":")).encode())
+    index["padding"] = "x" * (MAX_MANIFEST_BYTES - 32 - base_size)
+    original = json.dumps(index, separators=(",", ":")).encode()
+    assert len(original) == MAX_MANIFEST_BYTES - 32
+    index_path.write_bytes(original)
+
+    with pytest.raises(InvalidArtifactError, match="index.*exceeds"):
+        write_artifact_layout(layout, _payload(tmp_path, b"two"), ARTIFACT_TYPE, PAYLOAD_TYPE, tag="b")
+
+    assert index_path.read_bytes() == original
+    assert read_artifact_layout(layout, "a").payload_path.read_bytes() == b"one"
 
 
 @pytest.mark.parametrize("target", ["payload", "manifest", "config"])
@@ -228,6 +271,8 @@ class _Registry(http.server.ThreadingHTTPServer):
         self.unverifiable_tags = set()
         self.wrong_content_type = False
         self.next_link = None
+        self.upload_response_stage = None
+        self.upload_response_size = 0
 
 
 class _RegistryHandler(http.server.BaseHTTPRequestHandler):
@@ -315,7 +360,11 @@ class _RegistryHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         upload = uuid.uuid4().hex
         self.server.uploads.add(upload)
-        self._send(202, headers={"Location": f"/v2/uploads/{upload}"})
+        body = (
+            b"x" * self.server.upload_response_size
+            if self.server.upload_response_stage == "initiation" else b""
+        )
+        self._send(202, body, headers={"Location": f"/v2/uploads/{upload}"})
 
     def do_PUT(self):
         parsed, parts = self._parts()
@@ -325,7 +374,11 @@ class _RegistryHandler(http.server.BaseHTTPRequestHandler):
             if parts[-1] not in self.server.uploads or _digest(data) != digest:
                 return self._send(400)
             self.server.blobs[digest] = data
-            return self._send(201)
+            body = (
+                b"x" * self.server.upload_response_size
+                if self.server.upload_response_stage == "upload" else b""
+            )
+            return self._send(201, body)
         reference = parts[-1]
         if reference in self.server.fail_tags:
             return self._send(500, b"boom")
@@ -393,6 +446,24 @@ def test_registry_round_trip_with_subject_and_referrers(tmp_path, registry):
     assert by_digest.descriptor == referrer.descriptor
     with pytest.raises(InvalidArtifactError, match="expected subject"):
         pull_artifact(client, "r1", tmp_path / "other", expected_subject_digest="sha256:" + "f" * 64)
+
+
+@pytest.mark.parametrize("stage", ["initiation", "upload"])
+@pytest.mark.parametrize("size", [UPLOAD_RESPONSE_LIMIT, UPLOAD_RESPONSE_LIMIT + 1])
+def test_artifact_publication_bounds_blob_upload_responses(tmp_path, registry, stage, size):
+    server, client = registry
+    server.upload_response_stage = stage
+    server.upload_response_size = size
+    layout = tmp_path / "layout"
+    write_artifact_layout(layout, _payload(tmp_path), ARTIFACT_TYPE, PAYLOAD_TYPE)
+
+    if size == UPLOAD_RESPONSE_LIMIT:
+        push_artifact(client, layout)
+        assert server.manifests
+    else:
+        with pytest.raises(RegistryRequestError, match=f"exceeds {UPLOAD_RESPONSE_LIMIT} bytes"):
+            push_artifact(client, layout)
+        assert not server.manifests
 
 
 def test_referrers_client_filter_and_pagination(tmp_path, registry):

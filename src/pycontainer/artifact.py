@@ -21,7 +21,11 @@ from .blob_store import (
     publish_content_addressed,
 )
 from .oci import OCI_INDEX_MEDIA_TYPE, OCI_MANIFEST_MEDIA_TYPE
-from .registry_client import RegistryClient, RegistryRequestError
+from .registry_client import (
+    MAX_ARTIFACT_CONTROL_RESPONSE_BYTES,
+    RegistryClient,
+    RegistryRequestError,
+)
 
 
 EMPTY_MEDIA_TYPE = "application/vnd.oci.empty.v1+json"
@@ -259,11 +263,21 @@ def _reject_duplicate_keys(pairs):
     return result
 
 
+def _reject_json_constant(value):
+    raise InvalidArtifactError(f"Invalid JSON constant {value!r} in OCI metadata.")
+
+
 def _load_json(data: bytes, role: str):
     try:
-        return json.loads(data.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise InvalidArtifactError(f"{role} is not valid UTF-8 JSON.") from None
+        return json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except InvalidArtifactError:
+        raise
+    except (ValueError, RecursionError):
+        raise InvalidArtifactError(f"{role} is not valid or supported UTF-8 JSON.") from None
 
 
 def build_artifact_manifest(
@@ -391,6 +405,8 @@ def _record_in_index(layout: Path, descriptor: Descriptor, tag: Optional[str]) -
     ]
     index["manifests"] = [*manifests, entry]
     data = json.dumps(index, separators=(",", ":")).encode("utf-8")
+    if len(data) > MAX_MANIFEST_BYTES:
+        raise InvalidArtifactError(f"OCI layout index exceeds {MAX_MANIFEST_BYTES} bytes.")
     staged = create_temporary_file(layout, "index.json")
     try:
         with staged.open("wb") as target:
@@ -657,7 +673,10 @@ def _publish_by_digest(
         ):
             exposed = client.blob_descriptor_matches(blob_digest, blob_size)
             if not exposed:
-                client.upload_blob_monolithic(blob_digest, blob_path)
+                client.upload_blob_monolithic(
+                    blob_digest, blob_path,
+                    max_response_bytes=MAX_ARTIFACT_CONTROL_RESPONSE_BYTES,
+                )
                 exposed = client.blob_descriptor_matches(blob_digest, blob_size)
         if not exposed:
             raise ArtifactPublicationError(
