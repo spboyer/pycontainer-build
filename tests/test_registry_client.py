@@ -230,12 +230,12 @@ def test_pull_manifest_verifies_digest_and_size(monkeypatch):
     manifest, returned_digest = client.pull_manifest(
         digest, expected_digest=digest, expected_size=len(body)
     )
-    assert requests[0][3] == len(body)
     assert manifest["schemaVersion"] == 2
     assert returned_digest == digest
     assert "application/vnd.docker.distribution.manifest.list.v2+json" in (
         requests[0][2]["Accept"]
     )
+    assert requests[0][3] == len(body)
 
     with pytest.raises(BlobIntegrityError, match="size"):
         client.pull_manifest(digest, expected_size=len(body) + 1)
@@ -1583,8 +1583,8 @@ def test_rate_limit_headers_are_logged_and_low_remaining_warns_once(
     )
 
     with caplog.at_level(logging.DEBUG, logger="pycontainer.registry_client"):
-        client._make_request("GET", f"{client.base_url}/", max_response_bytes=16)
-        client._make_request("GET", f"{client.base_url}/", max_response_bytes=16)
+        client._make_request("GET", f"{client.base_url}/")
+        client._make_request("GET", f"{client.base_url}/")
 
     debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
