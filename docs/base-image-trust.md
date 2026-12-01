@@ -6,6 +6,10 @@ verifier, untrusted signature, invalid policy, unavailable evidence, or
 repository mismatch fails the build. Removing the table restores the existing
 unverified behavior.
 
+This is a restricted signature profile, not a general Cosign or Notation
+policy engine. The checks described below do not establish compatibility with
+any hosted private registry.
+
 The policy applies to one exact canonical registry/repository, without a tag,
 digest, or wildcard (for example, `docker.io/library/python`). It does not
 verify local `oci:` layouts or `docker-archive:` files; those sources fail

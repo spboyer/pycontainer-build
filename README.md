@@ -772,7 +772,8 @@ OCI and Docker archives. A dry run validates the policy's shape but does not
 verify an image. The Notation subset supports single-signer COSE_Sign1 and
 flattened JWS. Signature discovery uses pycontainer's registry credentials;
 verifiers receive only an isolated local layout and never registry
-credentials. No hosted private registry has been exercised yet.
+credentials. Unsupported signature forms fail closed. No hosted private
+registry or registry-hosted post-expiry signature has been exercised.
 
 See [Base image trust](docs/base-image-trust.md) for configuration, verifier
 and trust-material setup, limitations, and opt-in real-provider checks.

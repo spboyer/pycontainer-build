@@ -52,6 +52,7 @@ export const groups = [
   {
     label: 'Security & reference',
     pages: [
+      ['docs/base-image-trust.md', 'docs/reference/base-image-trust', 'Base image trust'],
       ['docs/validation.md', 'docs/reference/validation', 'Validate OCI images'],
       ['docs/vulnerability-scanning.md', 'docs/reference/scanning', 'Vulnerability scanning'],
       ['docs/security-fragments.md', 'docs/reference/security', 'Runtime security fragments'],
