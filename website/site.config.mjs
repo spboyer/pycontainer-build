@@ -21,6 +21,7 @@ export const groups = [
       ['docs/pre-commit.md', 'docs/build/pre-commit', 'Pre-commit hook'],
       ['docs/dockerfile-import.md', 'docs/build/dockerfile-import', 'Dockerfile import'],
       ['docs/metadata.md', 'docs/build/metadata', 'Image metadata'],
+      ['docs/health-checks.md', 'docs/build/health-checks', 'Health-check metadata'],
       ['docs/multiple-tags.md', 'docs/build/multiple-tags', 'Multiple tags'],
       ['docs/layer-squashing.md', 'docs/build/layer-squashing', 'Layer squashing'],
       ['docs/build-history.md', 'docs/build/history', 'Build history'],

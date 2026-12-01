@@ -53,6 +53,7 @@ def _git(context: Path, *args: str, purpose: str, allow_missing: bool = False) -
 
 def _versions(
     blob: bytes, environment: Optional[Dict[str, Optional[str]]] = None,
+    root_extras: Tuple[str, ...] = (),
 ) -> Dict[str, set]:
     try:
         lock = tomllib.loads(blob.decode("utf-8"))
@@ -77,7 +78,7 @@ def _versions(
         )
         _require_python(lock.get("requires-python"), environment, "historical uv.lock")
         by_name, root = _uv_package_index(lock)
-        selected, _ = _uv_selected_graph(by_name, root, environment)
+        selected, _, _ = _uv_selected_graph(by_name, root, environment, root_extras)
         versions = {}
         for name, version in selected:
             if name in versions and version not in versions[name]:
@@ -89,6 +90,7 @@ def _versions(
 def read_dependency_history(
     context: Path, lock_path: Path, history_ref: Optional[str],
     *, environment: Optional[Dict[str, Optional[str]]] = None,
+    root_extras: Tuple[str, ...] = (),
 ) -> Tuple[str, Tuple[str, ...], List[Dict[str, set]]]:
     context = Path(context).resolve()
     root = Path(
@@ -164,7 +166,7 @@ def read_dependency_history(
         if len(blob) != int(size):
             raise ValueError("Dependency history returned an incomplete lockfile object.")
         blob_ids.add(blob_id)
-        histories.append(_versions(blob, environment))
+        histories.append(_versions(blob, environment, root_extras))
     if len(blob_ids) < 2:
         raise ValueError("Dependency history needs at least two distinct lockfile snapshots.")
 
@@ -177,7 +179,8 @@ def analyze_dependency_history(
     report: Callable[[str], None] = print,
 ) -> Tuple[str, Tuple[str, ...], Dict[str, Tuple[str, str]]]:
     snapshot, commits, histories = read_dependency_history(
-        context, selection.path, history_ref, environment=environment
+        context, selection.path, history_ref, environment=environment,
+        root_extras=tuple(selection.root_extras),
     )
     result = {}
     for package in selection.packages:

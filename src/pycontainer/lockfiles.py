@@ -12,11 +12,11 @@ import re
 import sys
 import tokenize
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib import metadata
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from .credentials import url_has_credentials
 from ._venv_closure import (
@@ -32,16 +32,19 @@ try:
     from packaging.markers import InvalidMarker, Marker, UndefinedComparison
     from packaging.requirements import InvalidRequirement, Requirement
     from packaging.specifiers import InvalidSpecifier, SpecifierSet
+    from packaging.utils import InvalidWheelFilename, parse_wheel_filename
     from packaging.version import InvalidVersion, Version
 except ImportError:  # pragma: no cover - exercised when only pip is installed
     try:
         from pip._vendor.packaging.markers import InvalidMarker, Marker, UndefinedComparison
         from pip._vendor.packaging.requirements import InvalidRequirement, Requirement
         from pip._vendor.packaging.specifiers import InvalidSpecifier, SpecifierSet
+        from pip._vendor.packaging.utils import InvalidWheelFilename, parse_wheel_filename
         from pip._vendor.packaging.version import InvalidVersion, Version
     except ImportError:
-        Marker = Requirement = SpecifierSet = Version = None
+        Marker = Requirement = SpecifierSet = Version = parse_wheel_filename = None
         InvalidMarker = InvalidRequirement = InvalidSpecifier = InvalidVersion = UndefinedComparison = ValueError
+        InvalidWheelFilename = ValueError
 
 
 LOCKFILE_KINDS = {
@@ -70,11 +73,21 @@ class LockfileError(ValueError):
 
 
 @dataclass(frozen=True)
+class LockedFile:
+    """A recorded wheel artifact; its URL is never shown in diagnostics."""
+    filename: str
+    url: str = field(repr=False)
+    hash: str = ""
+
+
+@dataclass(frozen=True)
 class LockedPackage:
     name: str
     version: str
     hashes: Tuple[str, ...]
     index: Optional[str] = None  # None is the public PyPI index.
+    # Recorded wheel URLs (PDM static_urls); installs use only these artifacts.
+    files: Tuple[LockedFile, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -84,6 +97,9 @@ class LockSelection:
     packages: Tuple[LockedPackage, ...]
     # Roots belong to the same parsed manifest that selected these packages.
     verification_roots: Optional[Tuple[Tuple[str, ...], str]] = field(default=None, repr=False)
+    # Canonical (PEP 685) root-project extras that seeded the selection.
+    root_extras: Tuple[str, ...] = ()
+    static_urls: bool = False
 
     @property
     def index_urls(self) -> Tuple[str, ...]:
@@ -92,6 +108,10 @@ class LockSelection:
 
     def requirement_sets(self) -> Tuple[Tuple[str, str], ...]:
         """One ``(index, requirements text)`` per recorded source; each installs only from its index."""
+        if self.static_urls:
+            raise LockfileError(
+                f"{self.path.name} records artifact URLs; install it from those artifacts, not an index."
+            )
         groups: Dict[Optional[str], List[LockedPackage]] = {}
         for package in self.packages:
             groups.setdefault(package.index, []).append(package)
@@ -149,10 +169,12 @@ def target_environment(
 
 
 def load_lockfile(
-    context_dir: Path, relative: Path, environment: Dict[str, Optional[str]]
+    context_dir: Path, relative: Path, environment: Dict[str, Optional[str]],
+    *, root_extras: Sequence[str] = (),
 ) -> LockSelection:
     """Validate a lock against its manifest and select the target's packages."""
     path, kind, reader = _lock_reader(context_dir, relative)
+    _require_extras_support(kind, root_extras)
     full_version = environment.get("python_full_version")
     if (
         full_version is None
@@ -165,15 +187,83 @@ def load_lockfile(
         )
     manifest_name = "Pipfile" if kind == "pipenv" else "pyproject.toml"
     manifest = _read_toml(_manifest(path, manifest_name, context_dir))
-    packages = reader(path, environment, context_dir, manifest)
-    roots = _verification_roots_from_manifest(kind, manifest, environment)
-    return LockSelection(kind, Path(relative), _finalize(packages, path.name), roots)
+    extras = validate_root_extras(manifest, root_extras)
+    if extras:
+        packages = reader(path, environment, context_dir, manifest, root_extras=extras)
+    else:
+        packages = reader(path, environment, context_dir, manifest)
+    roots = _verification_roots_from_manifest(kind, manifest, environment, extras)
+    # Decided by the lock strategy, not the target's selection, so an empty selection still
+    # bypasses the dependency cache.
+    static_urls = kind == "pdm" and "static_urls" in _read_toml(path).get("metadata", {}).get("strategy", [])
+    return LockSelection(
+        kind, Path(relative), _finalize(packages, path.name), roots,
+        root_extras=extras, static_urls=static_urls,
+    )
 
 
-def preflight_lockfile(context_dir: Path, relative: Path) -> None:
+def preflight_lockfile(context_dir: Path, relative: Path, *, root_extras: Sequence[str] = ()) -> None:
     """Check locally verifiable freshness before a dry run, without a target image."""
-    path, _, reader = _lock_reader(context_dir, relative)
-    reader(path, None, context_dir)
+    path, kind, reader = _lock_reader(context_dir, relative)
+    _require_extras_support(kind, root_extras)
+    if root_extras:
+        manifest = _read_toml(_manifest(path, "pyproject.toml", context_dir))
+        reader(path, None, context_dir, manifest, root_extras=validate_root_extras(manifest, root_extras))
+    else:
+        reader(path, None, context_dir)
+
+
+def _require_extras_support(kind: str, root_extras: Sequence[str]) -> None:
+    if root_extras and kind != "uv":
+        raise LockfileError(
+            f"Root extras are supported only with uv.lock; the selected {kind} lockfile "
+            "cannot stage them. Remove root_extras/--extra or use a uv.lock."
+        )
+
+
+def validate_root_extras(pyproject: dict, requested: Sequence[str]) -> Tuple[str, ...]:
+    """Return the canonical requested extras after checking the root manifest declares them."""
+    if not requested:
+        return ()
+    project = pyproject.get("project", {})
+    if not isinstance(project, dict):
+        raise LockfileError("Invalid [project] in pyproject.toml.")
+    dynamic = project.get("dynamic", [])
+    if isinstance(dynamic, list) and "optional-dependencies" in dynamic:
+        raise LockfileError(
+            "Root extras require static [project.optional-dependencies]; dynamic "
+            "optional dependencies are unsupported."
+        )
+    optional = project.get("optional-dependencies", {})
+    if not isinstance(optional, dict) or any(
+        not isinstance(items, list) or any(not isinstance(item, str) for item in items)
+        for items in optional.values()
+    ):
+        raise LockfileError("Invalid [project.optional-dependencies] in pyproject.toml.")
+    declared: Dict[str, str] = {}
+    for name in optional:
+        canonical = canonical_name(name)
+        if canonical in declared:
+            raise LockfileError(
+                f"pyproject.toml declares extras {declared[canonical]!r} and {name!r}, which "
+                f"normalize to the same name {canonical!r}."
+            )
+        declared[canonical] = name
+    extras = tuple(sorted({canonical_name(extra) for extra in requested}))
+    unknown = [extra for extra in extras if extra not in declared]
+    if unknown:
+        available = ", ".join(sorted(declared)) or "none"
+        raise LockfileError(
+            f"Unknown root extra(s) {', '.join(unknown)}; pyproject.toml declares: {available}."
+        )
+    return extras
+
+
+def _root_extra_requirements(pyproject: dict, extra: str) -> List[str]:
+    optional = pyproject.get("project", {}).get("optional-dependencies", {})
+    return [
+        item for name, items in optional.items() if canonical_name(name) == extra for item in items
+    ]
 
 
 def _lock_reader(context_dir: Path, relative: Path):
@@ -216,6 +306,7 @@ def _finalize(packages: Iterable[LockedPackage], source: str) -> Tuple[LockedPac
                 package.version,
                 tuple(sorted(set(existing.hashes) | set(package.hashes))),
                 package.index,
+                tuple(dict.fromkeys(existing.files + package.files)),
             )
         selected[package.name] = package
     return tuple(selected[name] for name in sorted(selected))
@@ -878,25 +969,98 @@ def pdm_content_hash(pyproject: dict) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _reject_pdm_recorded_urls(lock: dict, strategy: list) -> None:
-    """Recorded artifact URLs are not honored yet (#59), so they must not be replaced by an index."""
-    unsupported = (
-        "pdm.lock records artifact URLs ({}), which are not honored yet (#59); "
-        "relock without `static_urls` so packages resolve from the project index."
-    )
-    if "static_urls" in strategy:
-        raise LockfileError(unsupported.format("static_urls strategy"))
+_MAX_ARTIFACT_URL_CHARS = 2048
+
+
+def _artifact_filename(url, label: str) -> str:
+    """Validate a recorded HTTPS artifact URL and return its plain filename; never echo the URL."""
+    if (
+        not isinstance(url, str)
+        or len(url) > _MAX_ARTIFACT_URL_CHARS
+        or any(ord(char) < 0x21 or ord(char) >= 0x7F for char in url)
+    ):
+        raise LockfileError(f"{label} has an invalid artifact URL; relock with PDM.")
+    try:
+        parts = urlsplit(url)
+        parts.port
+    except ValueError:
+        raise LockfileError(f"{label} has an invalid artifact URL; relock with PDM.") from None
+    if parts.scheme != "https" or not parts.hostname:
+        raise LockfileError(f"{label} artifact URL must use HTTPS; relock with PDM.")
+    if (
+        "@" in parts.netloc
+        or "?" in url
+        or "#" in url
+        or "$" in url
+        or "%24" in url.lower()
+        or url_has_credentials(url)
+    ):
+        raise LockfileError(
+            f"{label} artifact URL contains credentials, a query, a fragment or a placeholder, "
+            "which are unsupported; record plain HTTPS artifact URLs."
+        )
+    filename = unquote(parts.path.rsplit("/", 1)[-1])
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+!-]*", filename):
+        raise LockfileError(f"{label} artifact URL does not end in a plain filename; relock with PDM.")
+    return filename
+
+
+def _pdm_recorded_artifacts(lock: dict, strategy: list) -> Optional[List[Tuple[LockedFile, ...]]]:
+    """Validate every recorded artifact URL; return each package's wheels for ``static_urls`` locks.
+
+    Filename-only locks return ``None`` and keep the single-index behavior. Diagnostics name
+    entry positions, never package names or URLs.
+    """
+    static = "static_urls" in strategy
     packages = lock.get("package", [])
     if not isinstance(packages, list) or any(not isinstance(entry, dict) for entry in packages):
         raise LockfileError("pdm.lock package entries are invalid; relock with PDM.")
-    for entry in packages:
+    recorded = []
+    for number, entry in enumerate(packages, 1):
         if "url" in entry:
-            raise LockfileError(unsupported.format("a package"))
+            raise LockfileError(
+                f"pdm.lock package entry {number} is a direct URL reference; only registry packages "
+                "and artifact URLs on package files are supported."
+            )
         files = entry.get("files", [])
         if not isinstance(files, list) or any(not isinstance(item, dict) for item in files):
             raise LockfileError("pdm.lock has invalid package files entries; relock with PDM.")
-        if any("url" in item for item in files):
-            raise LockfileError(unsupported.format("package files"))
+        wheels = []
+        for position, item in enumerate(files, 1):
+            label = f"pdm.lock package entry {number} file {position}"
+            if not static:
+                if "url" in item:
+                    raise LockfileError(
+                        f"{label} records artifact URLs without the static_urls strategy; relock with PDM."
+                    )
+                continue
+            if set(item) != {"url", "hash"}:
+                raise LockfileError(
+                    f"{label} must record exactly a url and hash under the static_urls strategy "
+                    "(artifact URLs); relock with PDM."
+                )
+            filename = _artifact_filename(item["url"], label)
+            digest = _hashes([item["hash"]], label)[0]
+            if not filename.endswith(".whl"):
+                continue
+            try:
+                wheel_name, wheel_version, _, _ = parse_wheel_filename(filename)
+                matches = (
+                    wheel_name == canonical_name(str(entry.get("name", "")))
+                    and wheel_version == Version(str(entry.get("version", "")))
+                )
+            except (InvalidWheelFilename, InvalidVersion):
+                matches = False
+            if not matches:
+                raise LockfileError(f"{label} wheel does not match its package name and version.")
+            wheels.append(LockedFile(filename, item["url"], digest))
+        if static and not wheels:
+            raise LockfileError(
+                f"pdm.lock package entry {number} records no wheel URL; "
+                "sdists and other source builds are unsupported."
+            )
+        recorded.append(tuple(wheels))
+    return recorded if static else None
 
 
 def _load_pdm(path: Path, environment, context_dir: Path, manifest=None):
@@ -915,14 +1079,15 @@ def _load_pdm(path: Path, environment, context_dir: Path, manifest=None):
             "pdm.lock was created without the inherit_metadata strategy, so target "
             "markers are not recorded; relock with `pdm lock --strategy inherit_metadata`."
         )
-    _reject_pdm_recorded_urls(lock, strategy)
+    recorded = _pdm_recorded_artifacts(lock, strategy)
     algorithm, _, expected = str(metadata.get("content_hash", "")).partition(":")
     if algorithm != "sha256" or expected != pdm_content_hash(pyproject):
         raise _stale("pdm.lock", "pdm lock")
     targets = metadata.get("targets", [])
     if any(set(target) - {"requires_python"} for target in targets):
         raise LockfileError("pdm.lock platform-specific targets are unsupported; lock for requires-python only.")
-    index = _pdm_index(path, pyproject, context_dir)
+    # static_urls locks name each artifact's origin, so no project index is consulted.
+    index = None if recorded is not None else _pdm_index(path, pyproject, context_dir)
     if environment is None:
         return []
     _require_python(pyproject.get("project", {}).get("requires-python"), environment, "pyproject.toml")
@@ -938,7 +1103,7 @@ def _load_pdm(path: Path, environment, context_dir: Path, manifest=None):
         )
 
     packages, selected_entries = [], []
-    for entry in lock.get("package", []):
+    for number, entry in enumerate(lock.get("package", [])):
         name = entry.get("name", "<unnamed>")
         unsupported = sorted({"path", "url", "git", "editable", "revision"} & set(entry))
         if unsupported:
@@ -951,12 +1116,13 @@ def _load_pdm(path: Path, environment, context_dir: Path, manifest=None):
         if not _marker_applies(entry.get("marker"), environment, f"pdm.lock package {name}"):
             continue
         _require_python(entry.get("requires_python"), environment, f"pdm.lock package {name}")
-        packages.append(
-            _package(
-                name, entry.get("version"), [item.get("hash") for item in entry.get("files", [])],
-                "pdm.lock", index,
-            )
+        package = _package(
+            name, entry.get("version"), [item.get("hash") for item in entry.get("files", [])],
+            "pdm.lock", index,
         )
+        if recorded is not None:
+            package = replace(package, files=recorded[number])
+        packages.append(package)
         selected_entries.append(entry)
     by_name = _packages_by_name(packages)
     for requirement in _project_requirements(pyproject, "pyproject.toml"):
@@ -1042,7 +1208,7 @@ def _locked_verification_backend() -> Optional[str]:
 
 
 def _verification_roots_from_manifest(
-    kind: str, manifest: dict, environment
+    kind: str, manifest: dict, environment, root_extras: Sequence[str] = ()
 ) -> Tuple[Tuple[str, ...], str]:
     if kind == "pipenv":
         roots = _pipfile_requirements(manifest)
@@ -1054,6 +1220,15 @@ def _verification_roots_from_manifest(
         if kind == "poetry":
             roots.extend(_poetry_legacy_requirements(manifest, environment))
         root_source = "pyproject.toml"
+        for extra in root_extras:
+            for text in _root_extra_requirements(manifest, extra):
+                requirement = _parse_requirement(text, root_source)
+                marker = str(requirement.marker) if requirement.marker else None
+                if not _marker_applies(marker, environment, root_source, extra):
+                    continue
+                # The selected extra is already applied; keep only the requirement itself.
+                requirement.marker = None
+                roots.append(requirement)
     return tuple(str(root) for root in roots), root_source
 
 
@@ -1254,18 +1429,26 @@ def _check_uv_fresh(lock: dict, root: dict, pyproject: dict, environment) -> Non
         raise _stale("uv.lock", "uv lock")
 
 
-def _check_uv_complete(pyproject: dict, environment, selected, visited) -> None:
-    """Fail when the locked root graph omits a manifest dependency for the target."""
+def _check_uv_complete(pyproject: dict, environment, selected, visited, root_extras=(), extra_edges=None) -> None:
+    """Fail when the locked root graph omits a manifest dependency for the target.
+
+    Selected root-extra requirements must be satisfied by that extra's own locked
+    root edges, not merely by a package reached through another dependency.
+    """
     versions: Dict[str, List[str]] = {}
     for name, version in selected:
         versions.setdefault(name, []).append(version)
-    for text in pyproject.get("project", {}).get("dependencies", []):
+    manifest_roots = [(text, "") for text in pyproject.get("project", {}).get("dependencies", [])]
+    manifest_roots += [
+        (text, extra) for extra in root_extras for text in _root_extra_requirements(pyproject, extra)
+    ]
+    for text, root_extra in manifest_roots:
         try:
             requirement = Requirement(text)
         except InvalidRequirement as exc:
             raise LockfileError(f"Invalid requirement in pyproject.toml: {text!r}") from exc
         marker = str(requirement.marker) if requirement.marker else None
-        if not _marker_applies(marker, environment, "pyproject.toml"):
+        if not _marker_applies(marker, environment, "pyproject.toml", root_extra):
             continue
         name = canonical_name(requirement.name)
         matches = [v for v in versions.get(name, []) if requirement.specifier.contains(v, prereleases=True)]
@@ -1287,6 +1470,17 @@ def _check_uv_complete(pyproject: dict, environment, selected, visited) -> None:
             raise LockfileError(
                 f"uv.lock does not lock {requirement} for the target environment; run `uv lock`."
             )
+        if root_extra:
+            edges = [
+                edge for edge in (extra_edges or {}).get(root_extra, ())
+                if edge[0] == name and edge[1] in matches
+            ]
+            edge_extras = {canonical_name(extra) for edge in edges for extra in edge[2]}
+            if not edges or not (extras & nonempty_extras) <= edge_extras:
+                raise LockfileError(
+                    f"uv.lock does not lock {requirement} for root extra {root_extra!r} "
+                    "for the target environment; run `uv lock`."
+                )
 
 
 def _uv_environment_markers(values, source: str) -> set[str]:
@@ -1365,14 +1559,34 @@ def _uv_package_index(lock: dict) -> Tuple[Dict[str, List[dict]], dict]:
     return by_name, roots[0]
 
 
+def _uv_root_optional(root: dict, root_extras: Sequence[str]) -> Dict[str, list]:
+    root_optional: Dict[str, list] = {}
+    for extra, dependencies in (root.get("optional-dependencies", {}) if root_extras else {}).items():
+        if canonical_name(extra) in root_optional:
+            raise LockfileError(f"uv.lock root declares extra {canonical_name(extra)!r} more than once.")
+        root_optional[canonical_name(extra)] = dependencies
+    return root_optional
+
+
 def _uv_selected_graph(
-    by_name: Dict[str, List[dict]], root: dict, environment: Dict[str, Optional[str]]
-) -> Tuple[Dict[Tuple[str, str], dict], set]:
+    by_name: Dict[str, List[dict]],
+    root: dict,
+    environment: Dict[str, Optional[str]],
+    root_extras: Sequence[str] = (),
+) -> Tuple[Dict[Tuple[str, str], dict], set, Dict[str, List[Tuple[str, str, Tuple[str, ...]]]]]:
+    root_optional = _uv_root_optional(root, root_extras)
     selected: Dict[Tuple[str, str], dict] = {}
-    pending = [(dependency, root.get("name")) for dependency in root.get("dependencies", [])]
+    root_name = root.get("name")
+    pending = [(dependency, root_name, None) for dependency in root.get("dependencies", [])]
+    for extra in root_extras:
+        pending.extend(
+            (dependency, f"{root_name}[{extra}]", extra) for dependency in root_optional.get(extra, ())
+        )
     visited = set()
+    # Each selected extra's own resolved root edges; reaching a package elsewhere is not enough.
+    extra_edges: Dict[str, List[Tuple[str, str, Tuple[str, ...]]]] = {extra: [] for extra in root_extras}
     while pending:
-        dependency, parent = pending.pop()
+        dependency, parent, root_extra = pending.pop()
         name = canonical_name(dependency.get("name", ""))
         if not _marker_applies(dependency.get("marker"), environment, f"uv.lock dependency of {parent}"):
             continue
@@ -1395,18 +1609,20 @@ def _uv_selected_graph(
         entry = candidates[0]
         extras = tuple(sorted(dependency.get("extra", [])))
         state = (name, entry.get("version"), extras)
+        if root_extra is not None:
+            extra_edges[root_extra].append(state)
         if state in visited:
             continue
         visited.add(state)
         selected[(name, entry.get("version"))] = entry
-        pending.extend((child, name) for child in entry.get("dependencies", []))
+        pending.extend((child, name, None) for child in entry.get("dependencies", []))
         optional = entry.get("optional-dependencies", {})
         for extra in extras:
-            pending.extend((child, name) for child in optional.get(extra, ()))
-    return selected, visited
+            pending.extend((child, name, None) for child in optional.get(extra, ()))
+    return selected, visited, extra_edges
 
 
-def _load_uv(path: Path, environment, context_dir: Path, manifest=None):
+def _load_uv(path: Path, environment, context_dir: Path, manifest=None, *, root_extras=()):
     lock = _read_toml(path)
     pyproject = manifest if manifest is not None else _read_toml(
         _manifest(path, "pyproject.toml", context_dir)
@@ -1430,12 +1646,13 @@ def _load_uv(path: Path, environment, context_dir: Path, manifest=None):
     if not project_name or canonical_name(project_name) != canonical_name(root.get("name", "")):
         raise _stale("uv.lock", "uv lock")
     _check_uv_fresh(lock, root, pyproject, environment)
+    _uv_root_optional(root, root_extras)
     if environment is None:
         return []
     _require_python(lock.get("requires-python"), environment, "uv.lock")
 
-    selected, visited = _uv_selected_graph(by_name, root, environment)
-    _check_uv_complete(pyproject, environment, selected, visited)
+    selected, visited, extra_edges = _uv_selected_graph(by_name, root, environment, root_extras)
+    _check_uv_complete(pyproject, environment, selected, visited, root_extras, extra_edges)
 
     packages = []
     for (name, _), entry in sorted(selected.items()):

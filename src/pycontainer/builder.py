@@ -253,10 +253,12 @@ from .dependencies import (
     target_wheel_platform,
     validate_target_platform,
 )
+from .locked_artifacts import install_locked_artifacts
 from .lockfiles import (
     LockSelection,
     _locked_verification_backend,
     _locked_verification_roots,
+    LockfileError,
     detect_lockfile, load_lockfile, preflight_lockfile, target_environment,
     verify_locked_installation,
 )
@@ -405,7 +407,9 @@ def _verify_image_index(
 
 class ImageBuilder:
     def __init__(self, config: BuildConfig):
+        config.validate_build_platforms()
         config.validate_metadata()
+        config.validate_healthcheck()
         self._history = (
             BuildHistory(config.history_dir)
             if config.record_history and not config.dry_run
@@ -498,8 +502,10 @@ class ImageBuilder:
         return timing.phase(name) if timing else nullcontext()
 
     def build(self):
+        self.config.validate_build_platforms()
         validate_exposed_ports(self.config.exposed_ports)
         self.config.validate_metadata()
+        self.config.validate_healthcheck()
         self._conda_warning_emitted = False
         self._dependency_source_cache = None
         if self.config.scan and len(self.config.target_platforms()) > 1:
@@ -578,6 +584,8 @@ class ImageBuilder:
         self._local_base_snapshot=None
         self._app_layer=None
         self._layer_reports=[]
+        if self.config.root_extras:
+            self._preflight_root_extras()
         if len(platforms)>1:
             return self._build_multi_platform(output, layers_dir, refs_dir, platforms)
 
@@ -788,7 +796,8 @@ class ImageBuilder:
                                 labels=self.config.labels,user=self.config.user,cmd=self.config.cmd,base_config=base_config,
                                 layer_diff_ids=[layer.digest for layer in app_layers],
                                 stop_signal=self.config.stop_signal,volumes=self.config.volumes,
-                                generated_labels=self.release_notes_labels)
+                                generated_labels=self.release_notes_labels,
+                                healthcheck=self.config.healthcheck)
         if squash_stats is not None:
             _append_squash_history(cfg, len(base_layers), len(source_layers))
         if variant:
@@ -1128,6 +1137,7 @@ class ImageBuilder:
     
     def push(self, registry_url: Optional[str]=None, auth_token: Optional[str]=None, username: Optional[str]=None, password: Optional[str]=None, show_progress: bool=True, *, _output_locked: bool=False):
         """Push built image to registry."""
+        self.config.validate_build_platforms()
         if not hasattr(self, 'manifest_digest'):
             raise RuntimeError("Must call build() before push()")
         if self.config.scan:
@@ -1275,6 +1285,12 @@ class ImageBuilder:
             self._print(f"  Stop Signal: {self.config.stop_signal}")
         if self.config.volumes:
             self._print(f"  Volumes (metadata, merged with base): {', '.join(self.config.volumes)}")
+        if self.config.healthcheck is not None:
+            hc = self.config.healthcheck
+            detail = f" {json.dumps(hc['command'])}" if hc["mode"] == "exec" else ""
+            timings = ", ".join(f"{k}={v}" for k, v in hc.items() if k not in ("mode", "command"))
+            self._print(f"  Health Check (Docker metadata): {hc['mode']}{detail}"
+                        + (f" ({timings})" if timings else ""))
         self._print(f"  Include Dependencies: {self.config.include_deps}")
         if self.config.squash:
             self._print("  Squash: builder-created layers flattened into one (base layers unchanged)")
@@ -1293,22 +1309,29 @@ class ImageBuilder:
             except FileNotFoundError as error:
                 self._print(f"  Dependency Source: unresolved ({error})")
             else:
-                if kind == "lock":
+                if self.config.root_extras:
+                    self._preflight_root_extras()
+                elif kind == "lock":
                     preflight_lockfile(Path(self.config.context_dir), value)
-                    if self.config.dependency_layer_strategy == "history":
-                        from .dependency_history import read_dependency_history
+                if kind == "lock" and self.config.dependency_layer_strategy == "history":
+                    from .dependency_history import read_dependency_history
 
-                        snapshot, commits, _ = read_dependency_history(
-                            Path(self.config.context_dir), value,
-                            self.config.dependency_history_ref,
-                        )
-                        self._print(
-                            f"  Dependency history snapshot: {snapshot}; "
-                            f"first-parent lock commits: {', '.join(commits)}"
-                        )
-                        self._print("  Target-specific history assignments: checked during build.")
+                    snapshot, commits, _ = read_dependency_history(
+                        Path(self.config.context_dir), value,
+                        self.config.dependency_history_ref,
+                    )
+                    self._print(
+                        f"  Dependency history snapshot: {snapshot}; "
+                        f"first-parent lock commits: {', '.join(commits)}"
+                    )
+                    self._print("  Target-specific history assignments: checked during build.")
                 described = "virtualenv site-packages" if kind == "venv" else value.as_posix()
                 self._print(f"  Dependency Source: {kind} ({described})")
+                if self.config.root_extras:
+                    self._print(
+                        f"  Root Extras: {', '.join(self.config.root_extras)} "
+                        "(target markers and wheels checked during build)"
+                    )
                 if kind == "lock":
                     self._print("  Lockfile target markers (including uv marker freshness) and wheels: checked during build.")
             if self.config.strip_type_stubs:
@@ -1370,6 +1393,18 @@ class ImageBuilder:
             self._dependency_source_cache = source
         return source
 
+    def _preflight_root_extras(self):
+        """Reject root extras for non-uv sources before any base-image pull."""
+        kind, value = self._dependency_source()
+        if kind != "lock":
+            raise LockfileError(
+                "Root extras require a uv.lock dependency source; "
+                f"the selected source is {kind}. Remove --extra/root_extras or use uv.lock."
+            )
+        preflight_lockfile(
+            Path(self.config.context_dir), value, root_extras=tuple(self.config.root_extras)
+        )
+
     def _lock_selection(self, base_config, os_name, arch, *, variant=None, base_image_tag_verified=False):
         _, relative = self._dependency_source()
         environment = target_environment(
@@ -1387,7 +1422,10 @@ class ImageBuilder:
         if cache is None:
             cache = self._lock_selection_cache = {}
         if key not in cache:
-            cache[key] = load_lockfile(Path(self.config.context_dir), relative, environment)
+            cache[key] = load_lockfile(
+                Path(self.config.context_dir), relative, environment,
+                root_extras=tuple(self.config.root_extras),
+            )
         return cache[key]
 
     def _check_conda_dependencies(self):
@@ -1506,7 +1544,17 @@ class ImageBuilder:
         layers_dir=Path(layers_dir)
         cache_key = None
         verification_roots = None
-        if self.cache:
+        static_lock = source_kind == "lock" and self._lock_selection(
+            base_config, os_name, arch, variant=variant,
+            base_image_tag_verified=base_image_tag_verified,
+        ).static_urls
+        if self.cache and static_lock:
+            # The cache key does not yet cover recorded artifact URLs, so never read or store.
+            self._print(
+                "Dependency layer cache bypassed: the lockfile records artifact URLs, "
+                "which the dependency cache does not key yet."
+            )
+        elif self.cache:
             try:
                 cache_key, verification_roots = self._dependency_cache_key(
                     source_kind, source_value, base_config, os_name, arch, version,
@@ -1548,19 +1596,33 @@ class ImageBuilder:
                     f"Staging {len(selection.packages)} locked packages from "
                     f"{selection.path.as_posix()}..."
                 )
-                install_locked_requirements(
-                    selection.requirement_sets(),
-                    site_packages,
-                    ctx,
-                    os_name,
-                    arch,
-                    version,
-                    base_image_name,
-                    base_config,
-                    variant=variant,
-                    base_image_tag_verified=base_image_tag_verified,
-                    environment_snapshot=cache_key.environment if cache_key else None,
-                )
+                if selection.static_urls:
+                    install_locked_artifacts(
+                        selection.packages,
+                        site_packages,
+                        ctx,
+                        os_name,
+                        arch,
+                        version,
+                        base_image_name,
+                        base_config,
+                        variant=variant,
+                        base_image_tag_verified=base_image_tag_verified,
+                    )
+                else:
+                    install_locked_requirements(
+                        selection.requirement_sets(),
+                        site_packages,
+                        ctx,
+                        os_name,
+                        arch,
+                        version,
+                        base_image_name,
+                        base_config,
+                        variant=variant,
+                        base_image_tag_verified=base_image_tag_verified,
+                        environment_snapshot=cache_key.environment if cache_key else None,
+                    )
                 verify_locked_installation(
                     selection,
                     ctx,
@@ -1951,6 +2013,7 @@ class ImageBuilder:
                 lock_kind=selection.kind,
                 lock_roots=tuple(str(root) for root in verification_roots[0]),
                 lock_verifier=_locked_verification_backend(),
+                lock_extras=selection.root_extras,
                 **common,
             ), verification_roots
         if source_kind == "requirements":
