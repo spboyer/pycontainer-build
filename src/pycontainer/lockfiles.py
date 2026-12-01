@@ -97,6 +97,8 @@ class LockSelection:
     packages: Tuple[LockedPackage, ...]
     # Roots belong to the same parsed manifest that selected these packages.
     verification_roots: Optional[Tuple[Tuple[str, ...], str]] = field(default=None, repr=False)
+    # Canonical (PEP 685) root-project extras that seeded the selection.
+    root_extras: Tuple[str, ...] = ()
     static_urls: bool = False
 
     @property
@@ -167,10 +169,12 @@ def target_environment(
 
 
 def load_lockfile(
-    context_dir: Path, relative: Path, environment: Dict[str, Optional[str]]
+    context_dir: Path, relative: Path, environment: Dict[str, Optional[str]],
+    *, root_extras: Sequence[str] = (),
 ) -> LockSelection:
     """Validate a lock against its manifest and select the target's packages."""
     path, kind, reader = _lock_reader(context_dir, relative)
+    _require_extras_support(kind, root_extras)
     full_version = environment.get("python_full_version")
     if (
         full_version is None
@@ -183,18 +187,83 @@ def load_lockfile(
         )
     manifest_name = "Pipfile" if kind == "pipenv" else "pyproject.toml"
     manifest = _read_toml(_manifest(path, manifest_name, context_dir))
-    packages = reader(path, environment, context_dir, manifest)
-    roots = _verification_roots_from_manifest(kind, manifest, environment)
+    extras = validate_root_extras(manifest, root_extras)
+    if extras:
+        packages = reader(path, environment, context_dir, manifest, root_extras=extras)
+    else:
+        packages = reader(path, environment, context_dir, manifest)
+    roots = _verification_roots_from_manifest(kind, manifest, environment, extras)
     # Decided by the lock strategy, not the target's selection, so an empty selection still
     # bypasses the dependency cache.
     static_urls = kind == "pdm" and "static_urls" in _read_toml(path).get("metadata", {}).get("strategy", [])
-    return LockSelection(kind, Path(relative), _finalize(packages, path.name), roots, static_urls)
+    return LockSelection(
+        kind, Path(relative), _finalize(packages, path.name), roots,
+        root_extras=extras, static_urls=static_urls,
+    )
 
 
-def preflight_lockfile(context_dir: Path, relative: Path) -> None:
+def preflight_lockfile(context_dir: Path, relative: Path, *, root_extras: Sequence[str] = ()) -> None:
     """Check locally verifiable freshness before a dry run, without a target image."""
-    path, _, reader = _lock_reader(context_dir, relative)
-    reader(path, None, context_dir)
+    path, kind, reader = _lock_reader(context_dir, relative)
+    _require_extras_support(kind, root_extras)
+    if root_extras:
+        manifest = _read_toml(_manifest(path, "pyproject.toml", context_dir))
+        reader(path, None, context_dir, manifest, root_extras=validate_root_extras(manifest, root_extras))
+    else:
+        reader(path, None, context_dir)
+
+
+def _require_extras_support(kind: str, root_extras: Sequence[str]) -> None:
+    if root_extras and kind != "uv":
+        raise LockfileError(
+            f"Root extras are supported only with uv.lock; the selected {kind} lockfile "
+            "cannot stage them. Remove root_extras/--extra or use a uv.lock."
+        )
+
+
+def validate_root_extras(pyproject: dict, requested: Sequence[str]) -> Tuple[str, ...]:
+    """Return the canonical requested extras after checking the root manifest declares them."""
+    if not requested:
+        return ()
+    project = pyproject.get("project", {})
+    if not isinstance(project, dict):
+        raise LockfileError("Invalid [project] in pyproject.toml.")
+    dynamic = project.get("dynamic", [])
+    if isinstance(dynamic, list) and "optional-dependencies" in dynamic:
+        raise LockfileError(
+            "Root extras require static [project.optional-dependencies]; dynamic "
+            "optional dependencies are unsupported."
+        )
+    optional = project.get("optional-dependencies", {})
+    if not isinstance(optional, dict) or any(
+        not isinstance(items, list) or any(not isinstance(item, str) for item in items)
+        for items in optional.values()
+    ):
+        raise LockfileError("Invalid [project.optional-dependencies] in pyproject.toml.")
+    declared: Dict[str, str] = {}
+    for name in optional:
+        canonical = canonical_name(name)
+        if canonical in declared:
+            raise LockfileError(
+                f"pyproject.toml declares extras {declared[canonical]!r} and {name!r}, which "
+                f"normalize to the same name {canonical!r}."
+            )
+        declared[canonical] = name
+    extras = tuple(sorted({canonical_name(extra) for extra in requested}))
+    unknown = [extra for extra in extras if extra not in declared]
+    if unknown:
+        available = ", ".join(sorted(declared)) or "none"
+        raise LockfileError(
+            f"Unknown root extra(s) {', '.join(unknown)}; pyproject.toml declares: {available}."
+        )
+    return extras
+
+
+def _root_extra_requirements(pyproject: dict, extra: str) -> List[str]:
+    optional = pyproject.get("project", {}).get("optional-dependencies", {})
+    return [
+        item for name, items in optional.items() if canonical_name(name) == extra for item in items
+    ]
 
 
 def _lock_reader(context_dir: Path, relative: Path):
@@ -1139,7 +1208,7 @@ def _locked_verification_backend() -> Optional[str]:
 
 
 def _verification_roots_from_manifest(
-    kind: str, manifest: dict, environment
+    kind: str, manifest: dict, environment, root_extras: Sequence[str] = ()
 ) -> Tuple[Tuple[str, ...], str]:
     if kind == "pipenv":
         roots = _pipfile_requirements(manifest)
@@ -1151,6 +1220,15 @@ def _verification_roots_from_manifest(
         if kind == "poetry":
             roots.extend(_poetry_legacy_requirements(manifest, environment))
         root_source = "pyproject.toml"
+        for extra in root_extras:
+            for text in _root_extra_requirements(manifest, extra):
+                requirement = _parse_requirement(text, root_source)
+                marker = str(requirement.marker) if requirement.marker else None
+                if not _marker_applies(marker, environment, root_source, extra):
+                    continue
+                # The selected extra is already applied; keep only the requirement itself.
+                requirement.marker = None
+                roots.append(requirement)
     return tuple(str(root) for root in roots), root_source
 
 
@@ -1351,18 +1429,26 @@ def _check_uv_fresh(lock: dict, root: dict, pyproject: dict, environment) -> Non
         raise _stale("uv.lock", "uv lock")
 
 
-def _check_uv_complete(pyproject: dict, environment, selected, visited) -> None:
-    """Fail when the locked root graph omits a manifest dependency for the target."""
+def _check_uv_complete(pyproject: dict, environment, selected, visited, root_extras=(), extra_edges=None) -> None:
+    """Fail when the locked root graph omits a manifest dependency for the target.
+
+    Selected root-extra requirements must be satisfied by that extra's own locked
+    root edges, not merely by a package reached through another dependency.
+    """
     versions: Dict[str, List[str]] = {}
     for name, version in selected:
         versions.setdefault(name, []).append(version)
-    for text in pyproject.get("project", {}).get("dependencies", []):
+    manifest_roots = [(text, "") for text in pyproject.get("project", {}).get("dependencies", [])]
+    manifest_roots += [
+        (text, extra) for extra in root_extras for text in _root_extra_requirements(pyproject, extra)
+    ]
+    for text, root_extra in manifest_roots:
         try:
             requirement = Requirement(text)
         except InvalidRequirement as exc:
             raise LockfileError(f"Invalid requirement in pyproject.toml: {text!r}") from exc
         marker = str(requirement.marker) if requirement.marker else None
-        if not _marker_applies(marker, environment, "pyproject.toml"):
+        if not _marker_applies(marker, environment, "pyproject.toml", root_extra):
             continue
         name = canonical_name(requirement.name)
         matches = [v for v in versions.get(name, []) if requirement.specifier.contains(v, prereleases=True)]
@@ -1384,6 +1470,17 @@ def _check_uv_complete(pyproject: dict, environment, selected, visited) -> None:
             raise LockfileError(
                 f"uv.lock does not lock {requirement} for the target environment; run `uv lock`."
             )
+        if root_extra:
+            edges = [
+                edge for edge in (extra_edges or {}).get(root_extra, ())
+                if edge[0] == name and edge[1] in matches
+            ]
+            edge_extras = {canonical_name(extra) for edge in edges for extra in edge[2]}
+            if not edges or not (extras & nonempty_extras) <= edge_extras:
+                raise LockfileError(
+                    f"uv.lock does not lock {requirement} for root extra {root_extra!r} "
+                    "for the target environment; run `uv lock`."
+                )
 
 
 def _uv_environment_markers(values, source: str) -> set[str]:
@@ -1449,7 +1546,7 @@ def _check_uv_indexes(path: Path, lock: dict, settings: dict) -> None:
             raise _stale("uv.lock", "uv lock")
 
 
-def _load_uv(path: Path, environment, context_dir: Path, manifest=None):
+def _load_uv(path: Path, environment, context_dir: Path, manifest=None, *, root_extras=()):
     lock = _read_toml(path)
     pyproject = manifest if manifest is not None else _read_toml(
         _manifest(path, "pyproject.toml", context_dir)
@@ -1482,15 +1579,27 @@ def _load_uv(path: Path, environment, context_dir: Path, manifest=None):
     if not project_name or canonical_name(project_name) != canonical_name(root.get("name", "")):
         raise _stale("uv.lock", "uv lock")
     _check_uv_fresh(lock, root, pyproject, environment)
+    root_optional: Dict[str, list] = {}
+    for extra, dependencies in (root.get("optional-dependencies", {}) if root_extras else {}).items():
+        if canonical_name(extra) in root_optional:
+            raise LockfileError(f"uv.lock root declares extra {canonical_name(extra)!r} more than once.")
+        root_optional[canonical_name(extra)] = dependencies
     if environment is None:
         return []
     _require_python(lock.get("requires-python"), environment, "uv.lock")
 
     selected: Dict[Tuple[str, str], dict] = {}
-    pending = [(dependency, root.get("name")) for dependency in root.get("dependencies", [])]
+    root_name = root.get("name")
+    pending = [(dependency, root_name, None) for dependency in root.get("dependencies", [])]
+    for extra in root_extras:
+        pending.extend(
+            (dependency, f"{root_name}[{extra}]", extra) for dependency in root_optional.get(extra, ())
+        )
     visited = set()
+    # Each selected extra's own resolved root edges; reaching a package elsewhere is not enough.
+    extra_edges: Dict[str, List[Tuple[str, str, Tuple[str, ...]]]] = {extra: [] for extra in root_extras}
     while pending:
-        dependency, parent = pending.pop()
+        dependency, parent, root_extra = pending.pop()
         name = canonical_name(dependency.get("name", ""))
         if not _marker_applies(dependency.get("marker"), environment, f"uv.lock dependency of {parent}"):
             continue
@@ -1513,15 +1622,17 @@ def _load_uv(path: Path, environment, context_dir: Path, manifest=None):
         entry = candidates[0]
         extras = tuple(sorted(dependency.get("extra", [])))
         state = (name, entry.get("version"), extras)
+        if root_extra is not None:
+            extra_edges[root_extra].append(state)
         if state in visited:
             continue
         visited.add(state)
         selected[(name, entry.get("version"))] = entry
-        pending.extend((child, name) for child in entry.get("dependencies", []))
+        pending.extend((child, name, None) for child in entry.get("dependencies", []))
         optional = entry.get("optional-dependencies", {})
         for extra in extras:
-            pending.extend((child, name) for child in optional.get(extra, ()))
-    _check_uv_complete(pyproject, environment, selected, visited)
+            pending.extend((child, name, None) for child in optional.get(extra, ()))
+    _check_uv_complete(pyproject, environment, selected, visited, root_extras, extra_edges)
 
     packages = []
     for (name, _), entry in sorted(selected.items()):

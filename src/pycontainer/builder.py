@@ -248,6 +248,7 @@ from .locked_artifacts import install_locked_artifacts
 from .lockfiles import (
     _locked_verification_backend,
     _locked_verification_roots,
+    LockfileError,
     detect_lockfile, load_lockfile, preflight_lockfile, target_environment,
     verify_locked_installation,
 )
@@ -571,6 +572,8 @@ class ImageBuilder:
         self._local_base_snapshot=None
         self._app_layer=None
         self._layer_reports=[]
+        if self.config.root_extras:
+            self._preflight_root_extras()
         if len(platforms)>1:
             return self._build_multi_platform(output, layers_dir, refs_dir, platforms)
 
@@ -1281,10 +1284,17 @@ class ImageBuilder:
             except FileNotFoundError as error:
                 self._print(f"  Dependency Source: unresolved ({error})")
             else:
-                if kind == "lock":
+                if self.config.root_extras:
+                    self._preflight_root_extras()
+                elif kind == "lock":
                     preflight_lockfile(Path(self.config.context_dir), value)
                 described = "virtualenv site-packages" if kind == "venv" else value.as_posix()
                 self._print(f"  Dependency Source: {kind} ({described})")
+                if self.config.root_extras:
+                    self._print(
+                        f"  Root Extras: {', '.join(self.config.root_extras)} "
+                        "(target markers and wheels checked during build)"
+                    )
                 if kind == "lock":
                     self._print("  Lockfile target markers (including uv marker freshness) and wheels: checked during build.")
             if self.config.strip_type_stubs:
@@ -1346,6 +1356,18 @@ class ImageBuilder:
             self._dependency_source_cache = source
         return source
 
+    def _preflight_root_extras(self):
+        """Reject root extras for non-uv sources before any base-image pull."""
+        kind, value = self._dependency_source()
+        if kind != "lock":
+            raise LockfileError(
+                "Root extras require a uv.lock dependency source; "
+                f"the selected source is {kind}. Remove --extra/root_extras or use uv.lock."
+            )
+        preflight_lockfile(
+            Path(self.config.context_dir), value, root_extras=tuple(self.config.root_extras)
+        )
+
     def _lock_selection(self, base_config, os_name, arch, *, variant=None, base_image_tag_verified=False):
         _, relative = self._dependency_source()
         environment = target_environment(
@@ -1363,7 +1385,10 @@ class ImageBuilder:
         if cache is None:
             cache = self._lock_selection_cache = {}
         if key not in cache:
-            cache[key] = load_lockfile(Path(self.config.context_dir), relative, environment)
+            cache[key] = load_lockfile(
+                Path(self.config.context_dir), relative, environment,
+                root_extras=tuple(self.config.root_extras),
+            )
         return cache[key]
 
     def _check_conda_dependencies(self):
@@ -1739,6 +1764,7 @@ class ImageBuilder:
                 lock_kind=selection.kind,
                 lock_roots=tuple(str(root) for root in verification_roots[0]),
                 lock_verifier=_locked_verification_backend(),
+                lock_extras=selection.root_extras,
                 **common,
             ), verification_roots
         if source_kind == "requirements":
