@@ -2,7 +2,9 @@ import argparse, json, os, logging, sys
 from contextlib import ExitStack
 from pathlib import Path
 from .config import SBOM_FORMATS, SCAN_SEVERITIES
-from .config_loader import _declared_default_values, _validate_config, load_explicit_file_config
+from .config_loader import (
+    _declared_default_values, _merge_validate_overrides, _validate_config, load_explicit_file_config,
+)
 from .builder import ImageBuilder
 from .config_loader import load_config_file, merge_configs
 from .history import BuildHistory, HistoryStorageError
@@ -48,9 +50,9 @@ def _add_size_threshold_arguments(parser, suffix=""):
             help=f"Warn when the {subject} size exceeds MIB mebibytes{suffix}",
         )
 
-def _size_thresholds(parser, args, file_validate):
-    """Merge TOML thresholds with CLI values; a CLI value wins only when supplied."""
-    thresholds = {name: file_validate.get(name) for name in SIZE_THRESHOLDS}
+def _size_thresholds(parser, args):
+    """Parse explicitly supplied CLI thresholds."""
+    thresholds = {}
     for name in SIZE_THRESHOLDS:
         value = getattr(args, name, None)
         if value is not None:
@@ -118,12 +120,16 @@ def _validate_image_command(parser, args):
         if getattr(args, option) == "":
             parser.error(f"--{option} must not be empty.")
     ignores=list(args.ignore or [])
-    file_validate={}
+    file_validate=_size_thresholds(parser, args)
     redact=str
     if args.config is not None:
         try:
-            table, config=load_explicit_file_config(Path(args.config))
+            table, config=load_explicit_file_config(
+                Path(args.config), threshold_overrides=file_validate
+            )
             redact=_declared_argument_redactor(config.get("build_args"))
+            if file_validate:
+                _merge_validate_overrides(config, file_validate)
             _validate_config(config, table)
             file_validate=config.get("validate", {})
             ignores=[*file_validate.get("ignore", []), *ignores]
@@ -134,7 +140,7 @@ def _validate_image_command(parser, args):
         validate_ignores(ignores)
     except ValueError as exc:
         parser.error(redact(str(exc)))
-    thresholds=_size_thresholds(parser, args, file_validate)
+    thresholds={name: file_validate.get(name) for name in SIZE_THRESHOLDS}
     code=_image_validation(
         Path(args.output), args.tag, args.platform, ignores, args.format, args.fail_on,
         thresholds=thresholds, redact=redact,
@@ -523,6 +529,10 @@ def main():
         'registry_mirrors': registry_mirrors,
     }
     cli_overrides={k:v for k,v in cli_overrides.items() if v is not None}
+    if args.cmd=="build":
+        thresholds=_size_thresholds(b, args)
+        if thresholds:
+            cli_overrides["validate"]=thresholds
 
     if args.cmd=="validate":
         if args.config_paths and (len(args.config_paths)>1 or args.paths):
@@ -586,7 +596,7 @@ def main():
         validate_ignores(ignores)
     except ValueError as exc:
         b.error(cfg.redact(str(exc)))
-    thresholds=_size_thresholds(b, args, cfg.validate)
+    thresholds={name: cfg.validate.get(name) for name in SIZE_THRESHOLDS}
     if devloop:
         try:
             source="--platform" if args.cmd=="tilt-build" and args.platform is not None else "platform"

@@ -83,11 +83,13 @@ binary rounding, so `0.1` means 104,857.6 bytes. A size equal to the threshold
 passes; only a larger size warns. Values may have at most 1,000 coefficient
 digits (including trailing zeros) and an adjusted decimal exponent from
 -1,000 through 1,000 (the exponent of the leading significant digit).
-For example, `1e-400` is supported, while `1e5000` is rejected.
-Zero, negative, non-finite, boolean or non-numeric values (including TOML
-strings), and values outside these precision/magnitude limits, are
-configuration or usage errors with exit 2. Without a threshold, no size
-finding is produced. The TOML keys use underscores only.
+For example, `1e-400` is supported, while an effective value of `1e5000` is
+rejected.
+After CLI overrides are applied, zero, negative, non-finite, boolean or
+non-numeric values (including TOML strings), and values outside these
+precision/magnitude limits, are configuration or usage errors with exit 2.
+Without a threshold, no size finding is produced. The TOML keys use
+underscores only.
 
 `--fail-on warning` is the default; `--fail-on error` still reports warnings,
 but does not fail solely because of them. `build --validate` always fails on

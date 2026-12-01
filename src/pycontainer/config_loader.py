@@ -56,7 +56,9 @@ def _restore_toml_floats(value):
     return value
 
 
-def _load_config_table(path: Path, required: bool = False) -> Tuple[str, Dict[str, Any]]:
+def _load_config_table(
+    path: Path, required: bool = False, *, threshold_overrides: Optional[Dict[str, Any]] = None
+) -> Tuple[str, Dict[str, Any]]:
     """Return the label and contents of the single configuration table in path."""
     if not path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")
@@ -98,6 +100,9 @@ def _load_config_table(path: Path, required: bool = False) -> Tuple[str, Dict[st
                     try:
                         config[key][name] = Decimal(value[name])
                     except InvalidOperation:
+                        if isinstance(threshold_overrides, dict) and name in threshold_overrides:
+                            # The override replaces this value before validation.
+                            continue
                         raise ValueError(
                             f"{table[:-1]}.validate].{name} has an unsupported decimal exponent."
                         ) from None
@@ -207,6 +212,13 @@ def _validate_config(config: Dict[str, Any], table: str = BUILD_TABLE) -> None:
             )
 
 
+def _merge_validate_overrides(config: Dict[str, Any], overrides: Dict[str, Any]) -> None:
+    """Keep a malformed validation table intact for the usual diagnostic."""
+    settings = config.get("validate", {})
+    if isinstance(settings, dict):
+        config["validate"] = {**settings, **overrides}
+
+
 def merge_configs(file_config: Dict[str, Any], cli_args: Dict[str, Any]) -> Dict[str, Any]:
     """Merge file config with CLI args (CLI takes precedence)."""
     merged = _normalize_config_keys(file_config, "Config file")
@@ -222,7 +234,9 @@ def merge_configs(file_config: Dict[str, Any], cli_args: Dict[str, Any]) -> Dict
 
     for key, value in cli_args.items():
         if value is not None:
-            if (
+            if key == 'validate' and isinstance(value, dict):
+                _merge_validate_overrides(merged, value)
+            elif (
                 key in ('env', *metadata_fields)
                 and isinstance(value, dict)
                 and isinstance(merged.get(key), dict)
@@ -249,13 +263,17 @@ def merge_configs(file_config: Dict[str, Any], cli_args: Dict[str, Any]) -> Dict
     return merged
 
 
-def load_explicit_file_config(path: Path) -> Tuple[str, Dict[str, Any]]:
+def load_explicit_file_config(
+    path: Path, *, threshold_overrides: Optional[Dict[str, Any]] = None
+) -> Tuple[str, Dict[str, Any]]:
     """Return the table label and normalized settings from an explicit path.
 
     An explicitly named file must define [build] or [tool.pycontainer]; a missing
     or misspelled table is an error rather than a silent fall-back to defaults.
     """
-    table, file_config = _load_config_table(path, required=True)
+    table, file_config = _load_config_table(
+        path, required=True, threshold_overrides=threshold_overrides
+    )
     try:
         normalized = _normalize_config_keys(file_config, f"Config file {table}")
     except ValueError as exc:
@@ -270,7 +288,9 @@ def config_from_file(
     build_arg_overrides: Optional[List[str]] = None,
 ) -> BuildConfig:
     """Create a validated BuildConfig from file values and explicit CLI overrides."""
-    table, file_config = _load_config_table(path)
+    table, file_config = _load_config_table(
+        path, threshold_overrides=(cli_overrides or {}).get("validate")
+    )
     config = merge_configs(file_config, cli_overrides or {})
     _validate_config(config, table)
     config["build_args"] = resolve_arguments(config.get("build_args", {}), build_arg_overrides)

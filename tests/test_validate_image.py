@@ -1662,6 +1662,49 @@ def test_threshold_cli_overrides_toml_only_when_supplied(
     assert report["size"]["thresholds"]["max_layer_size_mb"] == effective
 
 
+@pytest.mark.parametrize("table", ["build", "tool.pycontainer"])
+@pytest.mark.parametrize("name", ["max_image_size_mb", "max_layer_size_mb"])
+@pytest.mark.parametrize("invalid", ["0", '"invalid"', "1e5000", "1e9999999999999999999999"])
+def test_image_cli_threshold_overrides_invalid_toml(tmp_path, monkeypatch, capsys, table, name, invalid):
+    _sized_image(tmp_path, 1, config={"User": "root"})
+    other = next(key for key in image_validation.SIZE_THRESHOLDS if key != name)
+    config = tmp_path / "settings.toml"
+    config.write_text(
+        f'[{table}.validate]\nignore = ["PCB001"]\n{name} = {invalid}\n{other} = 100\n'
+    )
+    args = ["--config", str(config), "--format", "json"]
+
+    assert _validate(monkeypatch, tmp_path, *args) == 2
+    assert name in capsys.readouterr().err
+    assert _validate(monkeypatch, tmp_path, *args, f"--{name.replace('_', '-')}", "100") == 0
+    assert _report(capsys)["size"]["thresholds"] == {name: "100", other: "100"}
+
+
+@pytest.mark.parametrize("name", ["max_image_size_mb", "max_layer_size_mb"])
+def test_config_from_file_overrides_unrepresentable_threshold(tmp_path, name):
+    config = tmp_path / "settings.toml"
+    config.write_text(f"[build.validate]\n{name} = 1e9999999999999999999999\n")
+
+    with pytest.raises(ValueError, match="unsupported decimal exponent"):
+        config_loader.config_from_file(config)
+    loaded = config_loader.config_from_file(
+        config, cli_overrides={"validate": {name: Decimal("100")}}
+    )
+    assert loaded.validate[name] == "100"
+
+
+def test_image_cli_threshold_keeps_existing_metadata_checks(tmp_path, monkeypatch, capsys):
+    _sized_image(tmp_path, 1)
+    config = tmp_path / "settings.toml"
+    config.write_text('[build.labels]\n"" = "value"\n')
+
+    assert _validate(monkeypatch, tmp_path, "--config", str(config)) == 0
+    capsys.readouterr()
+    assert _validate(
+        monkeypatch, tmp_path, "--config", str(config), "--max-image-size-mb", "100",
+    ) == 0
+
+
 @pytest.mark.parametrize("name", ["max_image_size_mb", "max_layer_size_mb"])
 @pytest.mark.parametrize("value", ["0", "-1", "0.0", '"1"', "true", "nan", "inf", "[1]"])
 def test_invalid_toml_thresholds_are_configuration_errors(tmp_path, monkeypatch, capsys, name, value):
@@ -1846,6 +1889,59 @@ def test_build_toml_threshold_blocks_push(tmp_path, monkeypatch, capsys):
         "build", "--config", str(config), "--validate", "--push", "--max-image-size-mb", "100",
     ]) == 0
     assert len(pushes) == 1
+
+
+@pytest.mark.parametrize("table", ["build", "tool.pycontainer"])
+@pytest.mark.parametrize("name", ["max_image_size_mb", "max_layer_size_mb"])
+@pytest.mark.parametrize("invalid", ["0", '"invalid"', "1e5000", "1e9999999999999999999999"])
+def test_build_cli_threshold_overrides_invalid_toml(tmp_path, monkeypatch, capsys, table, name, invalid):
+    config, pushes = _build_fixture(tmp_path, monkeypatch, user="root")
+    other = next(key for key in image_validation.SIZE_THRESHOLDS if key != name)
+    config.write_text(
+        config.read_text().replace("[build]", f"[{table}]")
+        + f'\n[{table}.validate]\nignore = ["PCB001"]\n{name} = {invalid}\n{other} = 100\n'
+    )
+    args = ["build", "--config", str(config), "--validate", "--push"]
+    observed = []
+    original = cli._image_validation
+
+    def record_thresholds(*args, **kwargs):
+        observed.append(kwargs["thresholds"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "_image_validation", record_thresholds)
+    assert _run(monkeypatch, args) == 2
+    assert name in capsys.readouterr().err
+    assert _run(monkeypatch, [*args, f"--{name.replace('_', '-')}", "100"]) == 0
+    assert len(pushes) == 1
+    assert {key: str(value) for key, value in observed[0].items()} == {name: "100", other: "100"}
+
+
+@pytest.mark.parametrize("command", ["image", "build"])
+@pytest.mark.parametrize(
+    "invalid", [
+        'validate = "invalid"\n',
+        "[build.validate]\nmax_layer_size_mb = 0\n",
+        "[build.validate]\nmax_layer_size_mb = 1e9999999999999999999999\n",
+        "[build.validate]\nunknown_setting = 1\n",
+    ],
+)
+def test_cli_threshold_does_not_hide_other_validation_errors(
+    tmp_path, monkeypatch, capsys, command, invalid,
+):
+    if command == "image":
+        _sized_image(tmp_path, 1)
+        config = tmp_path / "settings.toml"
+        config.write_text(f"[build]\n{invalid}")
+        args = ["validate", "image", "--output", str(tmp_path), "--config", str(config)]
+    else:
+        config, _ = _build_fixture(tmp_path, monkeypatch)
+        with config.open("a") as stream:
+            stream.write(invalid)
+        args = ["build", "--config", str(config), "--validate"]
+
+    assert _run(monkeypatch, [*args, "--max-image-size-mb", "100"]) == 2
+    assert "[build.validate]" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("name", "rule"), [
