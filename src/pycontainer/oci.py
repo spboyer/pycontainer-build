@@ -1,6 +1,7 @@
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import List, Dict, Optional
+from .config import validate_user
 from .healthcheck import docker_healthcheck, validate_healthcheck
 from .metadata import REFERENCE_ANNOTATION, merge_image_labels, validate_metadata
 
@@ -52,6 +53,7 @@ class OCIIndex:
 
 def build_config_json(architecture, os_name, env, working_dir, entrypoint, exposed_ports, labels=None, user=None, cmd=None, base_config=None, layer_diff_ids=None, stop_signal=None, volumes=None, generated_labels=None, healthcheck=None):
     """Build OCI config, optionally merging with base image config."""
+    validate_user(user)
     base_labels=base_config.get('config',{}).get('Labels') if base_config else None
     merged_labels=merge_image_labels(base_labels=base_labels, labels=labels, generated_labels=generated_labels)
     if base_config:

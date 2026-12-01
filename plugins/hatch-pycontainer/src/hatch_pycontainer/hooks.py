@@ -64,6 +64,7 @@ class ContainerBuildHook(BuildHookInterface):
             generate_sbom=sbom or False,
             env=env,
             labels=labels,
+            user=self.config.get("user"),
             verbose=verbose,
             dry_run=dry_run,
             use_cache=use_cache,

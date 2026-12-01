@@ -82,6 +82,7 @@ def test_hook_maps_build_and_push_options(monkeypatch, tmp_path):
         "no-cache": True,
         "env": {"APP_MODE": "test"},
         "labels": labels,
+        "user": "1000:staff",
     }
     build_data = {}
 
@@ -104,6 +105,7 @@ def test_hook_maps_build_and_push_options(monkeypatch, tmp_path):
     assert builder.config.use_cache is False
     assert builder.config.env == {"APP_MODE": "test"}
     assert builder.config.labels["custom.label"] == "kept"
+    assert builder.config.user == "1000:staff"
     assert builder.push_registry == "ghcr.io/example/sample-app:stable"
     assert labels == {"custom.label": "kept"}
     assert build_data["container_image"] == {

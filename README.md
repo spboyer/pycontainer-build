@@ -829,6 +829,9 @@ error handling, and custom-directory inspection.
 - `--stop-signal SIGNAL` — Image `StopSignal`, as a canonical Linux name such
   as `SIGTERM`, `SIGINT` or `SIGRTMIN+3`
 - `--volume PATH` — Declare an image volume (repeatable; absolute Linux path)
+- `--image-user USER[:GROUP]` — Image `User` (see [Process identity](#process-identity));
+  `--image-user ""` inherits the base value. `--user` remains an abbreviation
+  of the registry `--username` option
 - `--verbose` / `-v` — Detailed build progress
 - `--dry-run` — Preview build without creating artifacts
 - `--no-reproducible` — Disable deterministic builds
@@ -1048,6 +1051,43 @@ volumes = ["/data", "/var/cache/app"]
   container runtime decides how to back them. The stop signal is honored only by
   runtimes that read it, such as `docker stop`.
 - These are config fields, not OCI labels; `labels` are unaffected.
+
+#### Process identity
+
+`user` (`--image-user`) sets the OCI image config `User` field:
+
+```toml
+[build]
+user = "1000:1000"
+```
+
+- Accepted forms are the six OCI Linux forms: `user`, `uid`, `user:group`,
+  `uid:gid`, `uid:group` and `user:gid`. Empty components, more than one `:`,
+  surrounding whitespace and control or format characters are rejected before
+  any cache, pull or output side effect. Error messages describe the defect
+  without echoing the value.
+- When `user` is unset or `""`, the base image's `User` is inherited verbatim
+  (or omitted when the base has none). `--image-user` overrides the file value,
+  and `--image-user ""` clears it so the base value is inherited.
+- `--user` is still accepted as an abbreviation of the registry `--username`
+  option; use `--image-user` for the image identity.
+- Names are resolved by the container runtime inside the target image at run
+  time (for example from `/etc/passwd`); pycontainer does not check that they
+  exist. Specifying a group replaces the user's supplementary groups.
+- This is image metadata only: pycontainer does not change file ownership,
+  create users, enforce the identity or configure host/container UID or GID
+  mappings. OCI `uidMappings`/`gidMappings` remain out of scope (#162, #51).
+
+Opt-in runtime verification on Linux/WSL with Skopeo and a native
+`linux/amd64` Docker daemon:
+`PYTHONPATH=src timeout 600 python scripts/check_process_identity_runtime.py --evidence user-runtime.json`.
+This builds and starts all six forms plus unset/empty inheritance against the
+Debian Python base's `nobody`/`nogroup` accounts, checking actual process IDs
+without a `docker run --user` override. It is not part of default pytest or
+the release evidence gate; hermetic harness tests do not prove runtime behavior.
+Same-repository pull requests also run it on the native `linux/amd64` runner in
+`runtime-check.yml` and upload `process-identity-runtime-evidence`; `arm64` is
+not exercised.
 
 #### Health check (Docker metadata)
 
@@ -1393,6 +1433,15 @@ python -m pip install -e .
 ```
 
 ### Test a Build
+
+Repository CI keeps the Linux/Windows x Python 3.11/3.15 matrix and native
+amd64/arm64 runtime checks for code PRs and every main push. Documentation- or
+website-only PRs skip core jobs while retaining the separate website checks.
+Superseded same-PR/main tests runs are cancelled; manual and release-tag runs
+stay independent. An always-running CI gate checks selected job results, and
+main benchmarks skip documentation/website-only changes. See
+[current CI behavior](docs/TESTING.md#current-executable-checks) for exact paths,
+fork exceptions and runtime evidence requirements.
 
 ```bash
 # Create a test project

@@ -161,8 +161,17 @@ Linux/amd64 and Windows/amd64 with the same controlled database is required
 before merge; historical runs do not validate this revision.
 macOS/arm64 scanner hosts remain unvalidated.
 
-The pull-request workflow runs hermetic tests on Linux and Windows with Python
-3.11 and 3.15. The test-job timeout is 10 minutes on Linux and 20 minutes on
+Code pull requests and every main push run hermetic tests on Linux and Windows
+with Python 3.11 and 3.15. `scripts/ci_changes.py` skips core jobs only for PRs
+limited to `website/**`, root `README.md`/`AGENTS.md`, and `docs/**/*.md`;
+unknown paths and workflow changes run everything. The always-running `CI gate`
+requires selected checks to succeed, preserving non-gating cache portability
+and the fork-PR runtime exception. Main always runs full gates, even when a
+documentation push supersedes a code push. Same-PR and same-main-ref tests runs
+cancel older runs (including called runtime jobs); manual and release/tag runs
+remain independent. Main benchmarks skip documentation/website-only changes.
+The separate website workflow is unchanged. See `docs/TESTING.md`.
+The test-job timeout is 10 minutes on Linux and 20 minutes on
 Windows, including setup and pre-commit tests. Distribution smoke checks build
 and install wheel/sdist artifacts in isolated virtual environments.
 `python benchmarks/run_build_benchmarks.py`
@@ -189,7 +198,7 @@ These modes are not part of default pytest.
 
 `.github/workflows/runtime-check.yml` runs the full check natively on
 `linux/amd64` (`ubuntu-24.04`) and `linux/arm64` (`ubuntu-24.04-arm`) for
-same-repository PRs, pushes to main and release tags. Each target first runs
+selected same-repository code PRs, every main push and release tags. Each target first runs
 `tests/test_skopeo_tag_refs.py`, which requires Skopeo to select every
 configured tag through its `index.json` descriptor reference.
 `scripts/verify_runtime_evidence.py` then requires exactly one passing full

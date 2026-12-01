@@ -47,6 +47,7 @@ CLI_FLAGS = {
     "system_packages": "--system-package",
     "detect_system_packages": "--no-detect-system-packages",
     "build_args": "--build-arg",
+    "user": "--image-user",
 }
 
 NOT_PERFORMED = (
@@ -71,6 +72,7 @@ CONSTRUCTOR_GROUPS = (
     ("tag", "tags", "semver_tags", "latest_tag"),
     ("platform",),
     ("root_extras", "include_deps"),
+    ("user",),
     ("healthcheck",),
 )
 
