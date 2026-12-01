@@ -145,7 +145,7 @@ so `json.dumps(dataclasses.asdict(config))` needs no custom decimal encoder.
 Restore the JSON object's constructor fields into `BuildConfig` (omit fields
 whose dataclass `init` is false); threshold parsing preserves their exact value.
 This internal snapshot representation does not change the TOML contract:
-thresholds in TOML must be numbers, never quoted strings.
+unoverridden TOML thresholds must be numbers, never quoted strings.
 
 The `validate_image(..., thresholds=...)` API accepts `None` or a mapping with
 string keys naming the supported thresholds. Empty mappings and known keys with
