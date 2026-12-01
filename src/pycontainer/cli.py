@@ -186,6 +186,9 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
     b.add_argument("--requirements",dest="requirements_file",help="Requirements file for dependency layer (takes precedence over auto-detected lockfiles and venvs)")
     b.add_argument("--lockfile",help="poetry.lock, Pipfile.lock, pdm.lock or uv.lock to stage dependencies from")
     b.add_argument("--no-lockfile",dest="use_lockfile",action="store_false",default=None,help="Ignore auto-detected lockfiles")
+    extra_options=b.add_mutually_exclusive_group()
+    extra_options.add_argument("--extra",dest="root_extras",action="append",default=None,metavar="NAME",help="Stage a root project extra from uv.lock (repeatable; replaces [build].root_extras)")
+    extra_options.add_argument("--no-extras",dest="root_extras",action="store_const",const=[],help="Clear [build].root_extras")
     b.add_argument("--strip-type-stubs",action="store_true",default=None,help="Remove .pyi files and stub-only distributions (types-*, *-stubs) from the dependency layer")
     if not validation:
         b.add_argument("--verbose","-v",action="store_true",default=None,help="Verbose output with detailed logging")
@@ -223,6 +226,7 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
     b.add_argument("--scan-db-max-age-hours",type=int,help="Maximum database build age (default: 120 hours)")
     b.add_argument("--stop-signal",help="OCI StopSignal, e.g. SIGTERM or SIGRTMIN+3 (overrides the base image value)")
     b.add_argument("--volume",dest="volumes",action="append",help="Declare an absolute container path as an OCI volume (repeatable; merged with base volumes; metadata only, no mount is created)")
+    b.add_argument("--image-user",dest="user",metavar="USER[:GROUP]",help="OCI image User: user, uid, user:group, uid:gid, uid:group or user:gid; an empty value inherits the base image User (metadata only; names resolve in the target image at run time)")
 
 def main():
     _tolerate_unencodable_output()
@@ -437,6 +441,7 @@ def main():
         'requirements_file': args.requirements_file,
         'lockfile': args.lockfile,
         'use_lockfile': args.use_lockfile,
+        'root_extras': args.root_extras,
         'strip_type_stubs': args.strip_type_stubs,
         'verbose': args.verbose,
         'dry_run': getattr(args,"dry_run",None),
@@ -473,6 +478,7 @@ def main():
         'scan_db_dir': args.scan_db_dir,
         'scan_db_max_age_hours': args.scan_db_max_age_hours,
         'stop_signal': args.stop_signal,
+        'user': args.user,
         'volumes': args.volumes,
         'insecure_registries': args.insecure_registries,
         'registry_ca_file': args.registry_ca_file,

@@ -104,7 +104,7 @@ and `[tool.pycontainer]` is rejected instead of silently picking one.
 
 `ARG`/`ENV` substitution (`$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR:+alt}`)
 is applied to the instructions Docker expands at build time, including
-`STOPSIGNAL` and `VOLUME`; `--build-arg KEY=VALUE` overrides ARG defaults.
+`STOPSIGNAL`, `VOLUME` and `USER`; `--build-arg KEY=VALUE` overrides ARG defaults.
 Like Docker, `CMD`/`ENTRYPOINT` text is not substituted; the shell expands it
 when the container starts.
 
@@ -115,6 +115,13 @@ signals produce a warning and are skipped. `VOLUME` accepts JSON or
 space-separated paths; trailing slashes are removed and relative or unsafe
 paths produce a warning. Volumes are image metadata only: nothing is mounted
 at build time.
+
+`USER` must be one of the OCI Linux forms (`user`, `uid`, `user:group`,
+`uid:gid`, `uid:group`, `user:gid`). Unlike the warnings above, a `USER` value
+that references an undefined variable, expands to an empty value, or is
+malformed fails the import with the Dockerfile line number, and no output is
+written. Names are not resolved at import time; the runtime resolves them
+inside the image. No UID/GID mapping or file-ownership change is configured.
 
 ## Shell-form commands
 

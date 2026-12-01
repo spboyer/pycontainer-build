@@ -172,6 +172,40 @@ def validate_stop_signal(value: str) -> str:
     return value
 
 
+def _identity_defect(component: str, name: str) -> Optional[str]:
+    if not component:
+        return f"{name} is empty"
+    if component != component.strip():
+        return f"{name} has surrounding whitespace"
+    if any(unicodedata.category(ch).startswith("C") for ch in component):
+        return f"{name} contains a control or format character"
+    return None
+
+
+def validate_user(value: object) -> object:
+    """Validate an OCI Linux User value; None or "" inherits the base image's User.
+
+    Diagnostics describe the defect without echoing the value, which may come
+    from build arguments.
+    """
+    if value is None or value == "":
+        return value
+    if not isinstance(value, str):
+        raise ValueError("user must be a string such as app, 1000, app:staff or 1000:1001.")
+    user, colon, group = value.partition(":")
+    defect = _identity_defect(user, "the user component")
+    if defect is None and colon:
+        if ":" in group:
+            defect = "it contains more than one ':'"
+        else:
+            defect = _identity_defect(group, "the group component")
+    if defect is not None:
+        raise ValueError(
+            f"user must be user, uid, user:group, uid:gid, uid:group or user:gid; {defect}."
+        )
+    return value
+
+
 def validate_volume(path: str) -> str:
     """Return path if it is a normalized absolute container path, else raise ValueError."""
     if (
@@ -189,6 +223,21 @@ def validate_volume(path: str) -> str:
             f"characters; got {path!r}."
         )
     return path
+
+
+_EXTRA_NAME = re.compile(r"^([a-z0-9]|[a-z0-9][a-z0-9._-]*[a-z0-9])$", re.IGNORECASE)
+
+
+def validate_root_extra_names(extras) -> List[str]:
+    """Return sorted, deduplicated PEP 685 canonical extra names."""
+    if not isinstance(extras, list):
+        raise ValueError("root_extras must be a list of extra names.")
+    canonical = set()
+    for name in extras:
+        if not isinstance(name, str) or not _EXTRA_NAME.fullmatch(name):
+            raise ValueError(f"root_extras entry {name!r} is not a valid extra name.")
+        canonical.add(re.sub(r"[-_.]+", "-", name).lower())
+    return sorted(canonical)
 
 
 @dataclass
@@ -214,6 +263,7 @@ class BuildConfig:
     requirements_file: Optional[str] = None
     lockfile: Optional[str] = None
     use_lockfile: bool = True
+    root_extras: List[str] = field(default_factory=list)
     strip_type_stubs: bool = False
     verbose: bool = False
     dry_run: bool = False
@@ -325,6 +375,9 @@ class BuildConfig:
             raise ValueError("lockfile and requirements_file are mutually exclusive.")
         if self.lockfile and not self.use_lockfile:
             raise ValueError("lockfile cannot be combined with use_lockfile = false.")
+        self.root_extras = validate_root_extra_names(self.root_extras)
+        if self.root_extras and not self.include_deps:
+            raise ValueError("root_extras requires include_deps (--include-deps).")
         if self.tags or self.semver_tags or self.latest_tag:
             from .tags import resolve_tags
 
@@ -471,6 +524,7 @@ class BuildConfig:
                 name,
                 protect_reference=name != "labels",
             )
+        validate_user(self.user)
 
     def validate_healthcheck(self) -> None:
         """Validate and canonicalize health-check settings, including after mutation."""

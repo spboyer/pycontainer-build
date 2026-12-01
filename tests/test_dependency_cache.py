@@ -1168,7 +1168,8 @@ def test_relocated_context_keeps_the_key(tmp_path):
 
 
 def _lock_key(
-    url, text="fixture-dep==1.0 --hash=sha256:" + "a" * 64, lock_verifier="pip-vendored"
+    url, text="fixture-dep==1.0 --hash=sha256:" + "a" * 64, lock_verifier="pip-vendored",
+    lock_extras=(),
 ):
     return dependency_cache_key(
         **{**KEY_DEFAULTS, "source_kind": "lock"},
@@ -1178,7 +1179,20 @@ def _lock_key(
         lock_kind="uv",
         lock_roots=(),
         lock_verifier=lock_verifier,
+        lock_extras=lock_extras,
     ).layer
+
+
+def test_locked_cache_identity_includes_root_extras():
+    plain = _lock_key("https://pypi.org/simple")
+    assert _lock_key("https://pypi.org/simple", lock_extras=()) == plain
+    assert _lock_key("https://pypi.org/simple", lock_extras=("cli",)) != plain
+    assert _lock_key("https://pypi.org/simple", lock_extras=("cli", "web")) == _lock_key(
+        "https://pypi.org/simple", lock_extras=("web", "cli")
+    )
+    assert _lock_key("https://pypi.org/simple", lock_extras=("cli",)) != _lock_key(
+        "https://pypi.org/simple", lock_extras=("web",)
+    )
 
 
 @pytest.mark.parametrize("name", ["PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE"])

@@ -555,6 +555,10 @@ pycontainer build \
 - `--lockfile FILE` — Stage dependencies from `poetry.lock`, `Pipfile.lock`,
   `pdm.lock`, or `uv.lock` (`[build] lockfile`). `--no-lockfile`
   (`use-lockfile = false`) ignores auto-detected lockfiles.
+- `--extra NAME` — Also stage the project's `NAME` optional-dependency extra
+  from `uv.lock` (`[build] root-extras = ["NAME"]`). Repeat it to select
+  several extras; CLI values replace the TOML list, and `--no-extras` clears
+  it. Requires `--include-deps`. See [root extras](#uv-root-extras).
 - `--strip-type-stubs` — Opt in (`[build] strip-type-stubs = true`) to drop
   typing-only files from the dependency layer. Off by default; the default
   layer is unchanged. It deletes every staged `*.pyi` file and removes
@@ -626,8 +630,8 @@ without pulling the base image. Target markers (including uv marker
 freshness), Python compatibility and wheel availability are checked during
 the build, not the dry run.
 
-Only the default/main dependencies are staged; dev groups and project extras
-are not. Supported formats: Poetry lock-version 2.1+, Pipenv pipfile-spec 6,
+Only the default/main dependencies are staged by default; dev groups and
+project extras are not. Supported formats: Poetry lock-version 2.1+, Pipenv pipfile-spec 6,
 PDM lock_version 4 with `inherit_metadata` (Python-only targets), and uv lock
 version 1 for a single project. Git, path, URL, and editable packages, uv
 workspaces, sources, overrides and constraints, and PDM `find_links` fail with
@@ -651,6 +655,33 @@ entries. These checks also apply to inactive groups. Diagnostics never echo a
 URL. Static locks bypass the dependency-layer cache (see below). Only synthetic
 static locks have been tested; no real PDM-generated static fixture or
 container runtime evidence exists for this path yet.
+
+<a id="uv-root-extras"></a>
+**uv root extras**: `--extra NAME` (or `[build] root-extras`) adds the
+project's own `[project.optional-dependencies]` extras to a `uv.lock`
+selection. Names are canonicalized per PEP 685 (`Web_API` selects `web-api`),
+deduplicated and sorted. The selected extras' locked edges are followed for
+each target image, evaluating root and transitive markers (including
+`extra == ...` markers) for that target, and their manifest requirements are
+added to the post-install metadata verification roots. The dependency-cache
+key includes the selected extras; builds without extras keep their existing
+keys. The following fail explicitly instead of installing a broader or
+narrower set:
+
+- extras with Poetry, Pipenv or PDM locks, or with a requirements-file,
+  virtualenv or `requirements.txt` source (checked before the base image is
+  pulled, including in `--dry-run`);
+- an unknown extra (the error lists the declared extras), dynamic
+  `optional-dependencies`, or two declared extras that canonicalize to the
+  same name;
+- a stale lock, or a lock in which a selected extra's own root edges do not
+  lock a matching version (and the requested dependency extras) of each of
+  that extra's requirements for the target. A matching package reached only
+  through another dependency or another extra does not satisfy it.
+
+Extras of dependencies are taken from the lock as recorded. Dependency groups,
+`--all-extras`, build isolation ([#22](https://github.com/spboyer/pycontainer-build/issues/22))
+and native compilation are not part of this option.
 PDM and uv projects with dynamic dependencies are unsupported. Poetry dynamic
 dependencies must be declared in `tool.poetry.dependencies`.
 Poetry's Python and dependency ranges support PEP 440 constraints, exact
@@ -814,6 +845,9 @@ error handling, and custom-directory inspection.
 - `--stop-signal SIGNAL` — Image `StopSignal`, as a canonical Linux name such
   as `SIGTERM`, `SIGINT` or `SIGRTMIN+3`
 - `--volume PATH` — Declare an image volume (repeatable; absolute Linux path)
+- `--image-user USER[:GROUP]` — Image `User` (see [Process identity](#process-identity));
+  `--image-user ""` inherits the base value. `--user` remains an abbreviation
+  of the registry `--username` option
 - `--verbose` / `-v` — Detailed build progress
 - `--dry-run` — Preview build without creating artifacts
 - `--no-reproducible` — Disable deterministic builds
@@ -1033,6 +1067,43 @@ volumes = ["/data", "/var/cache/app"]
   container runtime decides how to back them. The stop signal is honored only by
   runtimes that read it, such as `docker stop`.
 - These are config fields, not OCI labels; `labels` are unaffected.
+
+#### Process identity
+
+`user` (`--image-user`) sets the OCI image config `User` field:
+
+```toml
+[build]
+user = "1000:1000"
+```
+
+- Accepted forms are the six OCI Linux forms: `user`, `uid`, `user:group`,
+  `uid:gid`, `uid:group` and `user:gid`. Empty components, more than one `:`,
+  surrounding whitespace and control or format characters are rejected before
+  any cache, pull or output side effect. Error messages describe the defect
+  without echoing the value.
+- When `user` is unset or `""`, the base image's `User` is inherited verbatim
+  (or omitted when the base has none). `--image-user` overrides the file value,
+  and `--image-user ""` clears it so the base value is inherited.
+- `--user` is still accepted as an abbreviation of the registry `--username`
+  option; use `--image-user` for the image identity.
+- Names are resolved by the container runtime inside the target image at run
+  time (for example from `/etc/passwd`); pycontainer does not check that they
+  exist. Specifying a group replaces the user's supplementary groups.
+- This is image metadata only: pycontainer does not change file ownership,
+  create users, enforce the identity or configure host/container UID or GID
+  mappings. OCI `uidMappings`/`gidMappings` remain out of scope (#162, #51).
+
+Opt-in runtime verification on Linux/WSL with Skopeo and a native
+`linux/amd64` Docker daemon:
+`PYTHONPATH=src timeout 600 python scripts/check_process_identity_runtime.py --evidence user-runtime.json`.
+This builds and starts all six forms plus unset/empty inheritance against the
+Debian Python base's `nobody`/`nogroup` accounts, checking actual process IDs
+without a `docker run --user` override. It is not part of default pytest or
+the release evidence gate; hermetic harness tests do not prove runtime behavior.
+Same-repository pull requests also run it on the native `linux/amd64` runner in
+`runtime-check.yml` and upload `process-identity-runtime-evidence`; `arm64` is
+not exercised.
 
 #### Health check (Docker metadata)
 
