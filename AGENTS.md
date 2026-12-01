@@ -32,6 +32,9 @@ daemon without discussing the trade-off first.
   digest shared with a retained tag, and never retry `DELETE`. Tests use the
   in-process fake registry in `tests/test_registry_cleanup.py`, never a real one.
 - `sbom.py`: Python package inventory and SPDX/CycloneDX generation.
+- `artifact.py`: non-runnable OCI 1.1 artifacts (empty config, one typed
+  payload, optional subject), layout/registry round trips and referrers
+  discovery; see `docs/oci-artifacts.md`.
 - `squash.py`, `layer_analysis.py`: opt-in builder-layer squashing with OCI
   whiteout/opaque semantics, and the `layer-analysis.json` report.
 - `scanning.py`: opt-in, fail-closed Grype gate and JSON/SARIF reports.
@@ -156,6 +159,7 @@ dependencies. The excluded tests are:
 - `tests/test_oci_layout.py::test_tag_extraction`
 - `tests/test_signing_integration.py::test_real_provider_signs_and_independently_verifies` (eight provider/platform combinations)
 - `tests/test_signing_integration.py::test_real_provider_wrong_trust_fails_before_tags` (four Cosign mode/platform combinations)
+- `tests/test_artifact_integration.py::test_real_registry_artifact_round_trip_and_referrers` (set `PYCONTAINER_ARTIFACT_TEST_REPOSITORY`; optional ORAS check)
 
 The opt-in `keyless-signing` dispatch job in `.github/workflows/tests.yml` runs
 the Cosign keyless subset with the workflow's GitHub OIDC identity; it is gated

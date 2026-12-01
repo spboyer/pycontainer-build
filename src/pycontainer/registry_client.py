@@ -36,6 +36,7 @@ RETRY_BACKOFF_SECONDS = 0.25
 TRANSFER_CHUNK_SIZE = 1024 * 1024
 MAX_ERROR_BODY_BYTES = 4096
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+MAX_ARTIFACT_CONTROL_RESPONSE_BYTES = 64 * 1024
 RETRYABLE_STATUSES = {408, 429, 500, 502, 503, 504}
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 MANIFEST_ACCEPT = (
@@ -1166,10 +1167,32 @@ class RegistryClient:
             return False
         raise self._error("Registry blob HEAD", url, status, body, headers)
 
-    def initiate_blob_upload(self, blob_size: Optional[int] = None) -> str:
+    def blob_descriptor_matches(self, digest: str, size: int) -> bool:
+        """HEAD a blob; False if absent, True if its size and digest match."""
+        url = f"{self.base_url}/{self.repository}/blobs/{digest}"
+        status, body, headers = self._make_request("HEAD", url)
+        if status == 404:
+            return False
+        if status != 200:
+            raise self._error("Registry blob HEAD", url, status, body, headers)
+        normalized = {name.lower(): value for name, value in headers.items()}
+        length = (normalized.get("content-length") or "").strip()
+        reported = (normalized.get("docker-content-digest") or "").strip()
+        if length != str(size) or (reported and reported != digest):
+            raise BlobIntegrityError(
+                f"Registry blob {digest} reported Content-Length {length or '(missing)'} "
+                f"and digest {reported or '(missing)'}, expected size {size}."
+            )
+        return True
+
+    def initiate_blob_upload(
+        self, blob_size: Optional[int] = None, *, max_response_bytes: Optional[int] = None
+    ) -> str:
         """Initiate blob upload and return its absolute upload URL."""
         url = f"{self.base_url}/{self.repository}/blobs/uploads/"
-        status, body, headers = self._make_request("POST", url, data=b"")
+        status, body, headers = self._make_request(
+            "POST", url, data=b"", max_response_bytes=max_response_bytes
+        )
         if status not in (200, 202):
             raise self._error(
                 "Blob upload initiation", url, status, body, headers, blob_size=blob_size
@@ -1181,7 +1204,9 @@ class RegistryClient:
             )
         return _join_url(url, location, self.insecure)
 
-    def upload_blob_monolithic(self, digest: str, blob_path: Path) -> bool:
+    def upload_blob_monolithic(
+        self, digest: str, blob_path: Path, *, max_response_bytes: Optional[int] = None
+    ) -> bool:
         """Upload a content-addressed file without loading it into memory."""
         if blob_path.is_symlink() or not blob_path.is_file():
             raise FileNotFoundError(f"Registry blob is not a regular file: {blob_path}")
@@ -1192,7 +1217,10 @@ class RegistryClient:
             )
 
         try:
-            upload_url = self.initiate_blob_upload()
+            if max_response_bytes is None:
+                upload_url = self.initiate_blob_upload()
+            else:
+                upload_url = self.initiate_blob_upload(max_response_bytes=max_response_bytes)
         except RegistryQuotaError as error:
             if error.blob_size is not None:
                 raise
@@ -1206,7 +1234,8 @@ class RegistryClient:
         }
         with blob_path.open("rb") as source:
             status, body, response_headers = self._make_request(
-                "PUT", final_url, data=source, headers=headers
+                "PUT", final_url, data=source, headers=headers,
+                max_response_bytes=max_response_bytes,
             )
         if status not in (201, 202):
             raise self._error(
@@ -1238,6 +1267,78 @@ class RegistryClient:
                 blob_size=len(manifest_data),
             )
         return True
+
+    def put_manifest(
+        self, reference: str, manifest_data: bytes, media_type: str
+    ) -> Dict[str, str]:
+        """PUT a manifest and return the registry response headers."""
+        url = f"{self.base_url}/{self.repository}/manifests/{reference}"
+        headers = {"Content-Type": media_type}
+        status, body, response_headers = self._make_request(
+            "PUT", url, data=manifest_data, headers=headers,
+            max_response_bytes=MAX_ARTIFACT_CONTROL_RESPONSE_BYTES,
+        )
+        if status not in (200, 201):
+            raise self._error(
+                "Manifest push",
+                url,
+                status,
+                body,
+                response_headers,
+                blob_size=len(manifest_data),
+            )
+        return response_headers
+
+    def fetch_manifest_bytes(
+        self,
+        reference: str,
+        accept: str,
+        max_size: int,
+        expected_digest: Optional[str] = None,
+    ) -> Tuple[bytes, str, str]:
+        """GET exact manifest bytes with a size bound, returning digest and Content-Type."""
+        if expected_digest is not None:
+            digest_filename(expected_digest)
+        url = f"{self.base_url}/{self.repository}/manifests/{reference}"
+        status, body, response_headers = self._make_request(
+            "GET", url, headers={"Accept": accept}, max_response_bytes=max_size
+        )
+        if status != 200:
+            raise self._error("Manifest pull", url, status, body, response_headers)
+        normalized = {name.lower(): value for name, value in response_headers.items()}
+        content_length = normalized.get("content-length")
+        if content_length is not None and content_length.strip() != str(len(body)):
+            raise BlobIntegrityError(
+                f"Manifest Content-Length {content_length!r} does not match "
+                f"{len(body)} received bytes."
+            )
+        body_digest = f"sha256:{hashlib.sha256(body).hexdigest()}"
+        reported = normalized.get("docker-content-digest")
+        if reported and reported != body_digest:
+            raise BlobIntegrityError(
+                f"Registry reported manifest digest {reported}, but its body hashes "
+                f"to {body_digest}."
+            )
+        if expected_digest is not None and body_digest != expected_digest:
+            raise BlobIntegrityError(
+                f"Downloaded manifest hashes to {body_digest}, expected {expected_digest}."
+            )
+        content_type = (normalized.get("content-type") or "").split(";", 1)[0].strip().lower()
+        return body, body_digest, content_type
+
+    def get_referrers(
+        self, url: str, max_size: int
+    ) -> Tuple[int, bytes, Dict[str, str]]:
+        """GET one referrers page; the URL must belong to this registry."""
+        if not self._is_registry_url(url):
+            raise RegistryRequestError(
+                "Referrers pagination must stay on the configured registry."
+            )
+        return self._make_request(
+            "GET", url,
+            headers={"Accept": "application/vnd.oci.image.index.v1+json"},
+            max_response_bytes=max_size,
+        )
 
     def push_index(self, reference: str, index_data: bytes) -> bool:
         """Push OCI index."""

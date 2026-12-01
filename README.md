@@ -227,6 +227,9 @@ offline preparation, error behavior and the opt-in acceptance test.
 - ✅ **Registry push support** — Push to GHCR, ACR, Docker Hub via Registry v2 API
 - **Experimental image signing** — Opt-in Cosign or Notation signing of a
   registry-published digest; see [signing prerequisites and status](docs/image-signing.md)
+- **Experimental generic OCI artifacts** — Python API for non-runnable OCI 1.1
+  artifacts with an optional subject and referrers discovery; see
+  [the artifact contract](docs/oci-artifacts.md)
 - ✅ **Blob existence checks** — Skip uploading layers that already exist
 - ✅ **Progress reporting** — Visual feedback during push operations
 - ✅ **Registry cleanup** — `registry delete` by digest with confirmation and

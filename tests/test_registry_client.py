@@ -20,6 +20,7 @@ import pytest
 from pycontainer import registry_client as registry_module
 from pycontainer.blob_store import BlobIntegrityError
 from pycontainer.registry_client import (
+    MAX_ARTIFACT_CONTROL_RESPONSE_BYTES,
     MAX_REQUEST_RETRIES,
     TRANSFER_CHUNK_SIZE,
     RegistryAuthenticationError,
@@ -242,6 +243,97 @@ def test_pull_manifest_verifies_digest_and_size(monkeypatch):
 
     with pytest.raises(BlobIntegrityError, match="hashes"):
         client.pull_manifest("sha256:" + "b" * 64, expected_digest="sha256:" + "b" * 64)
+
+
+def test_pull_manifest_bounds_read_to_expected_size(monkeypatch):
+    client = RegistryClient("registry.example", "team/app")
+    response = _Response(b"{}" + b" " * 4096)
+    monkeypatch.setattr(client._opener, "open", lambda request, timeout: response)
+    with pytest.raises(RegistryRequestError, match="exceeds 2 bytes"):
+        client.pull_manifest("sha256:" + "a" * 64, expected_size=2)
+    assert response.read_sizes == [3]
+
+
+@pytest.mark.parametrize("operation", ["image", "artifact", "referrers"])
+def test_manifest_bound_survives_bearer_auth_retry(monkeypatch, operation):
+    client = RegistryClient("registry.example", "team/app")
+    response = _Response(b"{}extra")
+
+    def handler(request, _count):
+        if not request.full_url.startswith(client.base_url):
+            return _Response(b'{"token": "synthetic-token"}')
+        if not request.get_header("Authorization"):
+            raise _http_error(
+                request.full_url,
+                401,
+                {"Www-Authenticate": 'Bearer realm="https://auth.example/token"'},
+            )
+        return response
+
+    _patch_urlopen(monkeypatch, handler)
+    with pytest.raises(RegistryRequestError, match="exceeds 2 bytes"):
+        if operation == "image":
+            client.pull_manifest("latest", expected_size=2)
+        elif operation == "artifact":
+            client.fetch_manifest_bytes("latest", "application/test", 2)
+        else:
+            client.get_referrers(f"{client.base_url}/team/app/referrers/sha256:abc", 2)
+    assert response.read_sizes == [3]
+
+
+def test_artifact_put_bound_does_not_change_image_push(monkeypatch):
+    client = RegistryClient("registry.example", "team/app")
+    responses = []
+
+    def open_request(request, timeout):
+        response = _Response(b" " * (MAX_ARTIFACT_CONTROL_RESPONSE_BYTES + 1), status=201)
+        responses.append(response)
+        return response
+
+    monkeypatch.setattr(client._opener, "open", open_request)
+
+    assert client.push_manifest("latest", b"{}")
+    assert responses[0].read_sizes == [-1]
+    with pytest.raises(RegistryRequestError, match="exceeds"):
+        client.put_manifest("artifact", b"{}", "application/test")
+    assert responses[1].read_sizes == [MAX_ARTIFACT_CONTROL_RESPONSE_BYTES + 1]
+
+
+def test_image_blob_upload_accepts_large_control_responses(tmp_path, monkeypatch):
+    client = RegistryClient("registry.example", "team/app")
+    blob = tmp_path / "blob"
+    blob.write_bytes(b"image layer")
+
+    def open_request(request, timeout):
+        if request.get_method() == "POST":
+            return _Response(
+                b" " * (MAX_ARTIFACT_CONTROL_RESPONSE_BYTES + 1),
+                status=202, headers={"Location": "/v2/team/app/blobs/uploads/test"},
+            )
+        return _Response(b" " * (MAX_ARTIFACT_CONTROL_RESPONSE_BYTES + 1), status=201)
+
+    monkeypatch.setattr(client._opener, "open", open_request)
+    assert client.push_blob(f"sha256:{hashlib.sha256(blob.read_bytes()).hexdigest()}", blob, check_exists=False)
+
+
+@pytest.mark.parametrize("operation", ["blob", "manifest_get", "manifest_put"])
+def test_artifact_registry_errors_preserve_rate_limit_and_redaction(monkeypatch, operation):
+    client = RegistryClient("registry.example", "team/app", auth_token="synthetic-secret")
+    monkeypatch.setattr(
+        client, "_make_request",
+        lambda *args, **kwargs: (
+            429, b"Bearer synthetic-secret", {"Retry-After": "30"}
+        ),
+    )
+    with pytest.raises(RegistryRateLimitError) as error:
+        if operation == "blob":
+            client.blob_descriptor_matches("sha256:" + "a" * 64, 2)
+        elif operation == "manifest_get":
+            client.fetch_manifest_bytes("latest", "application/test", 4096)
+        else:
+            client.put_manifest("latest", b"{}", "application/test")
+    assert error.value.retry_after_seconds == 30
+    assert "synthetic-secret" not in str(error.value)
 
 
 @pytest.mark.parametrize("mismatch", [None, "digest", "size", "media_type", "missing"])
@@ -998,10 +1090,12 @@ def test_blob_response_redirect_never_forwards_auth(monkeypatch, insecure):
     host = "127.0.0.1:5000" if insecure else "registry.example"
     client = RegistryClient(host, "team/app", auth_token="secret", insecure=insecure)
     scheme = "http" if insecure else "https"
+    initial = []
     redirected = []
 
     class Opener:
         def open(self, request, timeout):
+            initial.append(request)
             return _Response(status=307, headers={"Location": f"{scheme}://storage.example/blob"})
 
     client._blob_opener = Opener()
@@ -1010,6 +1104,7 @@ def test_blob_response_redirect_never_forwards_auth(monkeypatch, insecure):
         lambda request, timeout: redirected.append(request) or _Response(),
     )
     client._open_blob_response(f"{scheme}://{host}/v2/team/app/blobs/sha256:abc")
+    assert initial[0].get_header("Authorization") == "Bearer secret"
     assert len(redirected) == 1
     for header in ("Authorization", "Proxy-Authorization", "Cookie"):
         assert redirected[0].get_header(header) is None
