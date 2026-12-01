@@ -21,6 +21,9 @@ daemon without discussing the trade-off first.
 - `project.py`, `framework.py`, `fs_utils.py`: discovery and file selection.
 - `builder.py`: base pull, dependency/app tar layers, layout assembly, push.
 - `oci.py`: image configuration, descriptors, manifest and index serialization.
+- `healthcheck.py`: optional Docker `Healthcheck` metadata (`exec`/`none`);
+  replaces the base object wholesale, never interpolated; opt-in runtime check
+  `scripts/check_healthcheck_runtime.py`, see `docs/health-checks.md`.
 - `cache.py`: optional local application- and dependency-layer cache.
 - `dependency_cache.py`: dependency-layer cache key, eligibility and inventory.
 - `auth.py`, `registry_client.py`: credential providers and Registry v2 I/O.
