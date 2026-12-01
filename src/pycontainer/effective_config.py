@@ -38,6 +38,7 @@ CLI_FLAGS = {
     "cache_dir": "--cache-dir",
     "include_deps": "--include-deps",
     "requirements_file": "--requirements",
+    "root_extras": "--extra",
     "verbose": "--verbose",
     "dry_run": "--dry-run",
     "platform": "--platform",
@@ -46,6 +47,7 @@ CLI_FLAGS = {
     "system_packages": "--system-package",
     "detect_system_packages": "--no-detect-system-packages",
     "build_args": "--build-arg",
+    "user": "--image-user",
 }
 
 NOT_PERFORMED = (
@@ -69,6 +71,9 @@ CONSTRUCTOR_GROUPS = (
     ("generate_sbom",),
     ("tag", "tags", "semver_tags", "latest_tag"),
     ("platform",),
+    ("root_extras", "include_deps"),
+    ("user",),
+    ("healthcheck",),
 )
 
 
@@ -196,7 +201,9 @@ def resolve_settings(
     try:
         cfg = BuildConfig(**merged)
     except ValueError as exc:
-        errors = _constructor_errors(expanded, origin) or [str(exc)]
+        errors = _constructor_errors(expanded, origin)
+        if not any(error.endswith(str(exc)) for error in errors):
+            errors.append(str(exc))
         for field in ("include_paths", "exclude_paths"):
             for value in expanded.get(field) or []:
                 try:

@@ -83,6 +83,30 @@ def normalize_platforms(value: str) -> List[str]:
     return platforms
 
 
+UNSUPPORTED_IMAGE_OS = ("windows",)
+
+
+def validate_image_build_platforms(value) -> None:
+    """Reject image build targets whose OS this builder cannot produce.
+
+    Only build entry points apply this policy; generic platform parsing and
+    offline inspection of existing layouts stay unchanged.
+    """
+    if not isinstance(value, str):
+        return
+    unsupported = [
+        entry.strip()
+        for entry in value.split(",")
+        if entry.strip().split("/", 1)[0].lower() in UNSUPPORTED_IMAGE_OS
+    ]
+    if unsupported:
+        raise ValueError(
+            "Windows image build targets are not supported: "
+            f"{', '.join(unsupported)}. pycontainer-build produces Linux images "
+            "only; choose a linux/<arch> platform."
+        )
+
+
 def validate_insecure_registries(registries: List[str]) -> List[str]:
     """Normalize per-host plain-HTTP registry opt-ins (``host[:port]``)."""
     if not isinstance(registries, list):
@@ -148,6 +172,40 @@ def validate_stop_signal(value: str) -> str:
     return value
 
 
+def _identity_defect(component: str, name: str) -> Optional[str]:
+    if not component:
+        return f"{name} is empty"
+    if component != component.strip():
+        return f"{name} has surrounding whitespace"
+    if any(unicodedata.category(ch).startswith("C") for ch in component):
+        return f"{name} contains a control or format character"
+    return None
+
+
+def validate_user(value: object) -> object:
+    """Validate an OCI Linux User value; None or "" inherits the base image's User.
+
+    Diagnostics describe the defect without echoing the value, which may come
+    from build arguments.
+    """
+    if value is None or value == "":
+        return value
+    if not isinstance(value, str):
+        raise ValueError("user must be a string such as app, 1000, app:staff or 1000:1001.")
+    user, colon, group = value.partition(":")
+    defect = _identity_defect(user, "the user component")
+    if defect is None and colon:
+        if ":" in group:
+            defect = "it contains more than one ':'"
+        else:
+            defect = _identity_defect(group, "the group component")
+    if defect is not None:
+        raise ValueError(
+            f"user must be user, uid, user:group, uid:gid, uid:group or user:gid; {defect}."
+        )
+    return value
+
+
 def validate_volume(path: str) -> str:
     """Return path if it is a normalized absolute container path, else raise ValueError."""
     if (
@@ -165,6 +223,21 @@ def validate_volume(path: str) -> str:
             f"characters; got {path!r}."
         )
     return path
+
+
+_EXTRA_NAME = re.compile(r"^([a-z0-9]|[a-z0-9][a-z0-9._-]*[a-z0-9])$", re.IGNORECASE)
+
+
+def validate_root_extra_names(extras) -> List[str]:
+    """Return sorted, deduplicated PEP 685 canonical extra names."""
+    if not isinstance(extras, list):
+        raise ValueError("root_extras must be a list of extra names.")
+    canonical = set()
+    for name in extras:
+        if not isinstance(name, str) or not _EXTRA_NAME.fullmatch(name):
+            raise ValueError(f"root_extras entry {name!r} is not a valid extra name.")
+        canonical.add(re.sub(r"[-_.]+", "-", name).lower())
+    return sorted(canonical)
 
 
 @dataclass
@@ -190,6 +263,7 @@ class BuildConfig:
     requirements_file: Optional[str] = None
     lockfile: Optional[str] = None
     use_lockfile: bool = True
+    root_extras: List[str] = field(default_factory=list)
     strip_type_stubs: bool = False
     verbose: bool = False
     dry_run: bool = False
@@ -223,6 +297,7 @@ class BuildConfig:
     security: Optional[dict] = None
     stop_signal: Optional[str] = None
     volumes: List[str] = field(default_factory=list)
+    healthcheck: Optional[dict] = None
     release_notes_file: Optional[str] = None
     release_notes_label: str = DEFAULT_RELEASE_NOTES_LABEL
     build_args: Optional[Dict[str, BuildArgument]] = field(default=None, repr=False)
@@ -282,6 +357,7 @@ class BuildConfig:
         if not isinstance(self.volumes, list):
             raise ValueError("volumes must be a list of absolute container paths.")
         self.volumes = list(dict.fromkeys(validate_volume(p) for p in self.volumes))
+        self.validate_healthcheck()
         if not isinstance(self.generate_sbom, (bool, str)):
             raise ValueError(
                 "generate_sbom must be a boolean or one of: spdx, cyclonedx"
@@ -294,11 +370,15 @@ class BuildConfig:
             raise ValueError("lockfile and requirements_file are mutually exclusive.")
         if self.lockfile and not self.use_lockfile:
             raise ValueError("lockfile cannot be combined with use_lockfile = false.")
+        self.root_extras = validate_root_extra_names(self.root_extras)
+        if self.root_extras and not self.include_deps:
+            raise ValueError("root_extras requires include_deps (--include-deps).")
         if self.tags or self.semver_tags or self.latest_tag:
             from .tags import resolve_tags
 
             resolve_tags(self.tag, self.tags, self.semver_tags, self.latest_tag)
         platforms = normalize_platforms(self.platform)
+        self.validate_build_platforms()
         if len(platforms) > 1:
             unsupported = [p for p in platforms if p not in MULTI_PLATFORM_TARGETS]
             if unsupported:
@@ -314,6 +394,13 @@ class BuildConfig:
                 )
             if self.scan:
                 raise ValueError(MULTI_PLATFORM_SCAN_ERROR)
+
+    def validate_build_platforms(self) -> None:
+        """Revalidate the image build targets, including after direct mutation."""
+        try:
+            validate_image_build_platforms(self.platform)
+        except ValueError as exc:
+            raise ValueError(self.redact(str(exc))) from None
 
     def target_platforms(self) -> List[str]:
         """Return the normalized, de-duplicated target platforms in request order."""
@@ -345,6 +432,13 @@ class BuildConfig:
                 name,
                 protect_reference=name != "labels",
             )
+        validate_user(self.user)
+
+    def validate_healthcheck(self) -> None:
+        """Validate and canonicalize health-check settings, including after mutation."""
+        from .healthcheck import validate_healthcheck
+
+        self.healthcheck = validate_healthcheck(self.healthcheck)
 
     def all_tags(self) -> List[str]:
         """Return every full image reference this build is tagged with."""

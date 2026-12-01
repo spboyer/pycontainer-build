@@ -95,7 +95,9 @@ Build an OCI container image from your Poetry project.
 - `--verbose, -v` - Verbose output
 - `--dry-run` - Show what would be built without building
 - `--no-cache` - Disable layer caching
-
+- `--image-user USER[:GROUP]` - Image `User` (overrides `[tool.pycontainer]`
+  `user`; an empty value inherits the base image's user). Metadata only: no
+  UID/GID mapping or ownership change
 **Examples:**
 
 ```bash
@@ -335,7 +337,7 @@ MIT License - See LICENSE file for details
 
 ## Contributing
 
-Contributions welcome! Please see [CONTRIBUTING.md](../../CONTRIBUTING.md) for guidelines.
+Contributions welcome! Please see [contributor guidance](../../AGENTS.md) for guidelines.
 
 ## Related Projects
 
