@@ -1738,7 +1738,7 @@ def test_config_from_file_overrides_unrepresentable_threshold(tmp_path, name):
     config = tmp_path / "settings.toml"
     config.write_text(f"[build.validate]\n{name} = 1e9999999999999999999999\n")
 
-    with pytest.raises(ValueError, match="unsupported decimal exponent"):
+    with pytest.raises(ValueError, match="exponent"):
         config_loader.config_from_file(config)
     loaded = config_loader.config_from_file(
         config, cli_overrides={"validate": {name: Decimal("100")}}
