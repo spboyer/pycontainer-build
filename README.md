@@ -775,7 +775,9 @@ error handling, and custom-directory inspection.
 - `--sbom [FORMAT]` — Generate an SBOM (defaults to `spdx`; accepts `spdx` or `cyclonedx`)
 - `--platform PLATFORM` — Target platform (`os/architecture[/variant]`, e.g.,
   `linux/arm64` or `linux/arm/v7`), or a comma-separated subset of
-  `linux/amd64,linux/arm64,linux/arm/v7` to build an OCI image index
+  `linux/amd64,linux/arm64,linux/arm/v7` to build an OCI image index.
+  Windows targets (any `windows/...` case or architecture) are rejected; see
+  [Current Limitations](README.md#-current-limitations)
 - `--stop-signal SIGNAL` — Image `StopSignal`, as a canonical Linux name such
   as `SIGTERM`, `SIGINT` or `SIGRTMIN+3`
 - `--volume PATH` — Declare an image volume (repeatable; absolute Linux path)
@@ -1232,6 +1234,15 @@ Known limitations and future enhancements:
 - **System packages** — Verification is advisory; installing apt/apk packages
   is not available. See [system packages](docs/system-packages.md).
 - **Registry access** — HTTPS by default; plain HTTP requires per-host opt-in. Docker `credsStore`/`credHelpers` are not read
+- **Windows images** — Not supported. Any build target whose OS is `windows`
+  (any case or architecture, alone or in a multi-platform list, from CLI,
+  TOML, build arguments, dev-loop commands or a mutated `BuildConfig`) fails
+  with `Windows image build targets are not supported` before cache, history,
+  base pulls, output writes or push. Linux images can still be built on
+  Windows hosts, and `pycontainer validate image` still inspects existing
+  Windows layouts. See [#247](https://github.com/spboyer/pycontainer-build/issues/247),
+  [#145](https://github.com/spboyer/pycontainer-build/issues/145) and
+  [#47](https://github.com/spboyer/pycontainer-build/issues/47).
 
 Multi-platform base images select an exact OS/architecture/variant match.
 If the platform omits a variant, the image must have one unambiguous match;
