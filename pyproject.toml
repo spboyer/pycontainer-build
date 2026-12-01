@@ -46,6 +46,7 @@ markers = [
 
 [project.scripts]
 pycontainer = "pycontainer.cli:main"
+pycontainer-build = "pycontainer.cli:main"
 
 [build-system]
 requires = ["setuptools==84.2.1"]
