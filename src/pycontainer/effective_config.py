@@ -144,7 +144,9 @@ def resolve_build_config(
     """
     table, file_config = None, {}
     if config_path is not None:
-        table, file_config = load_explicit_file_config(config_path)
+        table, file_config = load_explicit_file_config(
+            config_path, threshold_overrides=overrides.get("validate")
+        )
     cfg = resolve_settings(
         file_config, overrides, table, build_arg_overrides=build_arg_overrides,
         detect_base_image=config_path is None,

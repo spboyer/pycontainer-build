@@ -3,7 +3,8 @@ import re
 import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Union
+from decimal import Decimal
+from typing import Any, Dict, List, Optional, Union
 from urllib.parse import unquote, urlsplit
 from .build_args import BuildArgument, EXPANDABLE_FIELDS, expand_field, redact_values, resolve_arguments
 
@@ -286,7 +287,7 @@ class BuildConfig:
     sign_verify_key: Optional[str] = None
     sign_certificate_identity: Optional[str] = None
     sign_certificate_oidc_issuer: Optional[str] = None
-    validate: Dict[str, List[str]] = field(default_factory=dict)
+    validate: Dict[str, Any] = field(default_factory=dict)
     squash: bool = False
     analyze_layers: bool = False
     manifest_annotations: Optional[Dict[str, str]] = None
@@ -315,6 +316,13 @@ class BuildConfig:
     _resolved_build_args: Dict[str, str] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
+        from .image_validation import SIZE_THRESHOLDS
+
+        if isinstance(self.validate, dict):
+            self.validate = {
+                name: str(value) if name in SIZE_THRESHOLDS and isinstance(value, Decimal) else value
+                for name, value in self.validate.items()
+            }
         if self.build_args is not None:
             self._resolved_build_args = resolve_arguments(self.build_args)
             for name in EXPANDABLE_FIELDS:
