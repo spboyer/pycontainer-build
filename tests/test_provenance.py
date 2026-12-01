@@ -132,7 +132,7 @@ def test_missing_evidence_fails_closed_before_layout_references(tmp_path, monkey
 def test_installer_without_wheel_evidence_is_incomplete(tmp_path, monkeypatch):
     context = _context(tmp_path)
     monkeypatch.setattr(ImageBuilder, "_pull_base_image", _observed_base)
-    monkeypatch.setattr(builder_module, "install_requirements", lambda *args, **kwargs: None)
+    monkeypatch.setattr(builder_module, "install_requirements", lambda *args, **kwargs: [])
     builder = ImageBuilder(_config(tmp_path, context, include_deps=True))
 
     builder.build()
@@ -155,7 +155,9 @@ def test_wheel_evidence_uses_verified_base_tag_for_target_selection(tmp_path, mo
         return layers, config
 
     monkeypatch.setattr(ImageBuilder, "_pull_base_image", pull_base)
-    builder = ImageBuilder(_config(tmp_path, context, include_deps=True))
+    builder = ImageBuilder(_config(
+        tmp_path, context, include_deps=True, base_image="python:3.11-slim-bookworm",
+    ))
     if not verified:
         with pytest.raises(ValueError, match="unverified"):
             builder.build()
@@ -181,9 +183,10 @@ def test_wheel_evidence_resolves_target_markers(tmp_path, arch, expected):
     requirements.write_text("--no-index\n--find-links ./wheelhouse\nmarker-root\n")
     evidence = tmp_path / "evidence"
     evidence.mkdir()
-    wheels = install_requirements(
+    wheels = []
+    install_requirements(
         requirements, tmp_path / "site", context, "linux", arch, "3.11",
-        "python:3.11-slim", BASE_CONFIG, evidence_dir=evidence,
+        "python:3.11-slim", BASE_CONFIG, evidence_dir=evidence, wheel_evidence=wheels,
     )
     assert {wheel["name"] for wheel in wheels} == {"marker-root", expected}
     for wheel in wheels:
@@ -204,7 +207,7 @@ def test_wheel_evidence_rejects_unknown_target_markers(tmp_path):
     with pytest.raises(ValueError, match="platform_release"):
         install_requirements(
             requirements, tmp_path / "site", context, "linux", "arm64", "3.11",
-            "python:3.11-slim", BASE_CONFIG, evidence_dir=evidence,
+            "python:3.11-slim", BASE_CONFIG, evidence_dir=evidence, wheel_evidence=[],
         )
 
 
@@ -213,9 +216,10 @@ def test_evidence_mode_rejects_tampered_installs_and_non_wheel_downloads(tmp_pat
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     site = tmp_path / "stage" / "site-packages"
-    wheels = install_requirements(
+    wheels = []
+    install_requirements(
         context / "requirements.txt", site, context, "linux", "amd64", "3.11",
-        "python:3.11-slim", BASE_CONFIG, evidence_dir=evidence,
+        "python:3.11-slim", BASE_CONFIG, evidence_dir=evidence, wheel_evidence=wheels,
     )
     assert [wheel["filename"] for wheel in wheels] == ["fixture_dep-1.0-py3-none-any.whl"]
 
@@ -757,10 +761,10 @@ def test_devloop_cli_accepts_configured_attestation_on_implicit_push(tmp_path, m
             pushed.append(kwargs["registry_url"])
             return kwargs["registry_url"]
 
-    def config_from_file(path, overrides):
-        return BuildConfig(**{**COSIGN_KEY, **overrides})
+    def resolve_build_config(path, overrides, build_args=None):
+        return BuildConfig(**{**COSIGN_KEY, **overrides}), {}
 
-    monkeypatch.setattr(cli, "config_from_file", config_from_file)
+    monkeypatch.setattr(cli, "resolve_build_config", resolve_build_config)
     monkeypatch.setattr(cli, "ImageBuilder", FakeBuilder)
     if command == "skaffold-build":
         monkeypatch.setenv("IMAGE", "registry.example/app:v1")

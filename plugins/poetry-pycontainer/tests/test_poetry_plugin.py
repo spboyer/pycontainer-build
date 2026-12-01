@@ -88,6 +88,7 @@ def test_command_maps_build_and_push_options(monkeypatch, tmp_path):
                     "no_cache": True,
                     "env": {"APP_MODE": "test"},
                     "labels": config_labels,
+                    "user": "app",
                 }
             }
         }
@@ -110,11 +111,12 @@ def test_command_maps_build_and_push_options(monkeypatch, tmp_path):
                 "verbose": None,
                 "dry-run": None,
                 "no-cache": None,
+                "image-user": "",
             }
             self._poetry = poetry
             self._io = SimpleNamespace(
                 is_verbose=lambda: False,
-                input=SimpleNamespace(has_parameter_option=lambda _: False),
+                input=SimpleNamespace(has_parameter_option=lambda name: name == "--image-user"),
             )
             self.output = []
 
@@ -149,5 +151,6 @@ def test_command_maps_build_and_push_options(monkeypatch, tmp_path):
     assert builder.config.use_cache is False
     assert builder.config.env == {"APP_MODE": "test"}
     assert builder.config.labels["custom.label"] == "kept"
+    assert builder.config.user == ""
     assert builder.push_registry == "ghcr.io/example/sample-app:stable"
     assert config_labels == {"custom.label": "kept"}

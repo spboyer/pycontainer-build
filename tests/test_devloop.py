@@ -3,8 +3,8 @@
 The fake tool runners below reproduce how each tool launches a custom build
 command (environment, working directory, shell or argv form, output file
 handling) and run the commands shipped in ``examples/``. A loopback registry
-is the push boundary; a ``sitecustomize`` shim replaces only the base-image
-pull and points the registry client at plain HTTP.
+is the push boundary, explicitly opted into HTTP; a ``sitecustomize`` shim
+replaces only the base-image pull.
 """
 
 import ast
@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+import trustme
 
 from scripts import check_devloop_tools as real_check
 from pycontainer import cli
@@ -40,6 +41,7 @@ from pycontainer.devloop import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = REPO_ROOT / "examples"
 SUBPROCESS_TIMEOUT_SECONDS = 120
+SERVER_POLL_INTERVAL_SECONDS = 0.01
 DIGEST = "sha256:" + "a" * 64
 
 SITECUSTOMIZE = textwrap.dedent(
@@ -47,21 +49,13 @@ SITECUSTOMIZE = textwrap.dedent(
     import os
 
     if os.environ.get("PYCONTAINER_TEST_REGISTRY"):
-        from pycontainer import builder, registry_client
+        from pycontainer import builder
 
         def _synthetic_base(self, *_args):
             return [], {"architecture": "amd64", "os": "linux",
                         "config": {"Env": [], "WorkingDir": "/"}}
 
         builder.ImageBuilder._pull_base_image = _synthetic_base
-        _original_init = registry_client.RegistryClient.__init__
-
-        def _loopback_init(self, registry, *args, **kwargs):
-            _original_init(self, registry, *args, **kwargs)
-            if registry == os.environ["PYCONTAINER_TEST_REGISTRY"]:
-                self.base_url = f"http://{registry}/v2"
-
-        registry_client.RegistryClient.__init__ = _loopback_init
     '''
 )
 
@@ -121,7 +115,11 @@ class FakeRegistry:
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.host = f"127.0.0.1:{self.server.server_port}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": SERVER_POLL_INTERVAL_SECONDS},
+            daemon=True,
+        )
 
     def __enter__(self):
         self.thread.start()
@@ -186,9 +184,10 @@ def tilt_command(project_dir: Path) -> list:
 
 
 def run_skaffold(project_dir, env, *, image, push="true", platforms=""):
-    env = dict(env, PYCONTAINER_TEST_REGISTRY=image.split("/", 1)[0])
     """Launch a buildCommand the way Skaffold's custom builder does."""
-    command = skaffold_build_command(project_dir)
+    registry = image.split("/", 1)[0]
+    env = dict(env, PYCONTAINER_TEST_REGISTRY=registry)
+    command = f"{skaffold_build_command(project_dir)} --insecure-registry {registry}"
     argv = ["cmd.exe", "/C", command] if os.name == "nt" else ["sh", "-c", command]
     repo, _, tag = image.rpartition(":")
     tool_env = dict(env)
@@ -212,6 +211,8 @@ def run_tilt(project_dir, env, argv, *, expected_ref=None, registry=None, output
     tool_env = dict(env)
     target = expected_ref or (argv[argv.index("--image") + 1] if "--image" in argv else "")
     tool_env["PYCONTAINER_TEST_REGISTRY"] = target.split("/", 1)[0]
+    if tool_env["PYCONTAINER_TEST_REGISTRY"].startswith("127.0.0.1:"):
+        argv = [*argv, "--insecure-registry", tool_env["PYCONTAINER_TEST_REGISTRY"]]
     if output_ref is not None:
         Path(output_ref).unlink(missing_ok=True)
     elif expected_ref is not None:
@@ -382,10 +383,10 @@ def test_devloop_auth_failure_is_propagated_without_credentials(project, tool_en
 
 
 @pytest.mark.parametrize("tool", ["skaffold", "tilt"])
-def test_devloop_rejects_credentials_for_http_loopback(project, tool_env, tool):
+def test_devloop_auth_failure_with_explicit_http_loopback(project, tool_env, tool):
     workspace = project(tool)
     env = dict(tool_env, REGISTRY_USERNAME="test-user", REGISTRY_PASSWORD="test-secret")
-    with FakeRegistry(workspace) as registry:
+    with FakeRegistry(workspace, fail_auth=True) as registry:
         ref_file = workspace / "dist" / "tilt-image-ref.txt"
         if tool == "skaffold":
             result = run_skaffold(workspace, env, image=f"{registry.host}/demo:x")
@@ -395,9 +396,9 @@ def test_devloop_rejects_credentials_for_http_loopback(project, tool_env, tool):
             ]
             result = run_tilt(workspace, env, argv, output_ref=ref_file)
         assert result.returncode != 0
-        assert "must use HTTPS" in result.stderr
+        assert "HTTP 401" in result.stderr
         assert "test-secret" not in result.stdout + result.stderr
-        assert registry.requests == []
+        assert registry.requests
         assert not ref_file.exists()
 
 
@@ -522,6 +523,171 @@ def test_devloop_preserves_opt_in_signing_from_config(tmp_path, monkeypatch, rec
     (builder,) = recording
     assert builder.config.sign is True
     assert builder.config.sign_verify_key == "sign.pub"
+    assert builder.pushes[0][0] == "localhost:5000/a:1"
+
+
+@pytest.mark.parametrize("command", ["skaffold-build", "tilt-build"])
+def test_devloop_build_arguments_preserve_tool_reference(
+    tmp_path, monkeypatch, recording, capsys, command,
+):
+    config = tmp_path / "pycontainer.toml"
+    config.write_text(
+        '[build]\nlabels = {version = "${VERSION}"}\nplatform = "${PLATFORM}"\n'
+        '[build.build-args]\nVERSION = "default"\nPLATFORM = "linux/amd64"\n'
+    )
+    reference = "localhost:5000/a:1"
+    if command == "skaffold-build":
+        monkeypatch.setenv("IMAGE", reference)
+        monkeypatch.setenv("BUILD_CONTEXT", str(tmp_path))
+        monkeypatch.setenv("PUSH_IMAGE", "true")
+        extra = []
+    else:
+        monkeypatch.setenv("EXPECTED_REF", reference)
+        extra = ["--context", str(tmp_path), "--platform", "${PLATFORM}"]
+
+    run_cli(
+        monkeypatch, command, "--config", str(config), "--no-progress",
+        "--build-arg", "VERSION=private-v2", "--build-arg", "PLATFORM=linux/arm64",
+        *extra,
+    )
+    (builder,) = recording
+    assert builder.config.labels == {"version": "private-v2"}
+    assert builder.config.env == {}
+    assert builder.config.platform == "linux/arm64"
+    assert builder.pushes[0][0] == reference
+    assert "private-v2" not in capsys.readouterr().out
+
+
+def test_tilt_output_reference_path_redacts_build_arguments(tmp_path, monkeypatch, recording, capsys):
+    config = tmp_path / "pycontainer.toml"
+    config.write_text('[build.build-args]\nVALUE = "private-ref"\n')
+    output = tmp_path / "private-ref.txt"
+    run_cli(
+        monkeypatch, "tilt-build", "--config", str(config),
+        "--image", "localhost:5000/a", "--output-ref", str(output),
+        "--context", str(tmp_path),
+    )
+
+    assert output.read_text().strip() == "localhost:5000/a:tilt-" + "a" * 64
+    assert "private-ref" not in capsys.readouterr().out
+    assert recording[0].pushes[0][0] == output.read_text().strip()
+
+
+def test_devloop_redacts_invalid_interpolated_platform(tmp_path, monkeypatch, recording, capsys):
+    config = tmp_path / "pycontainer.toml"
+    config.write_text('[build]\nplatform = "${PLATFORM}"\n[build.build-args]\nPLATFORM = {}\n')
+    monkeypatch.setenv("EXPECTED_REF", "localhost:5000/a:1")
+    value = "linux/amd64, linux/arm64"
+    with pytest.raises(SystemExit) as error:
+        run_cli(
+            monkeypatch, "tilt-build", "--config", str(config),
+            "--build-arg", f"PLATFORM={value}",
+        )
+
+    assert error.value.code == 2
+    diagnostic = capsys.readouterr().err
+    assert "multiple platforms" in diagnostic
+    assert value not in diagnostic
+    assert "<redacted>" in diagnostic
+    assert recording == []
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_skaffold_request_errors_redact_build_arguments(tmp_path, monkeypatch, recording, capsys, override):
+    config = tmp_path / "pycontainer.toml"
+    default = "fallback" if override else "invalid-private"
+    config.write_text(f'[build.build-args]\nVALUE = "{default}"\n')
+    monkeypatch.setenv("IMAGE", "localhost:5000/a:1")
+    monkeypatch.setenv("BUILD_CONTEXT", str(tmp_path))
+    monkeypatch.setenv("PUSH_IMAGE", "invalid-private")
+    extra = ["--build-arg", "VALUE=invalid-private"] if override else []
+    with pytest.raises(SystemExit) as error:
+        run_cli(monkeypatch, "skaffold-build", "--config", str(config), *extra)
+
+    assert error.value.code == 2
+    diagnostic = capsys.readouterr().err
+    assert "PUSH_IMAGE must" in diagnostic
+    assert "invalid-private" not in diagnostic
+    assert "<redacted>" in diagnostic
+    assert recording == []
+
+
+@pytest.mark.parametrize("command", ["skaffold-build", "tilt-build"])
+def test_devloop_cli_runtime_metadata_overrides(tmp_path, monkeypatch, recording, command):
+    config = tmp_path / "pycontainer.toml"
+    ca_file = tmp_path / "ca.pem"
+    trustme.CA().cert_pem.write_to_path(ca_file)
+    config.write_text(
+        '[build]\nbase_image = "python:3.11-slim"\n'
+        'stop_signal = "SIGINT"\nvolumes = ["/original"]\n'
+    )
+    if command == "skaffold-build":
+        monkeypatch.setenv("IMAGE", "localhost:5000/a:1")
+        monkeypatch.setenv("BUILD_CONTEXT", str(tmp_path))
+        monkeypatch.setenv("PUSH_IMAGE", "true")
+    else:
+        monkeypatch.setenv("EXPECTED_REF", "localhost:5000/a:1")
+
+    run_cli(
+        monkeypatch, command, "--config", str(config), "--stop-signal", "SIGTERM",
+        "--volume", "/data", "--volume", "/cache", "--image-user", "1000:1001",
+        "--insecure-registry", "localhost:5000", "--registry-ca-file", str(ca_file),
+        "--record-history", "--history-dir", str(tmp_path / "history"),
+    )
+    (builder,) = recording
+    assert builder.config.stop_signal == "SIGTERM"
+    assert builder.config.volumes == ["/data", "/cache"]
+    assert builder.config.user == "1000:1001"
+    assert builder.config.insecure_registries == ["localhost:5000"]
+    assert builder.config.registry_ca_file == str(ca_file)
+    assert builder.config.record_history is True
+    assert builder.config.history_dir == str(tmp_path / "history")
+    assert builder.pushes[0][0] == "localhost:5000/a:1"
+
+
+@pytest.mark.parametrize("command", ["skaffold-build", "tilt-build"])
+def test_devloop_cli_forwards_history_options(tmp_path, monkeypatch, recording, command):
+    if command == "skaffold-build":
+        monkeypatch.setenv("IMAGE", "localhost:5000/a:1")
+        monkeypatch.setenv("BUILD_CONTEXT", str(tmp_path))
+        monkeypatch.setenv("PUSH_IMAGE", "true")
+    else:
+        monkeypatch.setenv("EXPECTED_REF", "localhost:5000/a:1")
+
+    history_dir = tmp_path / "history"
+    run_cli(monkeypatch, command, "--record-history", "--history-dir", str(history_dir))
+
+    (builder,) = recording
+    assert builder.config.record_history is True
+    assert builder.config.history_dir == str(history_dir)
+
+
+@pytest.mark.parametrize("command", ["skaffold-build", "tilt-build"])
+def test_devloop_cli_honors_registry_transport_options(
+    tmp_path, monkeypatch, recording, command
+):
+    ca_file = tmp_path / "ca.pem"
+    trustme.CA().cert_pem.write_to_path(ca_file)
+    if command == "skaffold-build":
+        monkeypatch.setenv("IMAGE", "localhost:5000/a:1")
+        monkeypatch.setenv("BUILD_CONTEXT", str(tmp_path))
+        monkeypatch.setenv("PUSH_IMAGE", "true")
+    else:
+        monkeypatch.setenv("EXPECTED_REF", "localhost:5000/a:1")
+
+    run_cli(
+        monkeypatch, command, "--base-image", "python:3.11-slim",
+        "--insecure-registry", "localhost:5000", "--registry-ca-file", str(ca_file),
+        "--registry-mirror", "docker.io=mirror.example",
+        "--registry-mirror", "docker.io=backup.example",
+    )
+
+    (builder,) = recording
+    assert builder.config.insecure_registries == ["localhost:5000"]
+    assert builder.config.registry_ca_file == str(ca_file)
+    assert builder.config.registry_mirrors == {
+        "docker.io": ["mirror.example", "backup.example"]
+    }
     assert builder.pushes[0][0] == "localhost:5000/a:1"
 
 

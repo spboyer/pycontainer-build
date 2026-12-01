@@ -27,7 +27,7 @@ def _digest(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def _builder(tmp_path, monkeypatch, platform="linux/amd64"):
+def _builder(tmp_path, monkeypatch, platform="linux/amd64", *, healthcheck=None):
     context = tmp_path / "context"
     context.mkdir()
     (context / "app.py").write_text("print('hello')\n")
@@ -39,6 +39,7 @@ def _builder(tmp_path, monkeypatch, platform="linux/amd64"):
         include_paths=["app.py"],
         use_cache=False,
         platform=platform,
+        healthcheck=healthcheck,
         sign=True,
         sign_provider="cosign",
         **COSIGN_KEYLESS,
@@ -145,7 +146,10 @@ def _use_registry(monkeypatch, registry, *, fail=False, race=False, fail_verify=
     )
 
 
-@pytest.mark.parametrize("platform", ["linux/amd64", "linux/amd64,linux/arm64"])
+@pytest.mark.parametrize(
+    "platform",
+    ["linux/amd64", "linux/amd64,linux/arm64", "linux/amd64,linux/arm64,linux/arm/v7"],
+)
 def test_signed_push_verifies_and_signs_immutable_top_level_before_tags(
     tmp_path, monkeypatch, platform
 ):
@@ -185,6 +189,94 @@ def test_signed_push_verifies_and_signs_immutable_top_level_before_tags(
             assert registry.events.index(("head", image.manifest_digest)) < sign_index
 
 
+def test_signed_push_progress_redacts_build_argument_values(tmp_path, monkeypatch, capsys):
+    builder = _builder(tmp_path, monkeypatch, "linux/amd64")
+    registry = FakeRegistry()
+    _use_registry(monkeypatch, registry)
+    monkeypatch.setattr(builder.config, "_resolved_build_args", {"REL": "private-v2"})
+
+    builder.push(registry_url="registry.example/team/app:private-v2", show_progress=True)
+
+    output = capsys.readouterr().out
+    assert "✓ Signed registry.example/team/app@sha256:" in output
+    assert "✓ Pushed signed image tag registry.example/team/app:<redacted>" in output
+    assert "private-v2" not in output
+
+
+@pytest.mark.parametrize("platform", ["linux/amd64", "linux/amd64,linux/arm64"])
+def test_signed_subject_contains_healthcheck_metadata(tmp_path, monkeypatch, platform):
+    healthcheck = {"mode": "exec", "command": ["python", "-c", "print(1)"], "interval-ms": 1000}
+    builder = _builder(tmp_path, monkeypatch, platform, healthcheck=healthcheck)
+    registry = FakeRegistry()
+    _use_registry(monkeypatch, registry)
+
+    builder.push(show_progress=False)
+
+    digest = builder.index_digest or builder.manifest_digest
+    subject = f"registry.example/team/app@{digest}"
+    kind = "index" if builder.index_digest else "manifest"
+    assert registry.events.index(("sign", subject)) < registry.events.index(("verify", subject))
+    assert registry.events.index(("verify", subject)) < registry.events.index((kind, "v1"))
+    for image in builder.platform_images:
+        manifest = json.loads(registry.manifests[image.manifest_digest])
+        config_path = tmp_path / "out" / "blobs" / "sha256" / image.config_digest.split(":", 1)[1]
+        config_bytes = config_path.read_bytes()
+        assert manifest["config"]["digest"] == _digest(config_bytes)
+        assert json.loads(config_bytes)["config"]["Healthcheck"] == {
+            "Test": ["CMD", "python", "-c", "print(1)"], "Interval": 1_000_000_000,
+        }
+
+
+@pytest.mark.parametrize("platform", ["linux/amd64", "linux/amd64,linux/arm64"])
+def test_signed_push_publishes_squashed_subject(tmp_path, monkeypatch, platform):
+    context = tmp_path / "context"
+    context.mkdir()
+    (context / "app.py").write_text("print('hello')\n")
+    (context / "requirements.txt").write_text("example==1.0\n")
+    config = BuildConfig(
+        tag="registry.example/team/app:v1",
+        context_dir=str(context),
+        output_dir=str(tmp_path / "out"),
+        include_deps=True,
+        squash=True,
+        use_cache=False,
+        platform=platform,
+        sign=True,
+        sign_provider="cosign",
+        **COSIGN_KEYLESS,
+    )
+    def pull_base(self, layers_dir, os_name, arch):
+        return [], {"os": os_name, "architecture": arch, "config": {"Env": [
+            "PYTHON_IMPLEMENTATION=CPython", "PYTHON_VERSION=3.11.9", "PYTHON_LIBC=glibc-2.17",
+        ]}}
+
+    monkeypatch.setattr(ImageBuilder, "_pull_base_image", pull_base)
+
+    def install(requirements, site_packages, *args, **kwargs):
+        site_packages.mkdir(parents=True, exist_ok=True)
+        (site_packages / "example.py").write_text("value = 1\n")
+        return [requirements]
+
+    monkeypatch.setattr(builder_module, "install_requirements", install)
+    builder = ImageBuilder(config)
+    builder.build()
+    registry = FakeRegistry()
+    _use_registry(monkeypatch, registry)
+
+    builder.push(show_progress=False)
+
+    for image in builder.platform_images:
+        assert image.app_layer_count == 1
+        assert len(image.layers) == 1
+    digest = builder.index_digest or builder.manifest_digest
+    subject = f"registry.example/team/app@{digest}"
+    assert registry.events.index(("sign", subject)) < registry.events.index(("verify", subject))
+    assert registry.events.index(("verify", subject)) < registry.events.index(
+        ("index" if builder.index_digest else "manifest", "v1")
+    )
+    assert _digest(registry.manifests["v1"]) == digest
+
+
 @pytest.mark.parametrize("platform", ["linux/amd64", "linux/amd64,linux/arm64"])
 def test_unsigned_push_does_not_invoke_signer_or_signed_readback(
     tmp_path, monkeypatch, platform
@@ -204,6 +296,103 @@ def test_unsigned_push_does_not_invoke_signer_or_signed_readback(
         "registry.example/team/app:v1", "registry.example/team/app:stable"
     ]
     assert not any(event[0] in {"sign", "read", "head"} for event in registry.events)
+
+
+def test_signed_push_rejects_insecure_registry_before_publication(tmp_path, monkeypatch):
+    builder = _builder(tmp_path, monkeypatch)
+    builder.config.insecure_registries = ["mirror.example"]
+    registry = FakeRegistry()
+    _use_registry(monkeypatch, registry)
+
+    with pytest.raises(ValueError, match="Signed.*HTTPS"):
+        builder.push(registry_url="mirror.example/other/app:v2", show_progress=False)
+
+    assert registry.events == []
+    assert builder.pushed_refs == []
+
+
+def test_signed_push_uses_scanned_snapshot_when_source_changes(tmp_path, monkeypatch):
+    from pycontainer import scanning
+
+    builder = _builder(tmp_path, monkeypatch)
+    builder.config.scan = True
+    registry = FakeRegistry()
+    _use_registry(monkeypatch, registry)
+    original_layer = Path(builder.layers[-1].tar_path)
+    original_push_blob = registry.push_blob
+    scanned = []
+
+    def scan(root, descriptor, config, *, report):
+        scanned.append((root, descriptor["digest"]))
+        original_layer.write_bytes(b"changed after snapshot")
+
+    def push_blob(digest, path, check_exists=True):
+        assert path.is_relative_to(scanned[0][0])
+        assert _digest(path.read_bytes()) == digest
+        return original_push_blob(digest, path, check_exists)
+
+    monkeypatch.setattr(scanning, "scan_image", scan)
+    monkeypatch.setattr(registry, "push_blob", push_blob)
+    builder.push(show_progress=False)
+
+    subject = f"registry.example/team/app@{builder.manifest_digest}"
+    assert scanned[0][1] == builder.manifest_digest
+    assert ("verify", subject) in registry.events
+    assert ("manifest", "v1") in registry.events
+    assert original_layer.read_bytes() == b"changed after snapshot"
+
+
+def test_signed_push_scan_failure_leaves_tags_and_signer_untouched(tmp_path, monkeypatch):
+    from pycontainer import scanning
+
+    builder = _builder(tmp_path, monkeypatch)
+    builder.config.scan = True
+    builder.signed_ref = "stale"
+    builder.pushed_refs = ["stale"]
+    registry = FakeRegistry()
+    _use_registry(monkeypatch, registry)
+
+    def reject_scan(root, descriptor, config, *, report):
+        raise scanning.ScanError("scanner", "simulated scan failure")
+
+    monkeypatch.setattr(scanning, "scan_image", reject_scan)
+    with pytest.raises(scanning.ScanError, match="simulated scan failure"):
+        builder.push(show_progress=False)
+    assert registry.events == []
+    assert builder.signed_ref is None
+    assert builder.pushed_refs == []
+
+
+def test_signed_scan_rejects_conflicting_tag_descriptors(tmp_path, monkeypatch):
+    from pycontainer import scanning
+
+    builder = _builder(tmp_path, monkeypatch)
+    builder.config.scan = True
+    registry = FakeRegistry()
+    _use_registry(monkeypatch, registry)
+    index_path = Path(builder.config.output_dir) / "index.json"
+    index = json.loads(index_path.read_text())
+    index["manifests"][1]["size"] += 1
+    index_path.write_text(json.dumps(index))
+    monkeypatch.setattr(
+        scanning, "scan_image",
+        lambda *args, **kwargs: pytest.fail("ambiguous descriptors must not be scanned"),
+    )
+
+    with pytest.raises(scanning.ScanError, match="ambiguous"):
+        builder.push(show_progress=False)
+    assert registry.events == []
+
+
+def test_signed_multi_platform_scan_rejected_before_publication(tmp_path, monkeypatch):
+    builder = _builder(tmp_path, monkeypatch, "linux/amd64,linux/arm64")
+    builder.config.scan = True
+    registry = FakeRegistry()
+    _use_registry(monkeypatch, registry)
+
+    with pytest.raises(ValueError, match="multi-platform"):
+        builder.push(show_progress=False)
+    assert registry.events == []
 
 
 def test_unsigned_push_clears_previous_signed_subject(tmp_path, monkeypatch):
