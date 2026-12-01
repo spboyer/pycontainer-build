@@ -282,6 +282,30 @@ def test_build_installs_only_the_recorded_wheel_despite_ambient_pip(tmp_path, mo
     assert not list(context.glob(".pycontainer-lockfile-*"))
 
 
+def test_signed_push_contains_verified_static_url_dependencies(tmp_path, monkeypatch, artifact_server):
+    from test_signing import COSIGN_KEYLESS, FakeRegistry, _use_registry
+
+    server = artifact_server()
+    context, wheel = _hosted_project(tmp_path, server)
+    builder = _builder(
+        tmp_path, monkeypatch, context=context, include_deps=True,
+        tag="registry.example/team/app:v1", sign=True, sign_provider="cosign",
+        **COSIGN_KEYLESS,
+    )
+    builder.build()
+    assert server.requests == [f"/artifacts/{wheel.name}"]
+    assert "app/.python/site-packages/fixture_one/__init__.py" in _layer_names(builder.layers[0])
+
+    registry = FakeRegistry()
+    _use_registry(monkeypatch, registry)
+    builder.push(show_progress=False)
+
+    subject = f"registry.example/team/app@{builder.manifest_digest}"
+    assert ("blob", builder.layers[0].digest) in registry.events
+    assert registry.events.index(("sign", subject)) < registry.events.index(("verify", subject))
+    assert registry.events.index(("verify", subject)) < registry.events.index(("manifest", "v1"))
+
+
 def test_build_rejects_a_redirect_without_following_it(tmp_path, monkeypatch, artifact_server):
     server = artifact_server()
     context, wheel = _hosted_project(tmp_path, server)

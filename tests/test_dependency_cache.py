@@ -160,6 +160,59 @@ def test_hash_pinned_requirements_hit_reuses_identical_layer_without_pip(
     assert Path(second.layers[0].tar_path).read_bytes() == Path(first.layers[0].tar_path).read_bytes()
 
 
+@pytest.mark.parametrize("platform", ["linux/amd64", "linux/amd64,linux/arm64"])
+def test_signed_push_uses_cached_dependency_layers(tmp_path, monkeypatch, capsys, platform):
+    from test_signing import COSIGN_KEYLESS, FakeRegistry, _use_registry
+
+    context = _project(tmp_path)
+    options = dict(
+        tag="registry.example/team/app:v1",
+        tags=["stable"],
+        platform=platform,
+        generate_sbom=False,
+        sign=True,
+        sign_provider="cosign",
+        **COSIGN_KEYLESS,
+    )
+
+    def build(name):
+        image = _builder(tmp_path, monkeypatch, context, name, **options)
+        monkeypatch.setattr(
+            ImageBuilder, "_pull_base_image",
+            lambda self, layers_dir, os_name, arch: (
+                [], {**BASE_CONFIG, "architecture": arch},
+            ),
+        )
+        image.build()
+        return image
+
+    cold = build("cold")
+    target_count = len(cold.platform_images)
+    assert capsys.readouterr().out.count("Dependency layer cache miss: no verified entry") == target_count
+
+    _forbid_install(monkeypatch)
+    cached = build("cached")
+    assert capsys.readouterr().out.count("Dependency layer cache hit") == target_count
+    assert cached.manifest_digest == cold.manifest_digest
+    assert [
+        image.layers[0].digest for image in cached.platform_images
+    ] == [image.layers[0].digest for image in cold.platform_images]
+
+    registry = FakeRegistry()
+    _use_registry(monkeypatch, registry)
+    cached.push(show_progress=False)
+
+    digest = cached.index_digest or cached.manifest_digest
+    subject = f"registry.example/team/app@{digest}"
+    kind = "index" if cached.index_digest else "manifest"
+    assert registry.events.index((kind, digest)) < registry.events.index(("sign", subject))
+    assert registry.events.index(("sign", subject)) < registry.events.index(("verify", subject))
+    for tag in ("v1", "stable"):
+        assert registry.events.index(("verify", subject)) < registry.events.index((kind, tag))
+    for image in cached.platform_images:
+        assert ("blob", image.layers[0].digest) in registry.events
+
+
 @pytest.mark.parametrize("initial_strip", [False, True])
 def test_cache_separates_type_stub_stripping(tmp_path, monkeypatch, capsys, initial_strip):
     context = _project(tmp_path)

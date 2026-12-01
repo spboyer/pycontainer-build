@@ -2,6 +2,7 @@
 import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import json
 import ssl
 import sys
@@ -334,6 +335,102 @@ def test_builder_discovers_later_notation_page_with_scoped_bearer(
             request_path.rsplit("/", 1)[1]
             for request_path, _ in server.requests if "/blobs/" in request_path
         }
+    finally:
+        server.close()
+
+
+def test_base_trust_preserves_existing_build_config_positional_arguments(tmp_path):
+    defaults = BuildConfig()
+    existing = [
+        name for name in inspect.signature(BuildConfig).parameters
+        if name != "base_image_trust"
+    ]
+    config = BuildConfig(
+        *(getattr(defaults, name) for name in existing),
+        base_image_trust=_notation_policy(tmp_path),
+    )
+    assert config.base_image_trust["provider"] == "notation"
+    assert config.sign is False
+
+
+@pytest.mark.parametrize("valid_signature", [True, False])
+def test_base_trust_and_signed_push_remain_independent(
+        tmp_path, monkeypatch, valid_signature):
+    from test_signing import COSIGN_KEYLESS, FakeRegistry, FakeSigner
+
+    server = _Server(bearer=True)
+    destination = FakeRegistry()
+    try:
+        base_config = _encoded({
+            "os": "linux", "architecture": "amd64", "config": {},
+            "rootfs": {"type": "layers", "diff_ids": []},
+        })
+        server.subject = _encoded({
+            "schemaVersion": 2, "mediaType": MANIFEST,
+            "config": _descriptor(base_config, "application/vnd.oci.image.config.v1+json"),
+            "layers": [],
+        })
+        server.subject_digest = _digest(server.subject)
+        server.base_blobs = {_digest(base_config)}
+        server.manifest("latest", server.subject, MANIFEST)
+        server.manifest(server.subject_digest, server.subject, MANIFEST)
+        server.blob(base_config)
+        _serve_notation(server)
+        repository = f"127.0.0.1:{server.httpd.server_address[1]}/team/base"
+        policy = _notation_policy(tmp_path)
+        policy["repository"] = repository
+        context = tmp_path / "context"
+        context.mkdir()
+        (context / "app.py").write_text("print('hello')\n")
+        observed = []
+
+        def verify(args, environment):
+            _assert_no_secret([*args, *environment.values()])
+            assert all(TOKEN not in value for value in [*args, *environment.values()])
+            assert destination.events == []
+            assert not any(request_path.endswith(_digest(base_config))
+                           for request_path, _ in server.requests)
+            if not valid_signature:
+                raise notation.NotationTrustError("invalid base signature")
+            observed.append(True)
+            return ("Successfully verified signature for " + args[-1] + "\n").encode()
+
+        def registry_client(registry, repo, **kwargs):
+            if registry == "registry.example":
+                return destination(registry, repo, **kwargs)
+            return RegistryClient(registry, repo, **kwargs)
+
+        monkeypatch.setattr(notation, "_run", verify)
+        monkeypatch.setattr(builder_module, "RegistryClient", registry_client)
+        monkeypatch.setattr(
+            builder_module, "get_registry_auth",
+            lambda *_, **__: RegistryAuth(username=USERNAME, password=PASSWORD),
+        )
+        monkeypatch.setattr(builder_module, "create_signer", lambda config: FakeSigner(destination))
+        config = BuildConfig(
+            tag="registry.example/team/app:v1", context_dir=str(context),
+            output_dir=str(tmp_path / "out"), include_paths=["app.py"],
+            base_image=f"{repository}:latest", base_image_trust=policy,
+            registry_ca_file=server.ca_file, use_cache=False, sign=True,
+            sign_provider="cosign", **COSIGN_KEYLESS,
+        )
+        builder = ImageBuilder(config)
+        if not valid_signature:
+            with pytest.raises(TrustVerificationError, match="invalid base signature"):
+                builder.build()
+            assert destination.events == []
+            assert not any(request_path.endswith(_digest(base_config))
+                           for request_path, _ in server.requests)
+            return
+
+        builder.build()
+        assert observed == [True]
+        assert any(request_path.endswith(_digest(base_config))
+                   for request_path, _ in server.requests)
+        builder.push(show_progress=False)
+        subject = f"registry.example/team/app@{builder.manifest_digest}"
+        assert destination.events.index(("sign", subject)) < destination.events.index(
+            ("verify", subject)) < destination.events.index(("manifest", "v1"))
     finally:
         server.close()
 
