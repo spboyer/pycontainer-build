@@ -258,6 +258,8 @@ def import_dockerfile(
     text: str,
     build_args: Optional[Dict[str, str]] = None,
     shell: Optional[List[str]] = None,
+    *,
+    strict_diagnostics: bool = False,
 ) -> ImportResult:
     """Map a Dockerfile to [tool.pycontainer] settings plus explicit warnings."""
     from .config import validate_user, validate_volume
@@ -272,11 +274,29 @@ def import_dockerfile(
     if "syntax" in parsed.directives:
         notes.append(f"Parser directive syntax={parsed.directives['syntax']} was read and ignored.")
 
+    def warn_unverified_arg_escape(ins: Instruction, key: str) -> None:
+        escape = parsed.directives.get("escape", "\\")
+        if strict_diagnostics and key not in overrides and f"{escape}$" in ins.args:
+            warnings.append(
+                f"Line {ins.line}: ARG {key} has an escaped dollar; default translation "
+                "is not verified. Supply --build-arg."
+            )
+
     global_vars: Dict[str, str] = {}
     for ins in parsed.global_args:
         for key, val in _parse_key_values(ins.args):
+            warn_unverified_arg_escape(ins, key)
+            if strict_diagnostics and val is not None and key not in overrides:
+                expanded, missing = substitute(val, global_vars)
+                for name in missing:
+                    warnings.append(f"Line {ins.line}: ARG {key} references undefined variable {name}.")
+                if not missing and expanded != val:
+                    warnings.append(
+                        f"Line {ins.line}: ARG {key} default expansion is not verified; "
+                        "supply --build-arg."
+                    )
             global_vars[key] = overrides.get(key, val if val is not None else "")
-            if val is None and key not in overrides:
+            if (val is None or (strict_diagnostics and ins.args.strip() == key)) and key not in overrides:
                 warnings.append(f"Line {ins.line}: ARG {key} has no default; treated as empty.")
 
     final = parsed.stages[-1]
@@ -310,7 +330,13 @@ def import_dockerfile(
     elif base:
         config["base_image"] = base
     if final.platform:
-        platform, _ = substitute(final.platform, global_vars)
+        platform, missing = substitute(final.platform, global_vars)
+        if strict_diagnostics:
+            for name in missing:
+                warnings.append(
+                    f"Line {final.line}: FROM --platform could not resolve ARG {name}; "
+                    "use a literal platform."
+                )
         config["platform"] = platform
 
     variables = dict(global_vars)
@@ -332,10 +358,19 @@ def import_dockerfile(
         name = ins.name
         if name == "ARG":
             for key, val in _parse_key_values(ins.args):
+                warn_unverified_arg_escape(ins, key)
+                if strict_diagnostics and ins.args.strip() == key and key not in overrides:
+                    warnings.append(
+                        f"Line {ins.line}: ARG {key} has no explicit default; "
+                        "stage ARG inheritance is not verified. Supply --build-arg."
+                    )
                 if key in overrides:
                     stage_args[key] = overrides[key]
                 elif val is not None:
-                    stage_args[key] = substitute(val, variables)[0]
+                    stage_args[key], missing = substitute(val, variables)
+                    if strict_diagnostics:
+                        for item in missing:
+                            warnings.append(f"Line {ins.line}: ARG {key} references undefined variable {item}.")
                 elif key in global_vars:
                     stage_args[key] = global_vars[key]
                 else:
@@ -566,28 +601,41 @@ def format_report(result: ImportResult, source: str) -> str:
     return "\n".join(lines)
 
 
-def run_import(
+def run_import_streams(
     dockerfile: Path,
     output: Optional[Path],
     force: bool = False,
     build_args: Optional[Dict[str, str]] = None,
     shell: Optional[List[str]] = None,
-) -> Tuple[str, int]:
-    """Run the import; return (message for stdout, exit code)."""
+    *,
+    strict: bool = False,
+    toml_only: bool = False,
+) -> Tuple[str, str, int]:
+    """Run the import; return (stdout, stderr, exit code)."""
     if not dockerfile.is_file():
         raise FileNotFoundError(f"Dockerfile not found: {dockerfile}")
     result = import_dockerfile(
-        dockerfile.read_text(encoding="utf-8"), build_args, shell
+        dockerfile.read_text(encoding="utf-8"), build_args, shell,
+        strict_diagnostics=strict,
     )
-    snippet = render_toml(result.config)
     report = format_report(result, str(dockerfile))
 
+    if strict and result.warnings:
+        message = f"{report}\n\nStrict mode: warnings found; configuration not emitted or written."
+        return ("", message, 3) if toml_only else (message, "", 3)
+
+    snippet = render_toml(result.config)
     if output is None:
-        return f"{report}\n\n{snippet}", 0
+        if toml_only:
+            return snippet, report, 0
+        return f"{report}\n\n{snippet}", "", 0
     if output.exists() and not force:
+        if toml_only:
+            return "", f"{report}\n\nRefusing to overwrite existing {output}; use --force to merge.", 1
         return (
             f"{report}\n\nRefusing to overwrite existing {output}; "
             f"use --force to merge, or copy this snippet:\n\n{snippet}",
+            "",
             1,
         )
     if output.exists():
@@ -602,4 +650,17 @@ def run_import(
     else:
         content = snippet
     output.write_text(content, encoding="utf-8")
-    return f"{report}\n\nWrote {output}", 0
+    message = f"{report}\n\nWrote {output}"
+    return ("", message, 0) if toml_only else (message, "", 0)
+
+
+def run_import(
+    dockerfile: Path,
+    output: Optional[Path],
+    force: bool = False,
+    build_args: Optional[Dict[str, str]] = None,
+    shell: Optional[List[str]] = None,
+) -> Tuple[str, int]:
+    """Run the import; return (message for stdout, exit code)."""
+    stdout, _, code = run_import_streams(dockerfile, output, force, build_args, shell)
+    return stdout, code
