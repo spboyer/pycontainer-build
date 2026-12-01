@@ -115,13 +115,20 @@ def test_mutation_after_construction_is_rejected_before_build(sentinels, monkeyp
     _no_side_effects(sentinels)
 
 
-def test_mutation_before_push_is_rejected(sentinels):
-    config = _config(sentinels, use_cache=False, record_history=False)
+@pytest.mark.parametrize("sign", [False, True])
+def test_mutation_before_push_is_rejected(sentinels, monkeypatch, sign):
+    signing = (
+        {"sign_provider": "cosign", "sign_key": "key", "sign_verify_key": "public-key"}
+        if sign else {}
+    )
+    config = _config(sentinels, use_cache=False, record_history=False, sign=sign, **signing)
     image_builder = ImageBuilder(config)
     image_builder.manifest_digest = "sha256:" + "0" * 64
     image_builder.config.platform = "windows/amd64"
+    monkeypatch.setattr(builder, "create_signer", _forbidden)
     with pytest.raises(ValueError, match=WINDOWS_ERROR):
         image_builder.push("registry.example/app:1")
+    _no_side_effects(sentinels)
 
 
 def test_unbuilt_push_reports_windows_target_first(sentinels):

@@ -232,6 +232,35 @@ def test_windows_amd64_scanner_host_scans_linux_image(tmp_path, monkeypatch, sca
     assert any(call[0].startswith("oci-dir:") for call in calls)
 
 
+@pytest.mark.parametrize("blocked", [False, True])
+def test_windows_scanner_gates_signed_push(tmp_path, monkeypatch, scanner, blocked):
+    from pycontainer.scanning import VulnerabilityFoundError
+    from test_signing import COSIGN_KEYLESS, FakeRegistry, _use_registry
+
+    scanner[1].write_text(json.dumps({"host": "windows/amd64"}))
+    builder = make_builder(
+        tmp_path, monkeypatch, scanner, tag="registry.example/team/app:v1",
+        sign=True, sign_provider="cosign", **COSIGN_KEYLESS,
+    )
+    builder.build()
+    if blocked:
+        scanner[1].write_text(json.dumps({"host": "windows/amd64", "severities": ["high"]}))
+
+    registry = FakeRegistry()
+    _use_registry(monkeypatch, registry)
+    if blocked:
+        with pytest.raises(VulnerabilityFoundError):
+            builder.push(show_progress=False)
+        assert registry.events == []
+    else:
+        builder.push(show_progress=False)
+        subject = f"registry.example/team/app@{builder.manifest_digest}"
+        assert registry.events.index(("sign", subject)) < registry.events.index(("verify", subject))
+        assert registry.events.index(("verify", subject)) < registry.events.index(("manifest", "v1"))
+        report = json.loads((tmp_path / "output" / "vulnerabilities.json").read_text())
+        assert report["pycontainer"]["image_digest"] == builder.manifest_digest
+
+
 def test_sarif_and_offline(tmp_path, monkeypatch, scanner):
     from pycontainer.scanning import VulnerabilityFoundError
     scanner[1].write_text(json.dumps({"severities": ["critical"]}))

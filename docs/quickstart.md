@@ -7,10 +7,19 @@ start your application; running an image still needs a container runtime.
 The project is experimental. Start with a small application and review
 [images and dependencies](images-and-dependencies.md) before staging packages.
 
-## 1. Install from source
+## 1. Install
 
-Use Python 3.11 or newer. Until package publication is available, install from
-a repository checkout rather than assuming a PyPI release exists.
+Use Python 3.11 or newer. Install a released version:
+
+```bash
+pip install pycontainer-build
+# Or use an isolated CLI tool environment
+uv tool install pycontainer-build
+pycontainer --help
+```
+
+To try the repository examples below, also get a source checkout. For an
+editable source install instead of a release:
 
 ```bash
 git clone https://github.com/spboyer/pycontainer-build.git
