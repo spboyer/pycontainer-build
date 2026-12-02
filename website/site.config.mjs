@@ -39,6 +39,7 @@ export const groups = [
     label: 'Integrations',
     pages: [
       ['docs/github-actions.md', 'docs/integrations/github-actions', 'GitHub Actions'],
+      ['docs/uv.md', 'docs/integrations/uv', 'uv'],
       ['docs/ci/gitlab.md', 'docs/integrations/gitlab', 'GitLab CI'],
       ['docs/ci/circleci.md', 'docs/integrations/circleci', 'CircleCI'],
       ['docs/ci/jenkins.md', 'docs/integrations/jenkins', 'Jenkins'],
@@ -52,6 +53,7 @@ export const groups = [
   {
     label: 'Security & reference',
     pages: [
+      ['docs/base-image-trust.md', 'docs/reference/base-image-trust', 'Base image trust'],
       ['docs/validation.md', 'docs/reference/validation', 'Validate OCI images'],
       ['docs/vulnerability-scanning.md', 'docs/reference/scanning', 'Vulnerability scanning'],
       ['docs/security-fragments.md', 'docs/reference/security', 'Runtime security fragments'],

@@ -44,9 +44,12 @@ has the following shape:
   decodes to bytes that match the descriptor digest and size.
 - **`subject`:** optional. It must be an OCI or Docker image manifest or index
   descriptor with a lowercase `sha256` digest and a non-negative integer size.
-- **Parsing:** strict. Duplicate JSON keys, boolean sizes, the wrong
-  `schemaVersion`, missing fields and non-empty configs are all rejected.
-  Unknown extra fields are ignored, as OCI requires.
+- **Parsing:** strict, with at most 64 nested JSON objects or arrays (including
+  the root object), independent of the Python interpreter's recursion limit.
+  Duplicate JSON keys, non-JSON numeric constants, boolean
+  sizes, the wrong `schemaVersion`, missing fields and non-empty configs are
+  rejected. JSON nesting or integer conversions beyond Python's parser limits
+  fail explicitly. Unknown extra fields are ignored, as OCI requires.
 
 ## API
 
@@ -78,7 +81,9 @@ pulled = pull_artifact(client, "report", "dist/pulled",
   - It streams the payload into `blobs/sha256` with a size bound (1 GiB by
     default, set by `max_payload_bytes`) and refuses symlinked payloads.
   - It publishes blobs content-addressed and atomically, then atomically
-    replaces `index.json`. Writing an existing `tag` replaces only that entry.
+    replaces `index.json`. The index is limited to 4 MiB; an oversized update
+    leaves the previous index intact. Writing an existing `tag` replaces only
+    that entry.
   - It returns an `Artifact` that holds the manifest descriptor, the parsed
     manifest and the payload path.
 - **`read_artifact_layout`** resolves an entry by tag, by digest, or as the
@@ -88,15 +93,16 @@ pulled = pull_artifact(client, "report", "dist/pulled",
   1. If the artifact has a subject, HEAD-verifies that the subject exists in
      the repository. Pass `verify_subject=False` to skip this check.
   2. Uploads the config and payload blobs unless a HEAD check shows a blob of
-     the matching size is already there, then re-checks each blob.
+     the matching size is already there, then re-checks each blob. Upload
+     initiation and completion responses are each limited to 64 KiB.
   3. PUTs the manifest by digest and HEAD-verifies its digest, size and media
      type.
   4. PUTs and verifies each tag in turn.
 
-  The returned `subject_status` is either:
-  - `confirmed`: the registry returned a matching `OCI-Subject` header, or
-    the artifact has no subject.
+  The returned `subject_status` is:
+  - `confirmed`: the registry returned a matching `OCI-Subject` header.
   - `unconfirmed`: the header was absent.
+  - `None`: the artifact has no subject.
 
   A mismatched `OCI-Subject` raises an error.
 - **`publish_artifact_manifest`** runs steps 1-3 for manifest bytes that are
@@ -164,6 +170,7 @@ registry or version.
 | Registry | Observed | Push/pull by digest and tag | `OCI-Subject` | Referrers API | ORAS 1.4.0 fetch/discover |
 |---|---|---|---|---|---|
 | zot (`ghcr.io/project-zot/zot-minimal:latest`) | 2026-11-22 | yes | confirmed | supported, server filter applied | yes |
+| zot minimal 2.1.23 (Windows loopback) | 2026-12-01 | yes | confirmed | supported, server filter applied | yes |
 | CNCF Distribution (`registry:3`) | 2026-11-22 | yes | unconfirmed | `not_found` (route not served) | fetch only |
 | ttl.sh (ephemeral public registry) | 2026-12-01 | yes | confirmed | supported, server filter applied | yes |
 

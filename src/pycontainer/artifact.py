@@ -21,13 +21,18 @@ from .blob_store import (
     publish_content_addressed,
 )
 from .oci import OCI_INDEX_MEDIA_TYPE, OCI_MANIFEST_MEDIA_TYPE
-from .registry_client import RegistryClient, RegistryRequestError
+from .registry_client import (
+    MAX_ARTIFACT_CONTROL_RESPONSE_BYTES,
+    RegistryClient,
+    RegistryRequestError,
+)
 
 
 EMPTY_MEDIA_TYPE = "application/vnd.oci.empty.v1+json"
 EMPTY_CONFIG = b"{}"
 EMPTY_DIGEST = "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+MAX_JSON_DEPTH = 64
 DEFAULT_MAX_PAYLOAD_BYTES = 1024 * 1024 * 1024
 MAX_REFERRERS_PAGES = 16
 REF_NAME_ANNOTATION = "org.opencontainers.image.ref.name"
@@ -259,11 +264,43 @@ def _reject_duplicate_keys(pairs):
     return result
 
 
+def _reject_json_constant(value):
+    raise InvalidArtifactError(f"Invalid JSON constant {value!r} in OCI metadata.")
+
+
 def _load_json(data: bytes, role: str):
     try:
-        return json.loads(data.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise InvalidArtifactError(f"{role} is not valid UTF-8 JSON.") from None
+        text = data.decode("utf-8")
+        depth = 0
+        in_string = False
+        escaped = False
+        for character in text:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif character == "\\":
+                    escaped = True
+                elif character == '"':
+                    in_string = False
+            elif character == '"':
+                in_string = True
+            elif character in "{[":
+                depth += 1
+                if depth > MAX_JSON_DEPTH:
+                    raise InvalidArtifactError(
+                        f"{role} exceeds the JSON nesting limit of {MAX_JSON_DEPTH}."
+                    )
+            elif character in "}]":
+                depth -= 1
+        return json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except InvalidArtifactError:
+        raise
+    except (ValueError, RecursionError):
+        raise InvalidArtifactError(f"{role} is not valid or supported UTF-8 JSON.") from None
 
 
 def build_artifact_manifest(
@@ -391,6 +428,8 @@ def _record_in_index(layout: Path, descriptor: Descriptor, tag: Optional[str]) -
     ]
     index["manifests"] = [*manifests, entry]
     data = json.dumps(index, separators=(",", ":")).encode("utf-8")
+    if len(data) > MAX_MANIFEST_BYTES:
+        raise InvalidArtifactError(f"OCI layout index exceeds {MAX_MANIFEST_BYTES} bytes.")
     staged = create_temporary_file(layout, "index.json")
     try:
         with staged.open("wb") as target:
@@ -657,7 +696,10 @@ def _publish_by_digest(
         ):
             exposed = client.blob_descriptor_matches(blob_digest, blob_size)
             if not exposed:
-                client.upload_blob_monolithic(blob_digest, blob_path)
+                client.upload_blob_monolithic(
+                    blob_digest, blob_path,
+                    max_response_bytes=MAX_ARTIFACT_CONTROL_RESPONSE_BYTES,
+                )
                 exposed = client.blob_descriptor_matches(blob_digest, blob_size)
         if not exposed:
             raise ArtifactPublicationError(

@@ -3,7 +3,8 @@ import re
 import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Union
+from decimal import Decimal
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import unquote, urlsplit
 from .build_args import BuildArgument, EXPANDABLE_FIELDS, expand_field, redact_values, resolve_arguments
 
@@ -275,6 +276,12 @@ class BuildConfig:
     tags: Optional[List[str]] = None
     semver_tags: bool = False
     latest_tag: bool = False
+    tag_from_git: bool = False
+    git_fallback: Optional[str] = None
+    allow_dirty: bool = False
+    _git_tag_snapshot: Optional[Tuple[str, str, str, bool]] = field(
+        init=False, default=None, repr=False, compare=False
+    )
     sign: bool = False
     sign_provider: Optional[str] = None
     sign_key: Optional[str] = None
@@ -292,7 +299,7 @@ class BuildConfig:
     provenance_verify_key: Optional[str] = None
     provenance_certificate_identity: Optional[str] = None
     provenance_certificate_oidc_issuer: Optional[str] = None
-    validate: Dict[str, List[str]] = field(default_factory=dict)
+    validate: Dict[str, Any] = field(default_factory=dict)
     squash: bool = False
     analyze_layers: bool = False
     manifest_annotations: Optional[Dict[str, str]] = None
@@ -318,9 +325,17 @@ class BuildConfig:
     release_notes_file: Optional[str] = None
     release_notes_label: str = DEFAULT_RELEASE_NOTES_LABEL
     build_args: Optional[Dict[str, BuildArgument]] = field(default=None, repr=False)
+    base_image_trust: Optional[Dict[str, str]] = None
     _resolved_build_args: Dict[str, str] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
+        from .image_validation import SIZE_THRESHOLDS
+
+        if isinstance(self.validate, dict):
+            self.validate = {
+                name: str(value) if name in SIZE_THRESHOLDS and isinstance(value, Decimal) else value
+                for name, value in self.validate.items()
+            }
         if self.build_args is not None:
             self._resolved_build_args = resolve_arguments(self.build_args)
             for name in EXPANDABLE_FIELDS:
@@ -334,6 +349,10 @@ class BuildConfig:
         from .release_notes import validate_release_notes_settings
         from .system_packages import validate_system_packages
 
+        if self.base_image_trust is not None:
+            from .base_trust import validate_trust_policy
+
+            validate_trust_policy(self.base_image_trust)
         self.validate_metadata()
         validate_release_notes_settings(self.release_notes_file, self.release_notes_label)
         self.system_packages = validate_system_packages(self.system_packages)
@@ -378,6 +397,19 @@ class BuildConfig:
             raise ValueError(
                 "generate_sbom must be a boolean or one of: spdx, cyclonedx"
             )
+        if not isinstance(self.tag_from_git, bool) or not isinstance(self.allow_dirty, bool):
+            raise ValueError("tag_from_git and allow_dirty must be booleans.")
+        if self.git_fallback not in (None, "sha"):
+            raise ValueError("git_fallback must be 'sha' when specified.")
+        if not self.tag_from_git and (self.git_fallback is not None or self.allow_dirty):
+            raise ValueError("--git-fallback and --allow-dirty require --tag-from-git.")
+        if self.tag_from_git:
+            from .tags import git_tag_snapshot, replace_primary_tag
+
+            self._git_tag_snapshot = git_tag_snapshot(
+                self.context_dir, self.git_fallback, self.allow_dirty
+            )
+            self.tag = replace_primary_tag(self.tag, self._git_tag_snapshot[2])
         if self.lockfile and self.requirements_file:
             raise ValueError("lockfile and requirements_file are mutually exclusive.")
         if self.lockfile and not self.use_lockfile:
@@ -582,3 +614,40 @@ class BuildConfig:
         from .tags import resolve_tags
 
         return resolve_tags(self.tag, self.tags, self.semver_tags, self.latest_tag)
+
+    def validate_git_tag(self) -> None:
+        """Check that the Git state used to configure this build has not changed."""
+        if not self.tag_from_git:
+            return
+        from .registry_client import parse_image_reference
+        from .tags import GitTagError, git_tag_snapshot
+
+        snapshot = git_tag_snapshot(self.context_dir, self.git_fallback, self.allow_dirty)
+        if snapshot != self._git_tag_snapshot:
+            raise GitTagError(
+                "Git context, HEAD or exact tag changed after configuration; "
+                "create a fresh build configuration."
+            )
+        if parse_image_reference(self.tag)[2] != snapshot[2]:
+            raise GitTagError("The Git-derived primary image tag changed after configuration.")
+
+    def validate_git_tag_reference(self, *, check_head: bool) -> None:
+        """Check the build's selected Git tag before publishing its image."""
+        if not self.tag_from_git:
+            return
+        from .registry_client import parse_image_reference
+        from .tags import GitTagError, validate_git_tag_reference
+
+        snapshot = self._git_tag_snapshot
+        if snapshot is None or parse_image_reference(self.tag)[2] != snapshot[2]:
+            raise GitTagError("The Git-derived primary image tag changed after configuration.")
+        validate_git_tag_reference(snapshot, check_head=check_head)
+
+    def validate_git_worktree(self, generated_paths) -> None:
+        """Check for source changes while allowing untracked build artifacts."""
+        if not self.tag_from_git:
+            return
+        from pathlib import Path
+        from .tags import _validate_worktree_status
+
+        _validate_worktree_status(Path(self.context_dir), self.allow_dirty, generated_paths)

@@ -189,6 +189,37 @@ def test_signed_push_verifies_and_signs_immutable_top_level_before_tags(
             assert registry.events.index(("head", image.manifest_digest)) < sign_index
 
 
+@pytest.mark.parametrize("platform", ["linux/amd64", "linux/amd64,linux/arm64"])
+@pytest.mark.parametrize("published", [0, 1])
+def test_signed_push_rechecks_git_snapshot_before_each_tag(
+    tmp_path, monkeypatch, platform, published
+):
+    from pycontainer.tags import GitTagError
+
+    builder = _builder(tmp_path, monkeypatch, platform)
+    registry = FakeRegistry()
+    _use_registry(monkeypatch, registry)
+
+    def validate_snapshot(*, check_head):
+        assert check_head is False
+        if any(event[0] == "sign" for event in registry.events):
+            if len(builder.pushed_refs) == published:
+                raise GitTagError("Selected Git tag changed")
+
+    monkeypatch.setattr(builder.config, "validate_git_tag_reference", validate_snapshot)
+    with pytest.raises(GitTagError, match="before signed image tag publication") as error:
+        builder.push(show_progress=False)
+
+    expected = ["registry.example/team/app:v1"] if published else []
+    assert builder.pushed_refs == expected
+    assert ("v1" in registry.manifests) is bool(published)
+    assert "stable" not in registry.manifests
+    assert "registry.example/team/app:stable" in str(error.value)
+    assert builder.signed_ref is not None
+    if published:
+        assert "Acknowledged tag writes: registry.example/team/app:v1" in str(error.value)
+
+
 def test_signed_push_progress_redacts_build_argument_values(tmp_path, monkeypatch, capsys):
     builder = _builder(tmp_path, monkeypatch, "linux/amd64")
     registry = FakeRegistry()

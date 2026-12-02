@@ -70,7 +70,10 @@ identify future savings without dropping coverage.
 `uv run --locked --group build python scripts/smoke_distributions.py` builds
 wheel and sdist packages using the pinned build backend, installs each in a
 fresh virtual environment, and checks the installed CLI without installing
-runtime dependencies.
+runtime dependencies. It also checks package name/version, PEP 639 MIT license
+metadata and the LICENSE contents in both archives. `--dist-dir dist` tests
+existing artifacts without rebuilding; the tag release workflow uploads only
+these smoke-tested files.
 
 Run `python benchmarks/run_build_benchmarks.py --repetitions 3` to write a JSON
 trend report. It measures app-layer creation and full local OCI assembly for
@@ -139,7 +142,10 @@ in the summary. Re-run all jobs rather than only failed jobs so every target
 produces evidence in the same attempt. A release cannot be created unless the
 gate passes and the release job re-verifies evidence for its own attempt. The
 release notes include the validated targets.
-Licensing and PyPI publication remain separate owner decisions (#79).
+The MIT-licensed core is published on version tags via Trusted Publishing after
+these gates and GitHub release creation. See
+[package releases](github-actions.md#package-releases) for publisher setup,
+approval and immutable-upload recovery.
 
 For opt-in lockfile startup evidence, choose `dependency_fixture: lockfile`
 when manually dispatching `Runtime image check`, or add

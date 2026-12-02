@@ -488,7 +488,8 @@ class ProvenanceRegistry(FakeRegistry):
     def blob_descriptor_matches(self, digest, size):
         return digest in self.blobs and len(self.blobs[digest]) == size
 
-    def upload_blob_monolithic(self, digest, path):
+    def upload_blob_monolithic(self, digest, path, *, max_response_bytes):
+        assert max_response_bytes == artifact.MAX_ARTIFACT_CONTROL_RESPONSE_BYTES
         if self.failure == "blob":
             raise builder_module.RegistryRequestError("sensitive registry detail")
         data = Path(path).read_bytes()
@@ -614,6 +615,29 @@ def test_signed_push_attests_published_digest_before_tags(tmp_path, monkeypatch,
         i for i, event in enumerate(registry.events) if event[0] == "referrers"
     ) < registry.events.index(("attestation-verify", subject)) < registry.events.index((kind, "v1"))
     assert builder.attested_ref == subject
+
+
+@pytest.mark.parametrize("platform", ["linux/amd64", "linux/amd64,linux/arm64"])
+def test_attested_push_rechecks_git_snapshot_before_tags(tmp_path, monkeypatch, platform):
+    from pycontainer.tags import GitTagError
+
+    registry = ProvenanceRegistry()
+    attestor = FakeAttestor(registry)
+    builder = _signed_builder(tmp_path, monkeypatch, registry, attestor, platform)
+
+    def validate_snapshot(*, check_head):
+        assert check_head is False
+        if any(event[0] == "attestation-verify" for event in registry.events):
+            raise GitTagError("Selected Git tag changed during attestation")
+
+    monkeypatch.setattr(builder.config, "validate_git_tag_reference", validate_snapshot)
+
+    with pytest.raises(GitTagError, match="before signed image tag publication"):
+        builder.push(show_progress=False)
+
+    assert builder.attested_ref is not None
+    assert "v1" not in registry.manifests and "stable" not in registry.manifests
+    assert builder.pushed_refs == []
 
 
 @pytest.mark.parametrize("failure", [
