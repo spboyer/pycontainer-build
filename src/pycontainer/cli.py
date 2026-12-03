@@ -1,7 +1,7 @@
 import argparse, json, os, logging, sys
 from contextlib import ExitStack
 from pathlib import Path
-from .config import SBOM_FORMATS, SCAN_SEVERITIES, SIGNING_PROVIDERS, NOTATION_SIGNATURE_FORMATS
+from .config import DEPENDENCY_LAYER_STRATEGIES, SBOM_FORMATS, SCAN_SEVERITIES, SIGNING_PROVIDERS, NOTATION_SIGNATURE_FORMATS
 from .config_loader import (
     _declared_default_values, _merge_validate_overrides, _validate_config, load_explicit_file_config,
 )
@@ -256,6 +256,10 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
     b.add_argument("--requirements",dest="requirements_file",help="Requirements file for dependency layer (takes precedence over auto-detected lockfiles and venvs)")
     b.add_argument("--lockfile",help="poetry.lock, Pipfile.lock, pdm.lock or uv.lock to stage dependencies from")
     b.add_argument("--no-lockfile",dest="use_lockfile",action="store_false",default=None,help="Ignore auto-detected lockfiles")
+    b.add_argument("--dependency-layer-strategy",choices=DEPENDENCY_LAYER_STRATEGIES,help="Dependency grouping strategy (default: single)")
+    b.add_argument("--stable-dependency",dest="stable_dependencies",action="append",help="Assign a distribution to the stable group (repeatable)")
+    b.add_argument("--frequent-dependency",dest="frequent_dependencies",action="append",help="Assign a distribution to the frequent group (repeatable)")
+    b.add_argument("--dependency-history-ref",help="Git commit/ref for history-based dependency grouping (default: HEAD)")
     extra_options=b.add_mutually_exclusive_group()
     extra_options.add_argument("--extra",dest="root_extras",action="append",default=None,metavar="NAME",help="Stage a root project extra from uv.lock (repeatable; replaces [build].root_extras)")
     extra_options.add_argument("--no-extras",dest="root_extras",action="store_const",const=[],help="Clear [build].root_extras")
@@ -543,6 +547,10 @@ def main():
         'requirements_file': args.requirements_file,
         'lockfile': args.lockfile,
         'use_lockfile': args.use_lockfile,
+        'dependency_layer_strategy': args.dependency_layer_strategy,
+        'stable_dependencies': args.stable_dependencies,
+        'frequent_dependencies': args.frequent_dependencies,
+        'dependency_history_ref': args.dependency_history_ref,
         'root_extras': args.root_extras,
         'strip_type_stubs': args.strip_type_stubs,
         'verbose': args.verbose,

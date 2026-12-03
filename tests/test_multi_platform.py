@@ -516,12 +516,14 @@ def test_locked_cache_reuses_only_matching_multi_platform_closures(
     ] == cold_images
 
 
-def test_locked_arm_v7_rejects_incompatible_platform_wheel(tmp_path, monkeypatch):
+def test_locked_arm_v7_rejects_incompatible_platform_wheel(tmp_path, monkeypatch, request):
     from test_dependency_staging import _write_named_wheel
-    from test_lockfiles import _write_target_marker_uv_project
+    from test_lockfiles import _SimpleIndex, _write_target_marker_uv_project
 
     ctx = tmp_path / "ctx"
-    _write_target_marker_uv_project(ctx)
+    index = _SimpleIndex()
+    request.addfinalizer(index.close)
+    _write_target_marker_uv_project(ctx, registry=index.url)
     wheelhouse = ctx / "wheelhouse"
     arm_wheel = wheelhouse / "marker_root_armv7-1.0-py3-none-manylinux2014_armv7l.whl"
     _write_named_wheel(wheelhouse, "marker-root-armv7", tag="py3-none-manylinux2014_x86_64")
@@ -537,8 +539,10 @@ def test_locked_arm_v7_rejects_incompatible_platform_wheel(tmp_path, monkeypatch
         encoding="utf-8",
     )
     arm_wheel.unlink()
-    monkeypatch.setenv("PIP_NO_INDEX", "1")
-    monkeypatch.setenv("PIP_FIND_LINKS", str(wheelhouse))
+    for wheel in wheelhouse.glob("*.whl"):
+        index.add(wheel)
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
     builder = _builder(
         tmp_path, monkeypatch, FakeBaseRegistry(platforms=("arm/v7",)),
         ctx=ctx, include_deps=True, platform="linux/arm/v7",
@@ -546,6 +550,8 @@ def test_locked_arm_v7_rejects_incompatible_platform_wheel(tmp_path, monkeypatch
 
     with pytest.raises(RuntimeError, match="linux/arm/v7"):
         builder.build()
+    assert "/simple/marker-root-armv7/" in index.requests
+    assert not any(path.startswith("/files/marker_root_armv7-") for path in index.requests)
     assert not (tmp_path / "out" / "index.json").exists()
 
 

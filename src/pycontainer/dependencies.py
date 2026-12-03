@@ -818,7 +818,8 @@ def _placeholder_names(requirement_files: Iterable[Path]) -> List[str]:
 
 _PROXY_AUTH_FAILURE = re.compile(r"\b407\b[^\n]*proxy authentication", re.IGNORECASE)
 _INDEX_AUTH_FAILURE = re.compile(
-    r"\b(401|403)\b[^\n]*(unauthori[sz]ed|forbidden|client error|credentials not correct)",
+    r"\b(401|403)[ \t]+(?:Error,[ \t]+)?"
+    r"(unauthori[sz]ed|forbidden|client error|credentials not correct)",
     re.IGNORECASE,
 )
 _CONNECTION_FAILURE = re.compile(
@@ -1700,7 +1701,12 @@ def _record_key(path: str) -> str:
     return os.path.normcase(_normalize_record_path(path))
 
 
-def create_console_entrypoints(site_packages: Path, scripts_dir: Path) -> None:
+def create_console_entrypoints(
+    site_packages: Path,
+    scripts_dir: Path,
+    *,
+    owners: Optional[Dict[str, List[Path]]] = None,
+) -> None:
     scripts = {}
     entry_point_files = list(
         site_packages.glob("*.dist-info/entry_points.txt")
@@ -1731,6 +1737,8 @@ def create_console_entrypoints(site_packages: Path, scripts_dir: Path) -> None:
             if name in scripts and scripts[name] != (module, attribute):
                 raise ValueError(f"Conflicting console entrypoint name: {name}")
             scripts[name] = (module, attribute)
+            if owners is not None:
+                owners.setdefault(name, []).append(entry_points.parent)
 
     if not scripts:
         return
