@@ -224,8 +224,14 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
         b.add_argument("--sign-verify-key",help="Cosign public key reference used to verify a key-signed image before tagging")
         b.add_argument("--sign-certificate-identity",help="Expected Cosign keyless certificate identity, verified before tagging")
         b.add_argument("--sign-certificate-oidc-issuer",help="Expected Cosign keyless OIDC issuer, verified before tagging")
+        b.add_argument("--attest-provenance",action="store_true",default=None,help="Attach and verify a cosign provenance attestation before moving tags (requires --sign --push)")
+        b.add_argument("--provenance-verify-key",help="Cosign public key used to verify the provenance attestation (defaults to --sign-verify-key)")
+        b.add_argument("--provenance-certificate-identity",help="Expected keyless signer identity for provenance verification")
+        b.add_argument("--provenance-certificate-oidc-issuer",help="Expected keyless OIDC issuer for provenance verification")
         b.add_argument("--username",help="Registry username (or use REGISTRY_USERNAME env var)")
         b.add_argument("--password",help="Registry password/token (or use env vars)")
+    b.add_argument("--provenance",action=argparse.BooleanOptionalAction,default=None,help="Write an unsigned SLSA provenance statement (dist/image/provenance.intoto.json)")
+    b.add_argument("--provenance-require-complete",action="store_true",default=None,help="Fail before writing tags if any provenance evidence is unavailable")
     b.add_argument("--insecure-registry",dest="insecure_registries",action="append",metavar="HOST[:PORT]",help="Use plain HTTP for this exact registry host[:port] (repeatable; unsafe outside trusted networks)")
     b.add_argument("--registry-ca-file",metavar="PATH",help="Trust an additional PEM CA bundle for registry HTTPS (verification stays enabled)")
     b.add_argument("--registry-mirror",dest="registry_mirrors",action="append",metavar="UPSTREAM=MIRROR",help="Pull base images from UPSTREAM through MIRROR host[:port] first (repeatable, tried in order; pushes never use mirrors)")
@@ -345,6 +351,12 @@ def main():
     imp.add_argument("--format",choices=("text","toml"),default="text",help="text (default): report and snippet; toml: TOML on stdout unless --output, report on stderr")
     imp.add_argument("--strict",action="store_true",help="Fail on import warnings before writing or emitting configuration (exit 3)")
     # --- end import subcommand ---
+    vp=sub.add_parser("verify-provenance",help="Verify a cosign SLSA provenance attestation for an image digest")
+    vp.add_argument("image",help="Immutable image reference: registry/repository@sha256:<digest>")
+    vp.add_argument("--key",help="Trusted cosign public key")
+    vp.add_argument("--certificate-identity",help="Expected keyless signer identity")
+    vp.add_argument("--certificate-oidc-issuer",help="Expected keyless OIDC issuer")
+    vp.add_argument("--require-complete",action="store_true",help="Reject attestations that record incomplete evidence")
     # --- init subcommand (templates and interactive wizard) ---
     from .init_config import DEFAULT_OUTPUT, TEMPLATES
     ini=sub.add_parser(
@@ -450,6 +462,23 @@ def main():
                 print(stdout)
         raise SystemExit(code)
 
+    if args.cmd=="verify-provenance":
+        from .provenance import ProvenanceError, create_verifier
+        try:
+            verifier=create_verifier(args.key,args.certificate_identity,args.certificate_oidc_issuer)
+            statements=verifier.verify(args.image,require_complete_evidence=args.require_complete)
+        except ValueError as exc:
+            parser.error(str(exc))
+        except ProvenanceError as exc:
+            print(f"Provenance verification failed: {exc}",file=sys.stderr)
+            raise SystemExit(1)
+        complete=sum(
+            1 for statement in statements
+            if statement["predicate"]["buildDefinition"]["internalParameters"]["evidence"]["complete"]
+        )
+        print(f"Verified {len(statements)} provenance attestation(s) for {args.image}; {complete} record complete evidence.")
+        return
+
     if args.cmd=="validate" and args.validate_cmd=="image":
         _validate_image_command(vi, args)
         return
@@ -523,6 +552,12 @@ def main():
         'generate_sbom': args.generate_sbom,
         'system_packages': args.system_packages,
         'detect_system_packages': args.detect_system_packages,
+        'provenance': args.provenance,
+        'provenance_require_complete': args.provenance_require_complete,
+        'attest_provenance': getattr(args,"attest_provenance",None),
+        'provenance_verify_key': getattr(args,"provenance_verify_key",None),
+        'provenance_certificate_identity': getattr(args,"provenance_certificate_identity",None),
+        'provenance_certificate_oidc_issuer': getattr(args,"provenance_certificate_oidc_issuer",None),
         'sign': getattr(args,"sign",None),
         'sign_provider': getattr(args,"sign_provider",None),
         'sign_key': getattr(args,"sign_key",None),
@@ -621,6 +656,10 @@ def main():
         parser.error("--sign requires --push; local-only image signing is not supported.")
     if cfg.sign and cfg.dry_run:
         parser.error("--sign cannot be used with --dry-run.")
+    if cfg.provenance and cfg.dry_run:
+        parser.error("--provenance cannot be used with --dry-run.")
+    if cfg.attest_provenance and not push:
+        parser.error("--attest-provenance requires --push.")
 
     validate = args.cmd=="build" and args.validate
     if validate and cfg.dry_run:
