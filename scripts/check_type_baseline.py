@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,8 +46,11 @@ def main():
     parser.add_argument("--write-baseline", action="store_true",
                         help="Replace reviewed debt; inspect the diff before committing")
     args = parser.parse_args()
+    if sys.version_info[:2] != (3, 11):
+        raise SystemExit("Run the type baseline with Python 3.11, matching the required CI job")
     result = subprocess.run(
-        ["pyright", "--outputjson"], cwd=ROOT, capture_output=True, text=True,
+        ["pyright", "--pythonpath", sys.executable, "--outputjson"],
+        cwd=ROOT, capture_output=True, text=True,
         encoding="utf-8", timeout=180, check=False,
     )
     if result.returncode not in {0, 1}:

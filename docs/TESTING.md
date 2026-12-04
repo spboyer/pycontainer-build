@@ -9,9 +9,9 @@ core-selected change. It runs lint across tracked project Python, checks basic
 Pyright diagnostics in `src/pycontainer`, and checks Python comment tokens:
 
 ```shell
-uv sync --locked --group lint --group test
+uv sync --python 3.11 --locked --group lint --group test
 uv run --locked --group lint ruff check .
-uv run --locked --group lint --group test python scripts/check_type_baseline.py
+uv run --python 3.11 --locked --group lint --group test python scripts/check_type_baseline.py
 uv run --locked --group test python -m pytest tests/test_analysis_policy.py -q
 ```
 
@@ -36,10 +36,13 @@ records file/rule/message/source fingerprints with multiplicity, not line
 numbers: moved statements survive, changed/new errors fail, and resolved
 entries fail as stale. It cannot baseline unused type suppressions.
 Use the locked lint **and test** groups (pip types affect the report).
+Run the type-baseline command on Python 3.11, matching its CI job; the checker
+passes that interpreter explicitly to Pyright so optional standard-library
+imports do not vary with the developer's default Python version.
 After resolving errors, explicitly regenerate and review the deletion-only diff:
 
 ```shell
-uv run --locked --group lint --group test python scripts/check_type_baseline.py --write-baseline
+uv run --python 3.11 --locked --group lint --group test python scripts/check_type_baseline.py --write-baseline
 ```
 
 Adding debt needs issue-backed review; never refresh a baseline just to turn CI
