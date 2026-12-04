@@ -5,6 +5,7 @@ import shutil
 import sys
 import tarfile
 import traceback
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -285,13 +286,28 @@ def _stub_builder(tmp_path, monkeypatch, context, value, retained):
         tmp_path / "build", monkeypatch, context,
         strip_type_stubs=True, build_args={"STUB": value},
     )
-    if retained:
+    if retained == "copy":
+        builder = ImageBuilder(replace(builder.config, build_args=None))
+    elif retained:
         # Resolved values stay redacted after the public field is cleared.
         builder.config.build_args = None
     return builder
 
 
-@pytest.mark.parametrize("retained", [False, True])
+def test_strip_type_stubs_preserves_log_redact_callback(tmp_path, caplog):
+    site = tmp_path / "site-packages"
+    _site_packages(site)
+
+    with caplog.at_level(logging.WARNING):
+        strip_type_stubs(
+            site, log_redact=lambda text: text.replace("Django_Stubs", "<redacted>")
+        )
+
+    assert "Keeping <redacted>-1.0.dist-info" in caplog.text
+    assert "Django_Stubs" not in caplog.text
+
+
+@pytest.mark.parametrize("retained", [False, True, "copy"])
 def test_builder_redacts_build_argument_values_in_kept_stub_warning(
     tmp_path, monkeypatch, caplog, retained
 ):
@@ -307,7 +323,25 @@ def test_builder_redacts_build_argument_values_in_kept_stub_warning(
     assert "Django_Stubs" not in caplog.text
 
 
-@pytest.mark.parametrize("retained", [False, True])
+def test_builder_redacts_kept_stub_warning_after_arguments_are_cleared(
+    tmp_path, monkeypatch, caplog
+):
+    context = tmp_path / "context"
+    _site_packages(context / ".venv" / "Lib" / "site-packages")
+    (context / "app.py").write_text("print('app')\n")
+    builder = _builder(
+        tmp_path, monkeypatch, context, strip_type_stubs=True,
+        build_args={"STUB": "Django_Stubs"},
+    )
+
+    with caplog.at_level(logging.WARNING):
+        ImageBuilder(replace(builder.config, build_args=None)).build()
+
+    assert "Keeping <redacted>-1.0.dist-info" in caplog.text
+    assert "Django_Stubs" not in caplog.text
+
+
+@pytest.mark.parametrize("retained", [False, True, "copy"])
 def test_builder_redacts_build_argument_values_in_stub_errors(
     tmp_path, monkeypatch, retained
 ):
@@ -326,7 +360,7 @@ def test_builder_redacts_build_argument_values_in_stub_errors(
     assert error.value.__cause__ is None and error.value.__context__ is None
 
 
-@pytest.mark.parametrize("retained", [False, True])
+@pytest.mark.parametrize("retained", [False, True, "copy"])
 def test_builder_redacts_build_argument_values_in_stub_os_errors(
     tmp_path, monkeypatch, retained
 ):

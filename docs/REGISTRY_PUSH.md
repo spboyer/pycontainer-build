@@ -223,9 +223,11 @@ registry-ca-file = "corp-root-ca.pem"
   whitespace/control characters, invalid percent escapes, embedded credentials,
   and fragments. Error URLs omit userinfo, queries and fragments; unparseable
   URLs are reported with a fixed placeholder.
-- `Authorization`, `Proxy-Authorization`, and `Cookie` are removed when a
-  redirect changes scheme, host, or effective port (an omitted port equals its
-  scheme default). Blob storage redirects are always fetched without credentials.
+- Registry control requests retain `Authorization`, `Proxy-Authorization`, and
+  `Cookie` on same-origin redirects. These headers are removed when a redirect
+  changes scheme, host, or effective port (an omitted port equals its scheme
+  default). Token-exchange and blob-storage redirects are always fetched
+  without credentials.
 - Each client reuses one verifying TLS context and request opener. Its
   non-redirecting blob opener is created once under a lock on first pull,
   using that same context; push-only clients never construct it. Concurrent

@@ -13,6 +13,7 @@ import sys
 import tarfile
 import traceback
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -791,7 +792,7 @@ def test_grouping_strips_stubs_and_caches_the_result(tmp_path, monkeypatch, inde
     ]
 
 
-@pytest.mark.parametrize("retained", [False, True])
+@pytest.mark.parametrize("retained", [False, True, "copy"])
 def test_grouping_redacts_kept_stub_warning(tmp_path, monkeypatch, indexes, caplog, retained):
     context = _stub_fixture(tmp_path, indexes, stub_only=False)
     builder = _builder(
@@ -799,7 +800,9 @@ def test_grouping_redacts_kept_stub_warning(tmp_path, monkeypatch, indexes, capl
         dependency_layer_strategy="explicit", strip_type_stubs=True,
         build_args={"STUB": "types_test"},
     )
-    if retained:
+    if retained == "copy":
+        builder = ImageBuilder(replace(builder.config, build_args=None))
+    elif retained:
         builder.config.build_args = None
 
     with caplog.at_level(logging.WARNING):
@@ -809,7 +812,7 @@ def test_grouping_redacts_kept_stub_warning(tmp_path, monkeypatch, indexes, capl
     assert "types_test" not in caplog.text
 
 
-@pytest.mark.parametrize("retained", [False, True])
+@pytest.mark.parametrize("retained", [False, True, "copy"])
 def test_grouping_redacts_stub_errors(tmp_path, monkeypatch, indexes, retained):
     context = _stub_fixture(tmp_path, indexes, stub_only=True)
     builder = _builder(
@@ -817,7 +820,9 @@ def test_grouping_redacts_stub_errors(tmp_path, monkeypatch, indexes, retained):
         dependency_layer_strategy="explicit", strip_type_stubs=True,
         build_args={"STUB": "types_test"},
     )
-    if retained:
+    if retained == "copy":
+        builder = ImageBuilder(replace(builder.config, build_args=None))
+    elif retained:
         builder.config.build_args = None
     original_rmtree = dependencies_module.shutil.rmtree
 

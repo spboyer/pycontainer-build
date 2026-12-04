@@ -1,6 +1,7 @@
 import errno
 import fnmatch
 import hashlib
+import io
 import os
 import stat
 import time
@@ -25,6 +26,7 @@ DEFAULT_CONTEXT_EXCLUDES = (
     "**/.pycontainer",
     "**/.cache",
     "**/.hypothesis",
+    "**/.ipynb_checkpoints",
     "**/build",
     "**/dist",
     "**/tests",
@@ -36,6 +38,27 @@ DEFAULT_CONTEXT_EXCLUDES = (
     "**/*_test.py",
 )
 VIRTUALENV_EXCLUDES = ("**/.venv", "**/venv", "**/env")
+MAX_PROJECT_FILE_BYTES = 16 * 1024 * 1024
+
+
+class FileTooLargeError(ValueError):
+    """Raised when a file read into memory exceeds its size bound."""
+
+
+def read_bytes_limited(path, limit=None):
+    """Read a whole file into memory, refusing files larger than ``limit`` bytes."""
+    limit = MAX_PROJECT_FILE_BYTES if limit is None else limit
+    with open(path, "rb") as source:
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise FileTooLargeError(f"{path} is larger than {limit} bytes.")
+    return data
+
+
+def read_text_limited(path, limit=None, encoding=None):
+    """Bounded equivalent of ``Path.read_text``: same decoding and newline handling."""
+    data = read_bytes_limited(path, limit)
+    return io.TextIOWrapper(io.BytesIO(data), encoding=encoding).read()
 
 
 def ensure_dir(path):
@@ -227,13 +250,15 @@ def _check_selected_link(base, path, relative):
         )
 
 
-def iter_files(base, relative_paths, *, exclude_paths=None, exclude_defaults=True):
+def iter_files(
+    base, relative_paths, *, exclude_paths=None, exclude_defaults=True, file_filter=None
+):
     """Yield unique context files, pruning excluded directories during traversal.
 
     Directory symlinks and junctions are never followed: an include path that
     names or traverses one is rejected and nested ones are pruned. Selected
     file symlinks must use a relative target resolving to a file inside the
-    context.
+    context. ``file_filter``, when provided, runs before file validation.
     """
     base = Path(base)
     excludes = list(DEFAULT_CONTEXT_EXCLUDES) if exclude_defaults else []
@@ -276,6 +301,7 @@ def iter_files(base, relative_paths, *, exclude_paths=None, exclude_defaults=Tru
                     if (
                         relative_name not in seen
                         and not path_is_excluded(child_relative, excludes)
+                        and (file_filter is None or file_filter(child, child_relative))
                         and selected(child, child_relative)
                     ):
                         seen.add(relative_name)
@@ -286,6 +312,7 @@ def iter_files(base, relative_paths, *, exclude_paths=None, exclude_defaults=Tru
             if (
                 relative_name not in seen
                 and not path_is_excluded(child_relative, excludes)
+                and (file_filter is None or file_filter(absolute, child_relative))
                 and selected(absolute, child_relative)
             ):
                 seen.add(relative_name)
