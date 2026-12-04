@@ -1659,7 +1659,7 @@ This style is intentional for the experimental phase.
 - **OCI Image Spec**: [opencontainers/image-spec](https://github.com/opencontainers/image-spec)
 - **Docker Registry v2 API**: [Docker Registry HTTP API V2](https://docs.docker.com/registry/spec/api/)
 - **.NET Native Containers**: [Announcing built-in container support](https://devblogs.microsoft.com/dotnet/announcing-builtin-container-support-for-the-dotnet-sdk/)
-- **Project Tracking**: See `IMPLEMENTATION_PLAN.md` for detailed roadmap
+- **Project Tracking**: See the [dated maintenance plan](docs/plans/2026-11-19-maintenance-plan.md) and [roadmap #66](https://github.com/spboyer/pycontainer-build/issues/66)
 
 ---
 
