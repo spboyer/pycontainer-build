@@ -23,12 +23,14 @@ CODED = re.compile(
 )
 
 
-def comment_violations(source):
+def comment_violations(source, *, type_checked=True):
     errors = []
     for token in tokenize.generate_tokens(io.StringIO(source).readline):
         if token.type != tokenize.COMMENT:
             continue
         text = token.string
+        if not type_checked and re.search(r"\b(?:type|pyright):\s*ignore\b", text):
+            errors.append(f"{token.start[0]}: type suppressions require a file checked by Pyright")
         if SUPPRESSION.search(text):
             match = CODED.search(text)
             if not match or not ISSUE.search(match[1]) or not ISSUE.sub("", match[1]).strip(" ;."):
@@ -63,16 +65,22 @@ def test_policy_preserves_docstrings_constraints_and_tracked_exceptions(source):
     assert not comment_violations(source)
 
 
+def test_type_suppressions_cannot_escape_unused_checks_outside_core():
+    source = "x = 1  # pyright: ignore[reportArgumentType] -- typing gap; https://github.com/o/r/issues/1"
+    assert comment_violations(source, type_checked=False)
+
+
 def test_tracked_python_comments_follow_policy():
     paths = subprocess.run(
-        ["git", "ls-files", "-z", "--", "*.py"], cwd=ROOT,
+        ["git", "ls-files", "-z", "--", "*.py", "*.pyi"], cwd=ROOT,
         capture_output=True, check=True, timeout=10,
     ).stdout.decode("utf-8").split("\0")
     errors = []
     for name in paths:
         if name and (ROOT / name).is_file():
             errors.extend(f"{name}:{error}" for error in comment_violations(
-                (ROOT / name).read_text(encoding="utf-8")
+                (ROOT / name).read_text(encoding="utf-8"),
+                type_checked=name.startswith("src/pycontainer/"),
             ))
     assert not errors, "\n".join(errors)
 

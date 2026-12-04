@@ -22,6 +22,8 @@ of FIX's unconditional ban. Docstrings and comments explaining real constraints
 stay. Commented-out code and blanket/unused suppressions fail. An inline
 suppression must name rule codes and use `-- reason; https://github.com/OWNER/REPO/issues/N`.
 This applies to `noqa`, `type: ignore[...]` and `pyright: ignore[...]`.
+Type suppressions are permitted only inside the Pyright-checked core; outside
+that scope CI cannot prove they are necessary, so the token check rejects them.
 
 The explicitly listed core integrations may import subprocess/socket/HTTP
 APIs; tests and verification scripts may spawn tools and loopback servers.
