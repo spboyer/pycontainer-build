@@ -20,9 +20,10 @@ same Python environment as the Hatch CLI:
 pip install hatch hatch-pycontainer
 ```
 
-Until the core package is published to PyPI, install both packages from a
-repository checkout. Because Hatch builds in an isolated environment, the
-project's `build-system.requires` must also point at that checkout:
+For source development or before the separately released plugin is published,
+install both packages from a repository checkout. The plugin accepts core 0.3.1
+through 0.4.x. Because Hatch builds in an isolated environment, the project's
+`build-system.requires` must also point at that checkout:
 
 ```bash
 python -m pip install hatch
@@ -123,6 +124,10 @@ no-cache = false
 
 # Preview without building
 dry-run = false
+
+# Image User (user, uid, user:group, uid:gid, uid:group or user:gid);
+# unset inherits the base image's user. Metadata only.
+user = "1000:1000"
 
 # Environment variables
 [tool.hatch.build.hooks.pycontainer.env]
@@ -390,7 +395,7 @@ MIT License - See LICENSE file for details
 
 ## Contributing
 
-Contributions welcome! Please see [CONTRIBUTING.md](../../CONTRIBUTING.md) for guidelines.
+Contributions welcome! Please see [contributor guidance](../../AGENTS.md) for guidelines.
 
 ## Related Projects
 

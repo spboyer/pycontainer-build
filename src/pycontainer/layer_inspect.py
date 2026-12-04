@@ -903,7 +903,7 @@ def inspect_image(
     with tempfile.TemporaryDirectory(prefix="pycontainer-inspect-") as temporary:
         blobs = Path(temporary)
         with open_local_image_source(
-            reference, blobs, blobs / "output", os_name, arch, variant, quiet=True
+            reference, blobs, blobs / "output", os_name, arch, variant, progress=lambda _: None
         ) as source:
             manifest, manifest_digest, selected_variant = _select_manifest(source, platform)
             config_ref, _, resolved_platform, descriptors, diff_ids, created_by = _load_config(

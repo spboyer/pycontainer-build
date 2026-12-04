@@ -14,7 +14,7 @@ pycontainer inspect IMAGE [--platform OS/ARCH[/VARIANT]] [--files | --layer N ..
 | `IMAGE` | Meaning |
 |---------|---------|
 | `dist/image` | A directory containing an `oci-layout` file, such as pycontainer output |
-| `oci:<dir>[:<ref>]` | An OCI layout entry by `org.opencontainers.image.ref.name` |
+| `oci:<dir>[:<ref>]` | An OCI layout entry by `org.opencontainers.image.ref.name` or `io.containerd.image.name` |
 | `oci:<dir>@sha256:<digest>` | An OCI layout entry by manifest or index digest |
 | `docker-archive:<file>[:<repo-tag>]` | An uncompressed `docker save` archive entry |
 
@@ -27,13 +27,14 @@ rejected; copy them locally first, for example with
 index that lists more than one manifest is an error that names the available
 platforms; inspection never picks one silently. For a single image,
 `--platform` is optional and, when given, must match the image config.
+Nested indexes are not supported by inspection.
 
 ## Output
 
 The default text report shows, for every layer:
 
 - the layer digest and its compressed (stored) size;
-- the uncompressed tar size and its verified DiffID;
+- the uncompressed tar size; its verified DiffID is included in JSON output;
 - the number of tar members and how many paths it added, modified, and deleted;
 - the `created_by` history step when the config history maps one-to-one onto
   the layers.

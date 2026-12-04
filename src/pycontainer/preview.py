@@ -12,7 +12,7 @@ A result is reported as identical, changed, added or removed only when the
 evidence supports it; otherwise it is ``unknown``.
 """
 import contextlib
-import dataclasses
+import copy
 import hashlib
 import json
 import sys
@@ -23,9 +23,17 @@ from typing import Dict, List, Optional, Tuple
 
 from .auth import get_registry_auth
 from .blob_store import digest_filename
-from .builder import ImageBuilder, parse_platform, parse_platform_variant, write_app_files
-from .config import BuildConfig
-from .fs_utils import iter_files
+from .builder import (
+    DEFAULT_REQUIREMENTS_FILE,
+    SQUASH_HISTORY_CREATOR,
+    ImageBuilder,
+    parse_platform,
+    parse_platform_variant,
+    write_app_files,
+)
+from .config import BuildConfig, canonical_registry
+from .dependencies import _scan_requirements, reject_shipped_credentials
+from .fs_utils import select_context_files
 from .layer_inspect import (
     INSPECTION_ERRORS,
     Entry,
@@ -58,8 +66,8 @@ APP_LAYER_KINDS = {"file", "symlink", "hardlink"}
 DEPENDENCY_ENV = ("PATH", "PYTHONPATH")
 PROVENANCE_NOTES = {
     EXACT: "The planned application layer DiffID equals the baseline's final layer DiffID.",
-    POSITIONAL: "The planned base DiffIDs are the baseline's lower layers, so its upper layers are the "
-                "dependency and application layers.",
+    POSITIONAL: "The planned base DiffIDs match the baseline's lower layers and its final layer looks "
+                "like an application layer, but its original purpose is unverified.",
     INFERRED: "The baseline's final layer has the shape of an application layer under its WorkingDir; "
               "file changes are inferred from that layer alone.",
     NO_PROVENANCE: "The baseline's application layer could not be identified; application changes are unknown.",
@@ -72,6 +80,8 @@ LIMITS = (
     "owner and link target; modification times are not compared.",
     "Non-reproducible builds can embed modification times or reuse cached layers, so exact application "
     "identity cannot be established.",
+    "Positional and shape-based file comparisons are inferred; the original layer purpose is not verified.",
+    "Squashed dependency layers and signature, scanning, or runtime checks are not resolved by preview.",
     "Environment values are never printed.",
 )
 
@@ -140,11 +150,14 @@ class _RegistrySource:
         return self.client.pull_blob(digest, dest_path, expected_size)
 
 
-def _registry_client(registry: str, repository: str, config: BuildConfig) -> RegistryClient:
-    auth = get_registry_auth(registry)
+def _registry_client(registry: str, repository: str, config: BuildConfig, *, base: bool = False) -> RegistryClient:
+    log_options = {"log_redact": config.redact} if config.build_args else {}
+    auth_options = {"include_generic_environment": False} if base else {}
+    auth = get_registry_auth(registry, **auth_options, **log_options)
     return RegistryClient(
         registry, repository, auth_token=auth.bearer_token, username=auth.username, password=auth.password,
         insecure=registry.lower() in config.insecure_registries, ca_file=config.registry_ca_file,
+        **log_options,
     )
 
 
@@ -196,10 +209,14 @@ def _parse_baseline(baseline: str):
 
 
 @contextlib.contextmanager
-def _open_source(local, remote, blobs: Path, platform: str, config: BuildConfig):
+def _open_source(local, remote, blobs: Path, platform: str, config: BuildConfig, *, base: bool = False):
     if remote is not None:
         registry, repository, reference = remote
-        yield _RegistrySource(_registry_client(registry, repository, config), reference,
+        client = (
+            _registry_client(registry, repository, config, base=True)
+            if base else _registry_client(registry, repository, config)
+        )
+        yield _RegistrySource(client, reference,
                               f"{registry}/{repository}{'@' if reference.startswith('sha256:') else ':'}{reference}")
         return
     os_name, arch = parse_platform(platform)
@@ -210,13 +227,17 @@ def _open_source(local, remote, blobs: Path, platform: str, config: BuildConfig)
 
 def _resolve_base(base_image: str, remote_allowed: bool, blobs: Path, platform: str, config: BuildConfig):
     """Return (base config, reason) for the planned base, or (None, reason) when it is not resolved."""
+    if config.base_image_trust is not None:
+        return None, "Required base-image trust is not verified during preview; the planned base was not resolved."
     local = parse_local_image_reference(base_image)
     if local is None and not remote_allowed:
         return None, ("The planned base is a registry image and a local baseline is compared offline; "
                       "the base was not resolved.")
     remote = None if local else parse_image_reference(base_image)
+    if remote and canonical_registry(remote[0]) in config.registry_mirrors:
+        return None, "The planned base uses a registry mirror; preview does not resolve mirrored bases."
     blobs.mkdir()
-    with _open_source(local, remote, blobs, platform, config) as source:
+    with _open_source(local, remote, blobs, platform, config, base=True) as source:
         manifest, _, variant = _select_manifest(source, platform)
         config = _load_config(source, manifest, blobs, platform, variant)[1]
     return config, None
@@ -240,6 +261,9 @@ def _app_shape(records, workdir) -> Optional[Dict[str, Entry]]:
     entries = {}
     for path, entry, whiteout in records:
         if whiteout or entry is None or entry.kind not in APP_LAYER_KINDS or not path.startswith(prefix):
+            return None
+        dependency_path = prefix + ".python"
+        if path == dependency_path or path.startswith(dependency_path + "/"):
             return None
         entries[path] = entry
     return entries or None
@@ -281,33 +305,40 @@ def _env(items) -> Dict[str, str]:
     return {item.split("=", 1)[0]: item.split("=", 1)[1] for item in items or [] if isinstance(item, str) and "=" in item}
 
 
-def _planned_settings(cfg: BuildConfig, base_config: Optional[Dict]) -> Tuple[Dict, set]:
+def _planned_settings(cfg: BuildConfig, base_config: Optional[Dict], generated_labels: Dict) -> Tuple[Dict, set]:
     """Return the predicted config fields and the names whose planned value cannot be established."""
-    entry = cfg.entrypoint or detect_entrypoint(cfg.context_dir)
+    if cfg.entrypoint is not None:
+        entry = cfg.entrypoint
+    elif cfg.cmd is not None:
+        entry = None
+    else:
+        entry = detect_entrypoint(cfg.context_dir)
     os_name, arch = parse_platform(cfg.platform)
     unknown = {f"Env.{name}" for name in DEPENDENCY_ENV} if cfg.include_deps else set()
+    predicted = build_config_json(
+        arch, os_name, dict(cfg.env), cfg.workdir, entry, cfg.exposed_ports,
+        labels=cfg.labels, user=cfg.user, cmd=cfg.cmd, base_config=base_config,
+        layer_diff_ids=[], stop_signal=cfg.stop_signal, volumes=cfg.volumes,
+        generated_labels=generated_labels, healthcheck=cfg.healthcheck,
+    )["config"]
     if base_config is not None:
-        predicted = build_config_json(arch, os_name, dict(cfg.env), cfg.workdir, entry, cfg.exposed_ports,
-                                      labels=cfg.labels, user=cfg.user, cmd=cfg.cmd, base_config=base_config,
-                                      layer_diff_ids=[])["config"]
         return predicted, unknown
-    predicted = {"WorkingDir": cfg.workdir, "Env": [f"{k}={v}" for k, v in cfg.env.items()],
-                 "Labels": dict(cfg.labels or {})}
     unknown |= {"Env.*", "Labels.*"}
-    if entry and entry[0] not in SHELLS:
-        predicted["Entrypoint"] = entry
-    else:
+    if entry is None:
+        unknown.add("Entrypoint")
+    elif entry and entry[0] in SHELLS and cfg.cmd is None:
         unknown |= {"Entrypoint", "Cmd"}
-    for name, value in (("Cmd", cfg.cmd), ("User", cfg.user)):
-        if value:
-            predicted[name] = value
-            unknown.discard(name)
-        else:
-            unknown.add(name)
-    if cfg.exposed_ports:
-        predicted["ExposedPorts"] = {f"{port}/tcp": {} for port in cfg.exposed_ports}
-    else:
+    if cfg.cmd is None:
+        unknown.add("Cmd")
+    if not cfg.user:
+        unknown.add("User")
+    if not cfg.exposed_ports:
         unknown.add("ExposedPorts")
+    if not cfg.stop_signal:
+        unknown.add("StopSignal")
+    if cfg.healthcheck is None:
+        unknown.add("Healthcheck")
+    unknown.add("Volumes")
     return predicted, unknown
 
 
@@ -334,7 +365,8 @@ def _compare(name: str, before, after, known: bool, redact: bool = False) -> Opt
 def _settings(baseline_config: Dict, predicted: Dict, unknown: set) -> List[Dict]:
     before = baseline_config.get("config") if isinstance(baseline_config.get("config"), dict) else {}
     results = []
-    for field in ("WorkingDir", "Entrypoint", "Cmd", "User", "ExposedPorts"):
+    for field in ("WorkingDir", "Entrypoint", "Cmd", "User", "ExposedPorts",
+                  "StopSignal", "Volumes", "Healthcheck"):
         results.append(_compare(field, before.get(field), predicted.get(field), field not in unknown))
     for group, values, redact in (("Env", _env, True), ("Labels", lambda v: v if isinstance(v, dict) else {}, False)):
         old, new = values(before.get(group)), values(predicted.get(group))
@@ -346,17 +378,30 @@ def _settings(baseline_config: Dict, predicted: Dict, unknown: set) -> List[Dict
 
 
 def _planned_builder(cfg: BuildConfig) -> ImageBuilder:
-    return ImageBuilder(dataclasses.replace(cfg, dry_run=True, use_cache=False))
+    plan = copy.deepcopy(cfg)
+    plan.dry_run = True
+    plan.use_cache = False
+    return ImageBuilder(plan)
 
 
 def preview_image(cfg: BuildConfig, baseline: str) -> Dict:
     """Compare the image ``cfg`` would build with ``baseline`` and return a JSON-serializable report."""
-    parse_platform(cfg.platform)
+    platforms = cfg.target_platforms()
+    if len(platforms) != 1:
+        raise PreviewError("Preview requires a single target platform; select one with --platform.")
     local, remote = _parse_baseline(baseline)
     builder = _planned_builder(cfg)
     plan = builder.config
-    files = list(iter_files(Path(plan.context_dir), builder.context_include_paths,
-                            exclude_paths=builder.context_excludes, exclude_defaults=plan.exclude_defaults))
+    plan.platform = platforms[0]
+    context = Path(plan.context_dir)
+    files = select_context_files(context, builder.context_include_paths, builder.context_excludes)
+    requirement_files = [context / (plan.requirements_file or DEFAULT_REQUIREMENTS_FILE)]
+    if plan.include_deps:
+        with contextlib.redirect_stdout(sys.stderr):
+            source_kind, source = builder._dependency_source()
+        if source_kind == "requirements":
+            _, requirement_files, _ = _scan_requirements(context / source, context)
+    reject_shipped_credentials(files, context, requirement_files)
     planned_diff_id, planned_entries = plan_app_layer(files, plan.workdir, plan.reproducible)
 
     with tempfile.TemporaryDirectory(prefix="pycontainer-preview-") as temporary, \
@@ -385,6 +430,12 @@ def preview_image(cfg: BuildConfig, baseline: str) -> Dict:
 
     baseline_workdir = (config.get("config") or {}).get("WorkingDir") if isinstance(config.get("config"), dict) else None
     shaped = _app_shape(records, baseline_workdir)
+    history = config.get("history")
+    if isinstance(history, list) and any(
+        isinstance(entry, dict) and entry.get("created_by") == SQUASH_HISTORY_CREATOR
+        for entry in history
+    ):
+        shaped = None
     upper = len(diff_ids) - len(base_ids) if base_ids is not None and diff_ids[:len(base_ids)] == base_ids else None
 
     if base_ids is None:
@@ -394,7 +445,10 @@ def preview_image(cfg: BuildConfig, baseline: str) -> Dict:
     else:
         base = {"status": CHANGED, "reason": "The planned base DiffIDs are not the baseline's lower layers."}
 
-    if plan.reproducible and planned_diff_id == diff_ids[-1]:
+    squashed = plan.squash and plan.include_deps
+    if squashed:
+        provenance = NO_PROVENANCE
+    elif plan.reproducible and planned_diff_id == diff_ids[-1]:
         provenance = EXACT
     elif upper in (1, 2) and shaped is not None:
         provenance = POSITIONAL
@@ -409,33 +463,28 @@ def preview_image(cfg: BuildConfig, baseline: str) -> Dict:
         changes = None
     else:
         changes = _file_changes(shaped, planned_entries)
-        if provenance == INFERRED:
-            for change in changes:
-                change["inferred"] = True
+        for change in changes:
+            change["inferred"] = True
 
     if provenance == EXACT:
         app = {"status": IDENTICAL, "reason": PROVENANCE_NOTES[EXACT]}
-    elif provenance == POSITIONAL and changes:
-        app = {"status": CHANGED, "reason": f"{len(changes)} application paths differ."}
-    elif provenance == POSITIONAL and plan.reproducible:
-        app = {"status": CHANGED, "reason": "No compared file metadata differs, but the layer DiffID does "
-                                            "(member order, names or tar headers changed)."}
-    elif provenance == POSITIONAL:
-        app = {"status": UNKNOWN, "reason": "Non-reproducible builds embed modification times and may reuse a "
-                                            "cached layer, so the layer bytes cannot be predicted."}
+    elif squashed:
+        app = {"status": UNKNOWN, "reason": "The dependency and application layers may be squashed together."}
     else:
         app = {"status": UNKNOWN, "reason": PROVENANCE_NOTES[provenance]}
 
     if plan.include_deps:
         deps = {"status": UNKNOWN, "reason": "Dependencies are staged at build time and were not resolved."}
-    elif upper == 2 and provenance in (EXACT, POSITIONAL):
-        deps = {"status": REMOVED, "reason": "The baseline has a dependency layer; the plan stages none."}
-    elif upper == 1 and provenance in (EXACT, POSITIONAL):
+    elif upper == 1 and provenance == EXACT:
         deps = {"status": IDENTICAL, "reason": "Neither the baseline nor the plan has a dependency layer."}
     else:
         deps = {"status": UNKNOWN, "reason": "The baseline's dependency layer could not be identified."}
 
-    predicted, unknown = _planned_settings(plan, base_config)
+    predicted, unknown = _planned_settings(plan, base_config, builder.release_notes_labels)
+    provenance_reason = (
+        "The dependency and application layers may be squashed together."
+        if squashed else PROVENANCE_NOTES[provenance]
+    )
     return {
         "baseline": {
             "reference": baseline, "image": source_name, "source": "registry" if remote else "local",
@@ -445,12 +494,12 @@ def preview_image(cfg: BuildConfig, baseline: str) -> Dict:
         },
         "plan": {
             "baseImage": plan.base_image, "platform": plan.platform, "workdir": plan.workdir,
-            "reproducible": plan.reproducible, "includeDeps": plan.include_deps,
+            "reproducible": plan.reproducible, "includeDeps": plan.include_deps, "squash": plan.squash,
             "useCache": cfg.use_cache,
-            "appLayerDiffId": planned_diff_id if plan.reproducible else None,
+            "appLayerDiffId": planned_diff_id if plan.reproducible and not squashed else None,
             "files": len(planned_entries),
         },
-        "provenance": {"level": provenance, "reason": PROVENANCE_NOTES[provenance]},
+        "provenance": {"level": provenance, "reason": provenance_reason},
         "components": {"base": base, "dependencies": deps, "application": app},
         "files": changes,
         "settings": _settings(config, predicted, unknown),
@@ -479,7 +528,8 @@ def render_text(result: Dict) -> str:
     if files is None:
         lines.append("Application files: unknown")
     else:
-        lines.append(f"Application files: {len(files)} changed")
+        kind = "inferred changes" if result["provenance"]["level"] in (POSITIONAL, INFERRED) else "changed"
+        lines.append(f"Application files: {len(files)} {kind}")
         marks = {ADDED: "A", MODIFIED: "M", DELETED: "D"}
         for change in files:
             detail = f" ({', '.join(change['reasons'])})" if change.get("reasons") else ""
@@ -499,12 +549,31 @@ def render_text(result: Dict) -> str:
     return "\n".join(lines)
 
 
+def _redact_report(value, redact, key=None, redact_keys=False):
+    if isinstance(value, str):
+        fixed = {IDENTICAL, CHANGED, UNKNOWN, ADDED, MODIFIED, DELETED, REMOVED,
+                 EXACT, POSITIONAL, INFERRED, NO_PROVENANCE, "local", "registry"}
+        return value if key in {"status", "change", "level", "source"} and value in fixed else redact(value)
+    if isinstance(value, list):
+        return [_redact_report(item, redact, redact_keys=redact_keys) for item in value]
+    if isinstance(value, dict):
+        dynamic = value.get("name") in ("Volumes", "Healthcheck")
+        return {
+            redact(name) if redact_keys else name: _redact_report(
+                item, redact, name, redact_keys or (dynamic and name in {"before", "after"})
+            )
+            for name, item in value.items()
+        }
+    return value
+
+
 def run_preview(cfg: BuildConfig, baseline: str, as_json: bool = False) -> Tuple[str, int]:
     """Run a preview for the CLI, returning (output, exit code); errors never produce a partial report."""
     try:
         result = preview_image(cfg, baseline)
     except (PreviewError, LayerInspectionError, *INSPECTION_ERRORS, tarfile.TarError, OSError) as error:
-        return f"error: {display(str(error))}", 1
+        return f"error: {display(cfg.redact(str(error)))}", 1
+    result = _redact_report(result, cfg.redact)
     if as_json:
         return json.dumps(result, indent=2), 0
     return render_text(result), 0

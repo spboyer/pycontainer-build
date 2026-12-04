@@ -24,6 +24,7 @@ from pycontainer.config_loader import load_config_file
 from pycontainer.framework import detect_framework
 from pycontainer.preview import plan_app_layer, preview_image, render_text, run_preview
 from pycontainer.registry_client import RegistryClient
+from pycontainer.squash import squash_layers
 
 from test_layer_inspect import MANIFEST_TYPE, Image, docker_archive, sha, tar
 
@@ -85,6 +86,24 @@ def test_planned_layer_matches_builder_bytes(built):
     assert all(item["status"] == "identical" for item in result["settings"])
 
 
+def test_unsupported_selected_file_is_not_silently_skipped(built, tmp_path, monkeypatch):
+    cfg, baseline = built
+    app = tmp_path / "ctx" / "src" / "app.py"
+    original = tarfile.TarFile.gettarinfo
+
+    def unsupported(archive, name=None, arcname=None, fileobj=None):
+        if name is not None and Path(name) == app:
+            return None
+        return original(archive, name, arcname, fileobj)
+
+    monkeypatch.setattr(tarfile.TarFile, "gettarinfo", unsupported)
+    output, code = run_preview(cfg, baseline)
+    assert code == 1
+    assert "src/app.py" in output and "unsupported" in output
+    with pytest.raises(ValueError, match="unsupported"):
+        ImageBuilder(cfg).build()
+
+
 def test_reports_adds_modifications_deletes_and_mode(built, tmp_path):
     cfg, baseline = built
     ctx = tmp_path / "ctx"
@@ -103,9 +122,12 @@ def test_reports_adds_modifications_deletes_and_mode(built, tmp_path):
     assert found["/app/src/util.py"]["change"] == "deleted"
     assert found["/app/src/new.py"]["change"] == "added"
     assert found["/app/pyproject.toml"]["reasons"] == ["mode"]
-    assert result["components"]["application"]["status"] == "changed"
+    assert result["components"]["application"]["status"] == "unknown"
+    assert result["components"]["dependencies"]["status"] == "unknown"
+    assert all(change["inferred"] for change in result["files"])
     assert result["components"]["base"]["status"] == "identical"
     text = render_text(result)
+    assert "Application files: 4 inferred changes" in text
     assert "M /app/src/app.py (content)" in text and "D /app/src/util.py" in text and "A /app/src/new.py" in text
 
 
@@ -124,6 +146,81 @@ def test_config_only_changes_redact_environment_values(built, tmp_path):
     assert setting(result, "ExposedPorts")["status"] == "added"
     for output in (json.dumps(result), render_text(result)):
         assert SECRET not in output and "rotated-value" not in output and "fresh-value" not in output
+
+
+def test_new_image_metadata_uses_build_config_semantics(tmp_path):
+    ctx = context(tmp_path / "ctx")
+    notes = ctx / "release.txt"
+    notes.write_text("first release")
+    cfg = config(
+        tmp_path, cmd=["python", "server.py"], stop_signal="SIGTERM", volumes=["/data"],
+        healthcheck={"mode": "exec", "command": ["python", "-c", "0"]},
+        release_notes_file="release.txt",
+    )
+    baseline = build(cfg)
+    unchanged = preview_image(cfg, baseline)
+    assert all(item["status"] == "identical" for item in unchanged["settings"])
+
+    notes.write_text("second release")
+    changed = config(
+        tmp_path, cmd=["python", "server.py"], stop_signal="SIGINT", volumes=["/cache"],
+        healthcheck={"mode": "none"}, release_notes_file="release.txt",
+    )
+    result = preview_image(changed, baseline)
+    assert setting(result, "StopSignal")["after"] == "SIGINT"
+    assert setting(result, "Volumes")["after"] == {"/cache": {}}
+    assert setting(result, "Healthcheck")["after"] == {"Test": ["NONE"]}
+    assert setting(result, "Labels.io.github.spboyer.pycontainer.release-notes")["after"] == "second release"
+    assert all(setting(result, name)["status"] == "changed" for name in (
+        "StopSignal", "Volumes", "Healthcheck",
+        "Labels.io.github.spboyer.pycontainer.release-notes",
+    ))
+
+
+@pytest.mark.parametrize("entrypoint", [None, []], ids=["inherit", "clear"])
+def test_command_does_not_invent_an_entrypoint(tmp_path, entrypoint):
+    context(tmp_path / "ctx")
+    cfg = config(tmp_path, cmd=["python", "server.py"], entrypoint=entrypoint)
+    result = preview_image(cfg, build(cfg))
+    assert all(item["status"] == "identical" for item in result["settings"])
+
+
+def test_resolved_build_arguments_are_not_expanded_twice(tmp_path):
+    context(tmp_path / "ctx")
+    cfg = config(
+        tmp_path, build_args={"VALUE": "${NOT_AN_ARGUMENT}$$"},
+        labels={"literal": "${VALUE}"},
+    )
+    baseline = build(cfg)
+    result = preview_image(cfg, baseline)
+    assert result["provenance"]["level"] == "exact"
+    assert cfg.labels["literal"] == "${NOT_AN_ARGUMENT}$$"
+    assert setting(result, "Labels.literal")["status"] == "identical"
+
+
+def test_cli_json_redacts_build_argument_values_without_corrupting_json(tmp_path):
+    context(tmp_path / "ctx")
+    secret = 'private"quote\\path'
+    cfg = config(tmp_path, build_args={"VALUE": secret}, labels={"literal": "${VALUE}"})
+    baseline = build(cfg)
+    output, code = run_preview(cfg, baseline, as_json=True)
+    assert code == 0
+    result = json.loads(output)
+    assert secret not in json.dumps(result, ensure_ascii=False)
+    assert setting(result, "Labels.literal")["after"] == "<redacted>"
+
+
+@pytest.mark.parametrize("secret", ["a", "identical", "exact", "local"])
+def test_short_build_arguments_do_not_corrupt_report_enums(tmp_path, secret):
+    context(tmp_path / "ctx")
+    cfg = config(tmp_path, build_args={"VALUE": secret}, labels={"literal": "${VALUE}"})
+    output, code = run_preview(cfg, build(cfg), as_json=True)
+    assert code == 0
+    result = json.loads(output)
+    assert result["baseline"]["source"] == "local"
+    assert result["provenance"]["level"] == "exact"
+    assert {component["status"] for component in result["components"].values()} == {"identical"}
+    assert all(item["status"] == "identical" for item in result["settings"])
 
 
 def test_workdir_change_reports_moved_files(built, tmp_path):
@@ -146,7 +243,7 @@ def test_root_workdir_reports_application_changes(tmp_path):
 
     result = preview_image(cfg, baseline)
     assert result["provenance"]["level"] == "positional"
-    assert result["components"]["application"]["status"] == "changed"
+    assert result["components"]["application"]["status"] == "unknown"
     assert {path: change["change"] for path, change in changes(result).items()} == {
         "/src/app.py": "modified",
         "/src/new.py": "added",
@@ -166,7 +263,8 @@ def test_non_reproducible_build_is_unknown_not_unchanged(tmp_path, use_cache):
     (tmp_path / "ctx" / "src" / "app.py").write_text("print('changed')\n")
     changed = preview_image(cfg, baseline)
     assert changed["provenance"]["level"] == "positional"
-    assert changed["components"]["application"]["status"] == "changed"
+    assert changed["components"]["application"]["status"] == "unknown"
+    assert all(change["inferred"] for change in changed["files"])
 
 
 def test_include_deps_marks_dependencies_and_paths_unknown(built, tmp_path):
@@ -176,6 +274,53 @@ def test_include_deps_marks_dependencies_and_paths_unknown(built, tmp_path):
     assert result["components"]["dependencies"]["status"] == "unknown"
     env = {item["name"]: item for item in result["settings"] if item["name"].startswith("Env.")}
     assert all(env[name]["status"] == "unknown" for name in ("Env.PATH", "Env.PYTHONPATH") if name in env)
+
+
+def test_squashed_dependencies_do_not_claim_an_exact_app_layer(tmp_path):
+    ctx = context(tmp_path / "ctx")
+    (ctx / "requirements.txt").write_text("package==1\n")
+    baseline = build(config(tmp_path))
+    result = preview_image(config(tmp_path, include_deps=True, squash=True), baseline)
+    assert result["components"]["application"]["status"] == "unknown"
+    assert result["plan"]["appLayerDiffId"] is None
+    assert result["files"] is None
+
+
+def test_excluded_symlink_target_is_rejected(built, tmp_path):
+    _, baseline = built
+    ctx = tmp_path / "ctx"
+    try:
+        os.symlink("util.py", ctx / "src" / "alias.py")
+    except (NotImplementedError, OSError) as error:
+        pytest.skip(f"Symlinks are unavailable here: {error}")
+    output, code = run_preview(config(tmp_path, exclude_paths=["src/util.py"]), baseline)
+    assert code == 1
+    assert "must target another selected file" in output
+
+
+def test_context_credentials_are_rejected_without_disclosing_them(built, tmp_path):
+    _, baseline = built
+    (tmp_path / "ctx" / ".netrc").write_text("machine example password synthetic-secret")
+    cfg = config(tmp_path, include_paths=["src", ".netrc"])
+    output, code = run_preview(cfg, baseline)
+    assert code == 1
+    assert "credentials file" in output
+    assert "synthetic-secret" not in output
+
+
+def test_nested_dependency_credentials_are_rejected(built, tmp_path):
+    _, baseline = built
+    ctx = tmp_path / "ctx"
+    (ctx / "input.txt").write_text("-r private.txt\n")
+    (ctx / "private.txt").write_text("--index-url https://user:synthetic-secret@example.com/simple\n")
+    cfg = config(
+        tmp_path, include_deps=True, requirements_file="input.txt",
+        include_paths=["src", "input.txt", "private.txt"],
+    )
+    output, code = run_preview(cfg, baseline)
+    assert code == 1
+    assert "literal credentials" in output
+    assert "synthetic-secret" not in output
 
 
 def test_changed_base_infers_application_changes(built, tmp_path):
@@ -199,6 +344,71 @@ def test_registry_base_with_local_baseline_is_not_resolved(built, tmp_path, monk
     assert result["provenance"]["level"] == "exact"
     assert result["components"]["application"]["status"] == "identical"
     assert setting(result, "User")["status"] == "unknown"
+
+
+def test_unknown_base_keeps_inherited_metadata_unknown(built, tmp_path):
+    _, baseline = built
+    cfg = config(
+        tmp_path, base_image="python:3.11-slim", entrypoint=[], cmd=[],
+        stop_signal="SIGTERM", volumes=["/data"], healthcheck={"mode": "none"},
+    )
+    result = preview_image(cfg, baseline)
+    assert setting(result, "Volumes")["status"] == "unknown"
+    assert setting(result, "StopSignal")["after"] == "SIGTERM"
+    assert setting(result, "Healthcheck")["after"] == {"Test": ["NONE"]}
+    assert setting(result, "Entrypoint")["status"] == "removed"
+    assert setting(result, "Cmd")["status"] == "removed"
+
+
+@pytest.mark.parametrize(
+    ("final_layer", "history", "shape_only"),
+    [
+        (tar(("app/.python/site-packages/pkg.py", b"dependency"), ("app/src/app.py", b"app")), None, False),
+        (tar(("app/src/app.py", b"app")), [{"created_by": "pycontainer-build --squash"}], False),
+        (None, None, True),
+    ],
+    ids=["dependency-path", "squash-history", "unmarked-layer"],
+)
+def test_squashed_baseline_is_not_identified_as_an_application_layer(
+    tmp_path, final_layer, history, shape_only
+):
+    context(tmp_path / "ctx")
+    cfg = config(tmp_path)
+    if shape_only:
+        dependency = tmp_path / "dependency.tar"
+        application = tmp_path / "application.tar"
+        squashed = tmp_path / "squashed.tar"
+        dependency.write_bytes(tar(("app/vendor/pkg.py", b"dependency")))
+        application.write_bytes(tar(("app/src/app.py", b"app")))
+        with squashed.open("wb") as stream:
+            squash_layers([dependency, application], stream)
+        final_layer = squashed.read_bytes()
+    layout = Image(tmp_path / "baseline")
+    layout.image([tar(("usr/bin/python3", b"python")), final_layer], history=history)
+    index_path = layout.root / "index.json"
+    index = json.loads(index_path.read_text())
+
+    def blob(descriptor):
+        return (layout.root / "blobs" / "sha256" / descriptor["digest"].split(":", 1)[1]).read_bytes()
+
+    manifest = json.loads(blob(index["manifests"][0]))
+    image_config = json.loads(blob(manifest["config"]))
+    image_config["config"]["WorkingDir"] = "/app"
+    manifest["config"] = layout.blob(json.dumps(image_config).encode(), "application/vnd.oci.image.config.v1+json")
+    descriptor = layout.blob(json.dumps(manifest).encode(), MANIFEST_TYPE)
+    descriptor["platform"] = index["manifests"][0]["platform"]
+    index["manifests"] = [descriptor]
+    index_path.write_text(json.dumps(index))
+
+    result = preview_image(cfg, f"oci:{layout.root}")
+    assert result["components"]["application"]["status"] == "unknown"
+    assert result["components"]["dependencies"]["status"] == "unknown"
+    if shape_only:
+        assert result["provenance"]["level"] == "positional"
+        assert result["files"]
+        assert all(change["inferred"] for change in result["files"])
+    else:
+        assert result["files"] is None
 
 
 def test_unidentifiable_application_layer_is_unknown(tmp_path):
@@ -240,6 +450,19 @@ def test_ambiguous_or_mismatched_platform_baselines_are_rejected(tmp_path):
     Image(tmp_path / "arm").image([tar(("app/a.py", b"a"))], arch="arm64")
     output, code = run_preview(config(tmp_path), f"oci:{tmp_path / 'arm'}")
     assert code == 1 and "linux/amd64" in output
+
+
+def test_multi_platform_plan_is_rejected_explicitly(built, tmp_path):
+    _, baseline = built
+    output, code = run_preview(config(tmp_path, platform="linux/amd64,linux/arm64"), baseline)
+    assert code == 1 and "single" in output.lower()
+
+
+def test_single_target_platform_is_normalized(built, tmp_path):
+    _, baseline = built
+    result = preview_image(config(tmp_path, platform=" linux/amd64,linux/amd64 "), baseline)
+    assert result["plan"]["platform"] == "linux/amd64"
+    assert result["provenance"]["level"] == "exact"
 
 
 def test_bare_registry_names_require_explicit_remote_prefix(tmp_path):
@@ -373,7 +596,7 @@ def registry(monkeypatch, layout, **options):
     server = FakeRegistry(layout, **options)
     clients = []
 
-    def factory(host, repository, config):
+    def factory(host, repository, config, *, base=False):
         authority = server.url.removeprefix("http://")
         client = RegistryClient(authority, repository, username="user", password="pass", insecure=True)
         clients.append(client)
@@ -401,6 +624,69 @@ def test_remote_baseline_uses_registry_and_resolves_base(built, tmp_path, monkey
     assert any(path.endswith("/manifests/v1") for path, _ in server.seen)
 
 
+def test_remote_mirrored_base_is_not_mistaken_for_upstream(built, tmp_path, monkeypatch):
+    cfg = config(
+        tmp_path, base_image="registry.example/team/demo:v1",
+        registry_mirrors={"registry.example": ["mirror.example"]},
+    )
+    with registry(monkeypatch, tmp_path / "out") as server:
+        result = preview_image(cfg, "docker://registry.example/team/demo:v1")
+    assert result["components"]["base"]["status"] == "unknown"
+    assert "mirror" in result["components"]["base"]["reason"].lower()
+    assert sum(path.endswith("/manifests/v1") for path, _ in server.seen) == 1
+
+
+@pytest.mark.parametrize("base_kind", ["local", "registry", "different-repository", "mirrored"])
+def test_required_base_trust_is_not_bypassed(built, tmp_path, monkeypatch, base_kind):
+    repository = "registry.example/team/demo"
+    base_image = f"oci:{tmp_path / 'base'}" if base_kind == "local" else f"{repository}:v1"
+    policy = {
+        "provider": "cosign",
+        "repository": "registry.example/team/other" if base_kind == "different-repository" else repository,
+        "identity": "builder@example.com",
+        "issuer": "https://issuer.example",
+    }
+    mirrors = {"registry.example": ["mirror.example"]} if base_kind == "mirrored" else {}
+    cfg = config(tmp_path, base_image=base_image, base_image_trust=policy, registry_mirrors=mirrors)
+    opened = []
+    original_open = preview._open_source
+
+    @contextlib.contextmanager
+    def track_source(*args, base=False, **kwargs):
+        opened.append(base)
+        with original_open(*args, base=base, **kwargs) as source:
+            yield source
+
+    monkeypatch.setattr(preview, "_open_source", track_source)
+    with registry(monkeypatch, tmp_path / "out") as server:
+        result = preview_image(cfg, "docker://registry.example/team/demo:v1")
+    assert opened == [False]
+    assert result["components"]["base"]["status"] == "unknown"
+    assert "trust" in result["components"]["base"]["reason"].lower()
+    assert setting(result, "User")["status"] == "unknown"
+    assert sum(path.endswith("/manifests/v1") for path, _ in server.seen) == 1
+
+
+def test_remote_base_does_not_receive_destination_environment_token(built, tmp_path, monkeypatch):
+    cfg = config(tmp_path, base_image="registry.example/team/demo:v1")
+    token = "synthetic-destination-token"
+    monkeypatch.setenv("REGISTRY_TOKEN", token)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "empty-home"))
+    server = FakeRegistry(tmp_path / "out")
+
+    def client(host, repository, **kwargs):
+        kwargs["insecure"] = True
+        return RegistryClient(server.url.removeprefix("http://"), repository, **kwargs)
+
+    monkeypatch.setattr(preview, "RegistryClient", client)
+    try:
+        preview_image(cfg, "docker://registry.example/team/demo:v1")
+    finally:
+        server.close()
+    manifest_auth = [auth for path, auth in server.seen if path.endswith("/manifests/v1")]
+    assert manifest_auth == [f"Bearer {token}", None]
+
+
 def test_remote_client_uses_build_transport_config(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -417,6 +703,21 @@ def test_remote_client_uses_build_transport_config(tmp_path, monkeypatch):
     assert captured["args"] == ("registry.example:5000", "team/app")
     assert captured["kwargs"]["insecure"] is True
     assert captured["kwargs"]["ca_file"] == "ca.pem"
+
+
+def test_base_registry_ignores_generic_destination_credentials(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    cfg = config(tmp_path, build_args={"VALUE": "private-value"})
+    observed = {}
+    monkeypatch.setattr(preview, "get_registry_auth", lambda registry, **kwargs: (
+        observed.update(auth=kwargs) or SimpleNamespace(bearer_token=None, username=None, password=None)
+    ))
+    monkeypatch.setattr(preview, "RegistryClient", lambda *args, **kwargs: observed.update(client=kwargs))
+    preview._registry_client("registry.example", "team/app", cfg, base=True)
+    assert observed["auth"]["include_generic_environment"] is False
+    assert observed["auth"]["log_redact"]("private-value") == "<redacted>"
+    assert observed["client"]["log_redact"]("private-value") == "<redacted>"
 
 
 def test_preview_cli_passes_registry_transport_flags(tmp_path, monkeypatch, capsys):
@@ -520,6 +821,29 @@ def test_cli_preview_json(built, tmp_path, monkeypatch, capsys):
     assert result["provenance"]["level"] in ("exact", "positional")
     assert result["components"]["base"]["status"] == "identical"
 
+
+def test_cli_preview_resolves_build_argument_overrides(built, tmp_path, monkeypatch, capsys):
+    cfg, baseline = built
+    path = tmp_path / "pycontainer.toml"
+    path.write_text(
+        '[build]\nworkdir = "/${DIR}"\n[build.build-args]\nDIR = "default"\n'
+    )
+    captured = []
+    monkeypatch.setattr(preview, "run_preview", lambda plan, *_: (captured.append(plan) or "ok", 0))
+    monkeypatch.setattr(sys, "argv", [
+        "pycontainer", "preview", "--baseline", baseline, "--config", str(path),
+        "--context", cfg.context_dir, "--base-image", cfg.base_image,
+        "--build-arg", "DIR=override", "--label", "team=${DIR}", "--stop-signal", "SIGTERM",
+    ])
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    assert exit_info.value.code == 0
+    assert captured[0].workdir == "/override"
+    assert captured[0].labels["team"] == "override"
+    assert captured[0].stop_signal == "SIGTERM"
+    assert capsys.readouterr().out.strip() == "ok"
+
+
 def test_oversized_sources_fail_framework_detection_explicitly(tmp_path, monkeypatch):
     ctx = context(tmp_path / "ctx", {"main.py": "from flask import Flask\napp = Flask(__name__)\n" + "#" * 256})
     assert detect_framework(ctx)[0] == "Flask"
@@ -606,7 +930,8 @@ def test_cache_enabled_exact_matches_built_layer_across_hardlink_topology(
     build(cfg("flipped"))
     assert flipped["plan"]["useCache"] is True
     assert flipped["provenance"]["level"] == "positional"
-    assert flipped["components"]["application"]["status"] == "changed"
+    assert flipped["components"]["application"]["status"] == "unknown"
+    assert changes(flipped)["/app/src/b.py"]["inferred"] is True
     assert changes(flipped)["/app/src/b.py"]["reasons"][0] == "type"
     assert (
         flipped["plan"]["appLayerDiffId"]

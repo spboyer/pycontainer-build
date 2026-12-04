@@ -1,0 +1,2 @@
+include tests/git-tags.bundle
+recursive-include tests/fixtures/lockfiles *.lock Pipfile pyproject.toml README.md
