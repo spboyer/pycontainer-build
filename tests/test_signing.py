@@ -136,7 +136,7 @@ def _use_registry(monkeypatch, registry, *, fail=False, race=False, fail_verify=
     monkeypatch.setattr(builder_module, "RegistryClient", registry)
     monkeypatch.setattr(
         builder_module, "get_registry_auth",
-        lambda registry, bearer_token=None, username=None, password=None: SimpleNamespace(
+        lambda registry, bearer_token=None, username=None, password=None, **_: SimpleNamespace(
             bearer_token=bearer_token, username=username, password=password
         ),
     )
@@ -224,7 +224,7 @@ def test_signed_push_progress_redacts_build_argument_values(tmp_path, monkeypatc
     builder = _builder(tmp_path, monkeypatch, "linux/amd64")
     registry = FakeRegistry()
     _use_registry(monkeypatch, registry)
-    monkeypatch.setattr(builder.config, "_resolved_build_args", {"REL": "private-v2"})
+    monkeypatch.setattr(builder.config, "_build_args_redactions", ("private-v2",))
 
     builder.push(registry_url="registry.example/team/app:private-v2", show_progress=True)
 

@@ -28,14 +28,19 @@ from test_multi_platform import FakeBaseRegistry, FakePushClient, _digest
 
 def matrix(
     tmp_path, monkeypatch, platform="linux/amd64",
-    base_platforms=("amd64", "arm64"), base_env=None, **overrides,
+    base_platforms=("amd64", "arm64"), base_env=None, base_env_by_version=None,
+    base_runtime_by_version=None, **overrides,
 ):
     ctx = tmp_path / "context"
     ctx.mkdir()
     (ctx / "app.py").write_text("print('matrix')\n")
     bases = {}
     for minor in ("3.11", "3.12"):
-        base = FakeBaseRegistry(platforms=base_platforms, base_env=base_env)
+        env = base_env_by_version[minor] if base_env_by_version is not None else base_env
+        runtime = base_runtime_by_version[minor] if base_runtime_by_version is not None else None
+        base = FakeBaseRegistry(
+            platforms=base_platforms, base_env=env, base_runtime_by_arch=runtime,
+        )
         # Rebuild every manifest and descriptor with distinct Python metadata.
         descriptors = []
         original_index = json.loads(base.manifests[base.index_digest])
@@ -114,6 +119,23 @@ def test_bases_tags_default_and_independent_layouts(tmp_path, monkeypatch):
     assert not (root / "index.json").exists()
 
 
+def test_inspect_selects_each_matrix_version_and_default_alias(tmp_path, monkeypatch):
+    from pycontainer.layer_inspect import run_inspect
+
+    build, _, _ = matrix(tmp_path, monkeypatch, default_python_version="3.12")
+    build.build()
+    for version, child in build.children.items():
+        tags = [f"{build.config.tag}-py{version}"]
+        if version == "3.12":
+            tags.append(build.config.tag)
+        for tag in tags:
+            output, code = run_inspect(f"oci:{child.config.output_dir}:{tag}", as_json=True)
+            assert code == 0, output
+            report = json.loads(output)
+            assert report["manifest"]["digest"] == child.manifest_digest
+            assert report["platform"] == "linux/amd64"
+
+
 def test_matrix_base_mirror_fallback_uses_endpoint_credentials(tmp_path, monkeypatch):
     build, _, _ = matrix(
         tmp_path, monkeypatch, registry_mirrors={"docker.io": ["mirror.example"]},
@@ -138,17 +160,19 @@ def test_matrix_base_mirror_fallback_uses_endpoint_credentials(tmp_path, monkeyp
 
         return Client()
 
-    def upstream_auth(host, *, include_generic_environment):
+    def upstream_auth(host, *, include_generic_environment, log_redact):
         assert host == "docker.io"
         assert not include_generic_environment
+        assert log_redact("ordinary") == "ordinary"
         return RegistryAuth(bearer_token="upstream-token")
+
+    def mirror_auth(host, *, log_redact):
+        assert log_redact("ordinary") == "ordinary"
+        return RegistryAuth(bearer_token=f"{host}-token")
 
     monkeypatch.setattr(builder_module, "RegistryClient", client)
     monkeypatch.setattr(builder_module, "get_registry_auth", upstream_auth)
-    monkeypatch.setattr(
-        builder_module, "get_mirror_auth",
-        lambda host: RegistryAuth(bearer_token=f"{host}-token"),
-    )
+    monkeypatch.setattr(builder_module, "get_mirror_auth", mirror_auth)
     build.build()
 
     assert ("mirror.example", "3.11-slim") in requests
@@ -188,6 +212,104 @@ def test_matrix_preserves_image_metadata_for_every_version(tmp_path, monkeypatch
     monkeypatch.setattr(builder_module, "RegistryClient", push)
     build.push(show_progress=False)
     assert all(operation.outcome == "confirmed" for operation in build.operations)
+
+
+@pytest.mark.parametrize(
+    ("framework", "dependency", "filename", "source", "user", "entrypoint", "port"),
+    [
+        (
+            "celery", "celery", "worker.py", "from celery import Celery\napp = Celery('worker')\n",
+            None, ["celery", "-A", "worker:app", "worker", "--loglevel=INFO"], None,
+        ),
+        (
+            "streamlit", "streamlit", "app.py", "import streamlit\n", None,
+            ["streamlit", "run", "app.py", "--server.address=0.0.0.0", "--server.port=8501"],
+            8501,
+        ),
+        (
+            "gradio", "gradio", "app.py",
+            "import gradio as gr\ndemo = gr.Interface(fn=None, inputs=[], outputs=[])\ndemo.launch()\n",
+            None, ["python", "app.py"], 7860,
+        ),
+        (
+            "jupyter", "jupyterlab", "analysis.ipynb", "{}", None,
+            ["jupyter", "lab", "--ip=0.0.0.0", "--port=8888", "--no-browser", "--allow-root"],
+            8888,
+        ),
+        (
+            "jupyter", "jupyterlab", "analysis.ipynb", "{}", "1000",
+            ["jupyter", "lab", "--ip=0.0.0.0", "--port=8888", "--no-browser"],
+            8888,
+        ),
+    ],
+)
+def test_matrix_preserves_detected_framework_defaults(
+    tmp_path, monkeypatch, framework, dependency, filename, source, user, entrypoint, port,
+):
+    build, _, _ = matrix(tmp_path, monkeypatch, user=user)
+    context = Path(build.config.context_dir)
+    (context / "requirements.txt").write_text(f"{dependency}\n")
+    (context / filename).write_text(source)
+    builder = ImageBuilder(build.config)
+    builder.build()
+
+    for child in builder._python_matrix.children.values():
+        root = Path(child.config.output_dir)
+        image = child.platform_images[0]
+        config = json.loads((root / "blobs" / "sha256" / image.config_digest.split(":")[1]).read_text())["config"]
+        assert config["Entrypoint"] == entrypoint
+        assert config["ExposedPorts"] == ({f"{port}/tcp": {}} if port else {})
+        assert config["Labels"]["framework"] == framework
+        if framework == "gradio":
+            env = dict(item.split("=", 1) for item in config["Env"])
+            assert env["GRADIO_SERVER_NAME"] == "0.0.0.0"
+        if framework == "jupyter":
+            with tarfile.open(image.layers[-1].tar_path) as layer:
+                assert "app/analysis.ipynb" in layer.getnames()
+
+
+def test_matrix_jupyter_default_uses_each_base_user(tmp_path, monkeypatch):
+    runtime = {
+        version: {arch: {"User": user} for arch in ("amd64", "arm64")}
+        for version, user in (("3.11", "root"), ("3.12", "1000"))
+    }
+    build, _, _ = matrix(tmp_path, monkeypatch, base_runtime_by_version=runtime)
+    context = Path(build.config.context_dir)
+    (context / "requirements.txt").write_text("jupyterlab\n")
+    (context / "analysis.ipynb").write_text("{}")
+    builder = ImageBuilder(build.config)
+    builder.build()
+
+    for version, child in builder._python_matrix.children.items():
+        image = child.platform_images[0]
+        blobs = Path(child.config.output_dir) / "blobs" / "sha256"
+        config = json.loads((blobs / image.config_digest.split(":")[1]).read_text())["config"]
+        assert ("--allow-root" in config["Entrypoint"]) == (version == "3.11")
+        assert config["User"] == ("root" if version == "3.11" else "1000")
+
+
+def test_matrix_streamlit_default_uses_each_base_listener(tmp_path, monkeypatch):
+    ports = {"3.11": 9101, "3.12": 9102}
+    env = {
+        version: [
+            "PYTHON_IMPLEMENTATION=CPython", f"PYTHON_VERSION={version}.9",
+            "PYTHON_LIBC=glibc-2.17", f"STREAMLIT_SERVER_PORT={port}",
+        ]
+        for version, port in ports.items()
+    }
+    build, _, _ = matrix(tmp_path, monkeypatch, base_env_by_version=env)
+    context = Path(build.config.context_dir)
+    (context / "requirements.txt").write_text("streamlit\n")
+    (context / "app.py").write_text("import streamlit\n")
+    builder = ImageBuilder(build.config)
+    builder.build()
+
+    for version, child in builder._python_matrix.children.items():
+        image = child.platform_images[0]
+        blobs = Path(child.config.output_dir) / "blobs" / "sha256"
+        config = json.loads((blobs / image.config_digest.split(":")[1]).read_text())["config"]
+        assert f"--server.port={ports[version]}" in config["Entrypoint"]
+        assert config["ExposedPorts"] == {f"{ports[version]}/tcp": {}}
 
 
 @pytest.mark.parametrize("label", ["example.notes", "framework"])
@@ -682,10 +804,13 @@ def test_matrix_publication_uses_registry_transport_settings(
 
     monkeypatch.setattr(builder_module, "RegistryClient", client)
     build.push(registry_url=destination, show_progress=False)
-    assert calls == [(destination.split("/")[0], "team/app", {
+    assert len(calls) == 1
+    registry, repository, options = calls[0]
+    assert options.pop("log_redact")("ordinary") == "ordinary"
+    assert (registry, repository, options) == (destination.split("/")[0], "team/app", {
         "auth_token": None, "username": None, "password": None,
         "insecure": insecure, "ca_file": "example-ca.pem",
-    })]
+    })
     assert ("using plain HTTP" in caplog.text) is insecure
     assert push.calls
 
@@ -1072,6 +1197,10 @@ def test_matrix_build_args_redact_dry_run_and_publication(tmp_path, monkeypatch,
     build.push()
     assert "sensitive-release" not in capsys.readouterr().out + caplog.text
     assert auth_options[0]["log_redact"]("sensitive-release") == "<redacted>"
+
+    build.config.build_args = None
+    build.push()
+    assert auth_options[-1]["log_redact"]("sensitive-release") == "<redacted>"
 
     def fail(host, **kwargs):
         raise RuntimeError("sensitive-release authentication failed")

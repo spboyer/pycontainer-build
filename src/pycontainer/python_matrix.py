@@ -280,10 +280,9 @@ class PythonMatrixBuilder:
                     (version_tags if i < len(explicit) else aliases).append(operation)
             self.operations = blobs + manifests + indexes + version_tags + aliases
             try:
-                log_options = {"log_redact": self.config.redact} if self.config.build_args else {}
                 auth = get_registry_auth(
                     registry, bearer_token=auth_token, username=username, password=password,
-                    **log_options,
+                    log_redact=self.config.redact,
                 )
                 client = self.children[self.default]._registry_client(registry, repo, auth)
             except (RuntimeError, OSError, ValueError) as error:
