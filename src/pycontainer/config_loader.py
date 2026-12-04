@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union, get_args, get_origin, get_type_hints
 from .config import BuildConfig, canonical_registry
+from .fs_utils import read_bytes_limited
 from .build_args import redact_values, resolve_arguments
 from .metadata import validate_metadata
 
@@ -63,8 +64,7 @@ def _load_config_table(
     if not path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")
 
-    with open(path, 'rb') as f:
-        data=tomllib.load(f, parse_float=_TomlFloatLiteral)
+    data=tomllib.loads(read_bytes_limited(path).decode(), parse_float=_TomlFloatLiteral)
 
     found = []
     if 'build' in data:

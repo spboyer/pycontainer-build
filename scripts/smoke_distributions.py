@@ -196,6 +196,11 @@ def main(argv=None) -> None:
             if environment.resolve() not in Path(module_path).resolve().parents:
                 raise RuntimeError(f"{artifact.name} imported pycontainer outside its isolated environment")
 
+            subprocess.run(
+                [str(python), "-c", "from pycontainer.preview import preview_image"],
+                check=True,
+                env=_isolated_environment(),
+            )
             bin_dir = environment / ("Scripts" if os.name == "nt" else "bin")
             executable = _script_in(bin_dir, "pycontainer")
             for script in CONSOLE_SCRIPTS:

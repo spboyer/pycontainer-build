@@ -270,6 +270,7 @@ offline preparation, error behavior and the opt-in acceptance test.
 - ✅ **Dry-run mode** — Preview builds with `--dry-run`
 - ✅ **Opt-in local history** — Inspect private build outcomes and phase timings
 - ✅ **Layer inspection** — `pycontainer inspect` reports local image layer sizes, contents, and diffs without a daemon
+- ✅ **Build preview** — `pycontainer preview` compares a planned build with a local or registry image before building
 - ✅ **Deployment artifacts** — Generate Kubernetes, Helm, and Compose
   configuration for an existing image without applying it
 
@@ -895,6 +896,30 @@ never a partial report, on unsafe paths, entries beneath symlinks, malformed or
 mislabeled layers, or an ambiguous multi-platform index without `--platform`.
 It does not start the image; use the opt-in runtime check for that. See
 [Image inspection](docs/inspection.md).
+
+### Previewing a build
+
+`pycontainer preview` compares the image a build *would* produce with an
+existing image, without building, caching, or running anything. Name the
+baseline explicitly; local baselines are read offline, and a registry image
+requires the `docker://` prefix:
+
+```bash
+pycontainer preview --baseline dist/image                        # last local build
+pycontainer preview --baseline docker-archive:./app.tar:app:v1 --json
+pycontainer preview --baseline docker://ghcr.io/me/app:v1 --base-image python:3.12-slim
+```
+
+It accepts planning flags from `build`, including `--config`, `--build-arg`,
+`--base-image`, `--context`, `--include`, `--exclude`, `--include-deps`,
+`--squash`, and a single `--platform`; see `pycontainer preview --help`.
+The report compares the base, dependency and application components, files,
+and image settings. Anything the evidence cannot establish is `unknown`,
+never unchanged, and environment values are redacted. Squashed dependency
+layers, mirrored registry bases, and bases with required trust policies cannot
+be determined. File changes without exact provenance are marked `inferred`.
+Baseline and project reads are size-bounded; see [Build preview](docs/preview.md)
+for provenance, redaction and accuracy limits.
 
 ### Base image trust
 
@@ -1646,6 +1671,7 @@ This style is intentional for the experimental phase.
 - **[Local Development Guide](docs/local-development.md)** — Complete guide for using pycontainer-build locally
 - **[Build History](docs/build-history.md)** — Opt-in timing, privacy, retention, and deletion
 - **[Image inspection](docs/inspection.md)** — Daemon-free layer sizes, contents, diffs, and observations
+- **[Build preview](docs/preview.md)** — Compare a planned build with an existing image before building
 - **[Azure Developer CLI Integration](docs/azd-integration.md)** — Deploy to Azure with azd
 - **[GitHub Actions Guide](docs/github-actions.md)** — Automate builds in CI/CD
 - **[Layer Analysis and Squashing](docs/layer-squashing.md)** — Opt-in layer report and builder-layer squashing trade-offs

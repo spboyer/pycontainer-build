@@ -196,17 +196,29 @@ def _run_registry(parser, args):
         print(f"Error: {exc}",file=sys.stderr)
         return 1
 
-def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,validation=False):
+def _registry_mirror_overrides(parser, entries):
+    if not entries:
+        return None
+    mirrors={}
+    for entry in entries:
+        upstream,separator,mirror=entry.partition("=")
+        if not separator or not upstream or not mirror or "=" in mirror:
+            parser.error(f"Invalid --registry-mirror {entry!r}: expected UPSTREAM=MIRROR, e.g. docker.io=mirror.example.com.")
+        mirrors.setdefault(upstream,[]).append(mirror)
+    return mirrors
+
+def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,validation=False,preview=False):
     if not validation:
         b.add_argument("--config","-c",help="Path to pycontainer.toml config file")
     b.add_argument("--build-arg",action="append",default=[],metavar="KEY=VALUE",help="Override a declared build argument (repeatable; last wins; not a secret)")
     if tagging:
         b.add_argument("--tag",action="append",help="Image tag (repeatable; the first is the primary tag)")
-        b.add_argument("--semver-tags",action="store_true",default=None,help="Also tag the minor and major versions (v1.2.3 -> v1.2, v1)")
-        b.add_argument("--latest",dest="latest_tag",action="store_true",default=None,help="Also tag the image as latest")
-        b.add_argument("--tag-from-git",action="store_true",default=None,help="Use the exact Git tag on HEAD as the primary image tag")
-        b.add_argument("--git-fallback",choices=("sha",),help="Use sha-<12 chars> if HEAD has no exact Git tag")
-        b.add_argument("--allow-dirty",action="store_true",default=None,help="Allow Git-derived tags with a dirty worktree")
+        if not preview:
+            b.add_argument("--semver-tags",action="store_true",default=None,help="Also tag the minor and major versions (v1.2.3 -> v1.2, v1)")
+            b.add_argument("--latest",dest="latest_tag",action="store_true",default=None,help="Also tag the image as latest")
+            b.add_argument("--tag-from-git",action="store_true",default=None,help="Use the exact Git tag on HEAD as the primary image tag")
+            b.add_argument("--git-fallback",choices=("sha",),help="Use sha-<12 chars> if HEAD has no exact Git tag")
+            b.add_argument("--allow-dirty",action="store_true",default=None,help="Allow Git-derived tags with a dirty worktree")
     b.add_argument("--base-image",help="Base image to layer on: a registry reference, oci:<path>[:<ref>|@sha256:<digest>], or docker-archive:<path>[:<repo-tag>] (auto-detected from requires-python if not specified)")
     if context:
         b.add_argument("--context",dest="context_dir")
@@ -230,19 +242,20 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
         b.add_argument("--provenance-certificate-oidc-issuer",help="Expected keyless OIDC issuer for provenance verification")
         b.add_argument("--username",help="Registry username (or use REGISTRY_USERNAME env var)")
         b.add_argument("--password",help="Registry password/token (or use env vars)")
-    b.add_argument("--provenance",action=argparse.BooleanOptionalAction,default=None,help="Write an unsigned SLSA provenance statement (dist/image/provenance.intoto.json)")
-    b.add_argument("--provenance-require-complete",action="store_true",default=None,help="Fail before writing tags if any provenance evidence is unavailable")
+    if not preview:
+        b.add_argument("--provenance",action=argparse.BooleanOptionalAction,default=None,help="Write an unsigned SLSA provenance statement (dist/image/provenance.intoto.json)")
+        b.add_argument("--provenance-require-complete",action="store_true",default=None,help="Fail before writing tags if any provenance evidence is unavailable")
     b.add_argument("--insecure-registry",dest="insecure_registries",action="append",metavar="HOST[:PORT]",help="Use plain HTTP for this exact registry host[:port] (repeatable; unsafe outside trusted networks)")
     b.add_argument("--registry-ca-file",metavar="PATH",help="Trust an additional PEM CA bundle for registry HTTPS (verification stays enabled)")
     b.add_argument("--registry-mirror",dest="registry_mirrors",action="append",metavar="UPSTREAM=MIRROR",help="Pull base images from UPSTREAM through MIRROR host[:port] first (repeatable, tried in order; pushes never use mirrors)")
     b.add_argument("--include",dest="include_paths",action="append",help="Include a context-root-relative file or directory (repeatable)")
     b.add_argument("--exclude",dest="exclude_paths",action="append",help="Exclude a context-root-relative path or glob (repeatable)")
     b.add_argument("--no-default-excludes",dest="exclude_defaults",action="store_false",default=None,help="Include normally excluded generated, test, virtualenv, and VCS paths")
-    if not validation:
+    if not validation and not preview:
         b.add_argument("--no-progress",action="store_true",help="Suppress progress output")
     b.add_argument("--no-cache",dest="use_cache",action="store_false",default=None,help="Disable layer caching, force full rebuild")
     b.add_argument("--cache-dir",help="Custom cache directory (default: ~/.pycontainer/cache)")
-    if not validation:
+    if not validation and not preview:
         history_options=b.add_mutually_exclusive_group()
         history_options.add_argument("--record-history",dest="record_history",action="store_true",default=None,help="Record private local build timing history")
         history_options.add_argument("--no-record-history",dest="record_history",action="store_false",default=None,help="Disable local build history")
@@ -264,40 +277,44 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
     extra_options.add_argument("--extra",dest="root_extras",action="append",default=None,metavar="NAME",help="Stage a root project extra from uv.lock (repeatable; replaces [build].root_extras)")
     extra_options.add_argument("--no-extras",dest="root_extras",action="store_const",const=[],help="Clear [build].root_extras")
     b.add_argument("--strip-type-stubs",action="store_true",default=None,help="Remove .pyi files and stub-only distributions (types-*, *-stubs) from the dependency layer")
-    if not validation:
+    if not validation and not preview:
         b.add_argument("--verbose","-v",action="store_true",default=None,help="Verbose output with detailed logging")
     if push:
         b.add_argument("--dry-run",action="store_true",default=None,help="Show build plan without building")
     if platform:
         b.add_argument("--platform",help="Target platform (e.g., linux/amd64), or a comma-separated list of linux/amd64, linux/arm64 and linux/arm/v7 to build an OCI image index")
     b.add_argument("--no-reproducible",dest="reproducible",action="store_false",default=None,help="Disable reproducible builds")
-    b.add_argument(
-        "--sbom",
-        dest="generate_sbom",
-        nargs="?",
-        const="spdx",
-        choices=SBOM_FORMATS,
-        default=None,
-        help="Generate an SBOM (default format: spdx; formats: spdx, cyclonedx)",
-    )
+    if not preview:
+        b.add_argument(
+            "--sbom",
+            dest="generate_sbom",
+            nargs="?",
+            const="spdx",
+            choices=SBOM_FORMATS,
+            default=None,
+            help="Generate an SBOM (default format: spdx; formats: spdx, cyclonedx)",
+        )
+        b.add_argument("--system-package",dest="system_packages",action="append",help="Declare a system package the base image must provide, e.g. libpq5 (repeatable); verified, not installed")
+        b.add_argument("--no-detect-system-packages",dest="detect_system_packages",action="store_false",default=None,help="Disable inferring system packages from Python dependencies")
     b.add_argument("--squash",action="store_true",default=None,help="Flatten builder-created dependency and application layers into one layer (base layers are unchanged; loses layer-level cache reuse)")
-    b.add_argument("--analyze-layers",action="store_true",default=None,help="Report per-platform layer sizes, repeated content and squash savings to layer-analysis.json")
-    b.add_argument("--system-package",dest="system_packages",action="append",help="Declare a system package the base image must provide, e.g. libpq5 (repeatable); verified, not installed")
-    b.add_argument("--no-detect-system-packages",dest="detect_system_packages",action="store_false",default=None,help="Disable inferring system packages from Python dependencies")
+    if not preview:
+        b.add_argument("--analyze-layers",action="store_true",default=None,help="Report per-platform layer sizes, repeated content and squash savings to layer-analysis.json")
     b.add_argument("--label",dest="labels",action="append",type=_metadata_argument,metavar="KEY=VALUE",help="Set an image-config label (repeatable)")
-    b.add_argument("--manifest-annotation",dest="manifest_annotations",action="append",type=_metadata_argument,metavar="KEY=VALUE",help="Set an image-manifest annotation (repeatable)")
-    b.add_argument("--index-annotation",dest="index_annotations",action="append",type=_metadata_argument,metavar="KEY=VALUE",help="Set a local image-index annotation (repeatable)")
+    if not preview:
+        b.add_argument("--manifest-annotation",dest="manifest_annotations",action="append",type=_metadata_argument,metavar="KEY=VALUE",help="Set an image-manifest annotation (repeatable)")
+        b.add_argument("--index-annotation",dest="index_annotations",action="append",type=_metadata_argument,metavar="KEY=VALUE",help="Set a local image-index annotation (repeatable)")
     b.add_argument("--release-notes",dest="release_notes_file",metavar="FILE",help="Embed a UTF-8 release notes file (max 8 KiB after LF normalization) as an image label; relative to the build context")
     b.add_argument("--release-notes-label",dest="release_notes_label",metavar="KEY",help=f"Label key for --release-notes (default: {DEFAULT_RELEASE_NOTES_LABEL})")
-    b.add_argument("--scan",action="store_true",default=None,help=f"Gate the generated image using optional Grype {GRYPE_VERSION} (experimental)")
-    b.add_argument("--scan-executable",help="Grype executable path or name")
-    b.add_argument("--scan-threshold",choices=SCAN_SEVERITIES,help="Fail at this severity or higher (default: high)")
-    b.add_argument("--scan-unknown",choices=("fail","ignore"),help="Unknown severity policy (default: fail)")
-    b.add_argument("--scan-report-format",choices=("json","sarif"),help="Report format (default: json)")
-    b.add_argument("--scan-report",help="Report destination (default: output directory)")
-    b.add_argument("--scan-offline",action="store_true",default=None,help="Use an imported database without updates; freshness still enforced")
-    b.add_argument("--scan-db-dir",help="Grype database cache (default: ~/.pycontainer/grype-db)")
-    b.add_argument("--scan-db-max-age-hours",type=int,help="Maximum database build age (default: 120 hours)")
+    if not preview:
+        b.add_argument("--scan",action="store_true",default=None,help=f"Gate the generated image using optional Grype {GRYPE_VERSION} (experimental)")
+        b.add_argument("--scan-executable",help="Grype executable path or name")
+        b.add_argument("--scan-threshold",choices=SCAN_SEVERITIES,help="Fail at this severity or higher (default: high)")
+        b.add_argument("--scan-unknown",choices=("fail","ignore"),help="Unknown severity policy (default: fail)")
+        b.add_argument("--scan-report-format",choices=("json","sarif"),help="Report format (default: json)")
+        b.add_argument("--scan-report",help="Report destination (default: output directory)")
+        b.add_argument("--scan-offline",action="store_true",default=None,help="Use an imported database without updates; freshness still enforced")
+        b.add_argument("--scan-db-dir",help="Grype database cache (default: ~/.pycontainer/grype-db)")
+        b.add_argument("--scan-db-max-age-hours",type=int,help="Maximum database build age (default: 120 hours)")
     b.add_argument("--stop-signal",help="OCI StopSignal, e.g. SIGTERM or SIGRTMIN+3 (overrides the base image value)")
     b.add_argument("--volume",dest="volumes",action="append",help="Declare an absolute container path as an OCI volume (repeatable; merged with base volumes; metadata only, no mount is created)")
     b.add_argument("--image-user",dest="user",metavar="USER[:GROUP]",help="OCI image User: user, uid, user:group, uid:gid, uid:group or user:gid; an empty value inherits the base image User (metadata only; names resolve in the target image at run time)")
@@ -362,6 +379,10 @@ def main():
     ins.add_argument("--layer",dest="layers",type=int,action="append",help="List the entries of this 1-based layer (repeatable)")
     ins.add_argument("--diff",nargs=2,type=int,metavar=("FROM","TO"),help="Compare the filesystem after layer FROM (0 = empty) with the filesystem after layer TO")
     ins.add_argument("--json",action="store_true",help="Emit the report as JSON")
+    pre=sub.add_parser("preview",help="Compare the planned build with an existing image without building it")
+    pre.add_argument("--baseline",required=True,help="Image to compare with: oci:<dir>[:<ref>|@sha256:<digest>], docker-archive:<file>[:<tag>], an OCI layout directory (offline), or docker://<registry>/<repository>[:<tag>|@sha256:<digest>]")
+    _add_build_options(pre,push=False,preview=True)
+    pre.add_argument("--json",action="store_true",help="Emit the report as JSON")
     vp=sub.add_parser("verify-provenance",help="Verify a cosign SLSA provenance attestation for an image digest")
     vp.add_argument("image",help="Immutable image reference: registry/repository@sha256:<digest>")
     vp.add_argument("--key",help="Trusted cosign public key")
@@ -429,6 +450,50 @@ def main():
     if args.cmd=="inspect":
         from .layer_inspect import run_inspect
         output,code=run_inspect(args.image,args.platform,args.files,args.layers,args.diff,args.json)
+        print(output,file=sys.stderr if code else sys.stdout)
+        raise SystemExit(code)
+
+    if args.cmd=="preview":
+        from .preview import run_preview
+        overrides={
+            'tag': args.tag[0] if args.tag else None,
+            'tags': args.tag[1:] if args.tag else None,
+            'base_image': args.base_image,
+            'context_dir': args.context_dir,
+            'include_paths': args.include_paths,
+            'exclude_paths': args.exclude_paths,
+            'exclude_defaults': args.exclude_defaults,
+            'use_cache': args.use_cache,
+            'cache_dir': args.cache_dir,
+            'include_deps': args.include_deps,
+            'requirements_file': args.requirements_file,
+            'lockfile': args.lockfile,
+            'use_lockfile': args.use_lockfile,
+            'dependency_layer_strategy': args.dependency_layer_strategy,
+            'stable_dependencies': args.stable_dependencies,
+            'frequent_dependencies': args.frequent_dependencies,
+            'dependency_history_ref': args.dependency_history_ref,
+            'root_extras': args.root_extras,
+            'strip_type_stubs': args.strip_type_stubs,
+            'platform': args.platform,
+            'reproducible': args.reproducible,
+            'squash': args.squash,
+            'labels': dict(args.labels) if args.labels is not None else None,
+            'release_notes_file': args.release_notes_file,
+            'release_notes_label': args.release_notes_label,
+            'stop_signal': args.stop_signal,
+            'user': args.user,
+            'volumes': args.volumes,
+            'insecure_registries': args.insecure_registries,
+            'registry_ca_file': args.registry_ca_file,
+            'registry_mirrors': _registry_mirror_overrides(pre, args.registry_mirrors),
+        }
+        overrides={k:v for k,v in overrides.items() if v is not None}
+        try:
+            cfg,_=resolve_build_config(Path(args.config) if args.config else None,overrides,args.build_arg)
+        except (OSError,ValueError) as exc:
+            parser.error(str(exc))
+        output,code=run_preview(cfg,args.baseline,args.json)
         print(output,file=sys.stderr if code else sys.stdout)
         raise SystemExit(code)
 
@@ -529,14 +594,7 @@ def main():
     if push and username and not (password or os.getenv('REGISTRY_PASSWORD')):
         parser.error("--username requires --password or REGISTRY_PASSWORD.")
 
-    registry_mirrors=None
-    if args.registry_mirrors:
-        registry_mirrors={}
-        for entry in args.registry_mirrors:
-            upstream,separator,mirror=entry.partition("=")
-            if not separator or not upstream or not mirror or "=" in mirror:
-                parser.error(f"Invalid --registry-mirror {entry!r}: expected UPSTREAM=MIRROR, e.g. docker.io=mirror.example.com.")
-            registry_mirrors.setdefault(upstream,[]).append(mirror)
+    registry_mirrors=_registry_mirror_overrides(parser, args.registry_mirrors)
 
     tag_args=getattr(args,"tag",None)
     cli_overrides={
