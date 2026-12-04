@@ -755,6 +755,31 @@ def test_proxy_authentication_failures_are_classified():
     assert message.startswith("Proxy authentication failed")
 
 
+@pytest.mark.parametrize("diagnostic", [
+    "401 Client Error: Unauthorized",
+    "403 Client Error: Forbidden",
+    "401 Error, Credentials not correct for https://example.invalid/simple/",
+])
+def test_index_authentication_failures_are_classified(diagnostic):
+    message = _pip_failure_message("", "linux", "arm", "3.11", diagnostic, variant="v7")
+
+    assert message.startswith("Authentication to a package index failed")
+
+
+@pytest.mark.parametrize("number", ["401", "403"])
+def test_pip_debug_timestamps_and_urls_are_not_authentication_statuses(number):
+    diagnostic = (
+        f"2026-12-01T18:42:43,{number} Could not fetch URL "
+        f"https://example.invalid/{number}/simple/fixture-dep/: "
+        "404 Client Error: Not Found"
+    )
+
+    message = _pip_failure_message("", "linux", "arm", "3.11", diagnostic, variant="v7")
+
+    assert message.startswith("Target dependency installation failed")
+    assert "linux/arm/v7" in message
+
+
 class _ArtifactHost:
     """A separate origin that serves wheels without auth and records headers."""
 

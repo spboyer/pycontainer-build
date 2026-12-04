@@ -1,7 +1,9 @@
 """Target-aware staging for Python runtime dependencies."""
+import base64
 import codecs
 import configparser
 import csv
+import hashlib
 import json
 import logging
 import os
@@ -16,7 +18,7 @@ import tempfile
 import time
 from email.parser import Parser
 from pathlib import Path, PureWindowsPath
-from typing import Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 from .credentials import (
     PLACEHOLDER,
@@ -59,6 +61,7 @@ _VENV_CLOSURE_SCRIPT = Path(__file__).with_name("_venv_closure.py")
 _CLOSURE_HEADERS = ("Metadata-Version", "Name", "Version", "Requires-Dist", "Provides-Extra", "Requires-Python")
 _MARKER_ERROR_EXIT = 86
 _PATCH_ERROR_EXIT = 87
+_SNAPSHOT_ERROR_EXIT = 88
 _MARKER_ERROR_FILE = "pycontainer-marker-error.txt"
 _FLOOR_GLIBC_PREFIX = "manylinux2014_"
 _MIN_GLIBC_MINOR = 17
@@ -145,6 +148,10 @@ _LOCKED_AUTH_HINT = (
     "credentials through ${VAR} placeholders in the lock's index URL or "
     ".netrc (or NETRC)."
 )
+
+
+class PipConfigurationSnapshotError(Exception):
+    """The cached install's pip configuration could not be safely frozen."""
 
 
 def _base_image_parts(base_image: str) -> Tuple[str, str]:
@@ -477,9 +484,25 @@ def install_requirements(
     *,
     locked: bool = False,
     base_image_tag_verified: bool = False,
+    requirements_context: Optional[Path] = None,
+    environment_snapshot: Optional[Mapping[str, str]] = None,
+    pip_configuration: Optional[dict] = None,
+    wheelhouse: Optional[Path] = None,
+    evidence_dir: Optional[Path] = None,
+    wheel_evidence: Optional[List[Dict[str, object]]] = None,
     log_redact=str,
 ) -> List[Path]:
-    """Install target wheels and return the validated requirements files."""
+    """Install target wheels and return the validated requirements files.
+
+    ``wheelhouse`` (locked mode only) restricts pip to already-verified local wheels.
+    With ``evidence_dir``, wheels are first downloaded into a private wheelhouse and
+    hashed, then exactly those files are installed offline, rehashed, and checked
+    against the installed RECORDs; their hashes are appended to ``wheel_evidence``.
+    """
+    if wheelhouse is not None and not locked:
+        raise ValueError("A verified wheelhouse is only supported for locked installs.")
+    if (evidence_dir is None) != (wheel_evidence is None):
+        raise ValueError("evidence_dir and wheel_evidence must be supplied together.")
     try:
         target_options = _target_options(
             os_name, arch, python_version, base_image, base_config,
@@ -492,7 +515,7 @@ def install_requirements(
             raise ValueError(message) from None
         raise
     _, requirement_files, hash_pinned = _scan_requirements(
-        requirements, context_dir, log_redact=log_redact
+        requirements, requirements_context or context_dir, log_redact=log_redact
     )
     if not locked and not hash_pinned:
         logger.warning(
@@ -506,7 +529,10 @@ def install_requirements(
 
     destination.mkdir(parents=True, exist_ok=True)
     # Locked installs use only the generated --index-url: no pip config files or PIP_* options.
-    locked_options = ["--isolated", "--no-deps", "--require-hashes"] if locked else []
+    locked_options = ["--isolated", "--no-deps"] if locked else []
+    # Explicit hash-checking mode makes pip reject any unpinned transitive dependency.
+    hash_options = ["--require-hashes"] if locked or hash_pinned else []
+    wheelhouse_options = ["--no-index", "--find-links", str(wheelhouse)] if wheelhouse is not None else []
     error_file = destination.parent / _MARKER_ERROR_FILE
     marker_config = {
         "environment": _target_marker_environment(
@@ -515,36 +541,102 @@ def install_requirements(
         "error_file": str(error_file),
         "allowed_config_keys": _PIP_LOCKED_CONFIG_ALLOWED if locked else _PIP_CONFIG_ALLOWED,
     }
-    command = [
-        sys.executable,
-        # Ignore PYTHONPATH/PYTHONHOME so host modules cannot shadow the pinned pip.
-        "-E",
-        "-P",
-        "-c",
-        _PIP_TARGET_SCRIPT.read_text(encoding="utf-8"),
-        json.dumps(marker_config),
-        "install",
-        "--disable-pip-version-check",
-        "--no-input",
-        "--no-cache-dir",
+    common = ["--disable-pip-version-check", "--no-input", "--no-cache-dir"]
+    install_options = [
         "--no-compile",
-        *locked_options,
         # pip's conflict check evaluates markers of the host's installed packages.
         "--no-warn-conflicts",
         "--target",
         str(destination),
-        *target_options,
-        "-r",
-        str(requirements),
     ]
-    environment = (
-        _locked_pip_environment(destination.parent)
-        if locked
-        else _pip_environment(destination.parent, log_redact=log_redact)
+    run = dict(
+        marker_config=marker_config, requirement_files=requirement_files,
+        context_dir=context_dir, work_dir=destination.parent, error_file=error_file,
+        target=target, os_name=os_name, arch=arch, python_version=python_version,
+        variant=variant, locked=locked, environment_snapshot=environment_snapshot,
+        pip_configuration=pip_configuration,
+        log_redact=log_redact,
     )
+    wheels = None
+    if evidence_dir is None:
+        _run_pip([
+            "install", *common, *locked_options, *hash_options, *wheelhouse_options,
+            *install_options, *target_options, "-r", str(requirements),
+        ], **run)
+    else:
+        downloads = evidence_dir / "wheels"
+        downloads.mkdir(parents=True)
+        _run_pip([
+            "download", *common, *locked_options, *hash_options, *wheelhouse_options,
+            "--dest", str(downloads), *target_options, "-r", str(requirements),
+        ], **run)
+        wheels = _hash_wheelhouse(downloads)
+        if wheels:
+            # Hashes were enforced by the download; install the exact files offline.
+            _run_pip([
+                "install", *common, *(["--isolated"] if locked else []),
+                "--no-index", "--no-deps", *install_options, *target_options,
+                *(str(downloads / wheel["filename"]) for wheel in wheels),
+            ], **run)
+
+    for scripts_dir in (destination / "bin", destination / "Scripts"):
+        if scripts_dir.exists():
+            shutil.rmtree(scripts_dir)
+    _drop_external_record_entries(destination)
+    reject_credentialed_direct_urls(destination)
+
+    _check_stage_limits(destination.parent)
+    if wheels is not None:
+        if _hash_wheelhouse(evidence_dir / "wheels") != wheels:
+            raise RuntimeError("Downloaded wheels changed during dependency installation.")
+        _verify_installed_wheels(destination, wheels)
+        wheel_evidence.extend(wheels)
+    return requirement_files
+
+
+def _run_pip(
+    arguments: List[str],
+    *,
+    marker_config: dict,
+    requirement_files: List[Path],
+    context_dir: Path,
+    work_dir: Path,
+    error_file: Path,
+    target: str,
+    os_name: str,
+    arch: str,
+    python_version: str,
+    variant: Optional[str],
+    locked: bool,
+    environment_snapshot: Optional[Mapping[str, str]],
+    pip_configuration: Optional[dict],
+    log_redact=str,
+) -> None:
+    marker_config = dict(marker_config)
+    environment = (
+        _locked_pip_environment(work_dir, environment_snapshot)
+        if locked
+        else _pip_environment(work_dir, environment_snapshot, log_redact=log_redact)
+    )
+    if pip_configuration is not None:
+        environment["PIP_CONFIG_FILE"] = os.devnull
     # pip logs index HTTP failures only at debug level, so keep its debug log in
     # host temp space (never the tarred stage) to classify authentication errors.
     with tempfile.TemporaryDirectory(prefix="pycontainer-pip-") as diagnostics:
+        if pip_configuration is not None:
+            snapshot_file = Path(diagnostics) / "configuration.json"
+            snapshot_file.write_text(json.dumps(pip_configuration), encoding="utf-8")
+            marker_config["configuration_snapshot"] = str(snapshot_file)
+        command = [
+            sys.executable,
+            # Ignore PYTHONPATH/PYTHONHOME so host modules cannot shadow the pinned pip.
+            "-E",
+            "-P",
+            "-c",
+            _PIP_TARGET_SCRIPT.read_text(encoding="utf-8"),
+            json.dumps(marker_config),
+            *arguments,
+        ]
         pip_log = Path(diagnostics) / "pip.log"
         with open(Path(diagnostics) / "stderr.txt", "w+b") as pip_errors:
             try:
@@ -570,7 +662,7 @@ def install_requirements(
                         returncode = process.wait(timeout=0.5)
                         break
                     except subprocess.TimeoutExpired:
-                        _check_stage_limits(destination.parent)
+                        _check_stage_limits(work_dir)
                         if time.monotonic() - started > INSTALL_TIMEOUT_SECONDS:
                             raise TimeoutError(
                                 f"Target dependency installation for {target} exceeded "
@@ -584,6 +676,15 @@ def install_requirements(
         pip_debug = _read_tail(pip_log, _PIP_STDERR_LIMIT) if returncode else ""
 
     secrets = known_secrets(environment, _placeholder_names(requirement_files))
+    if pip_configuration is not None:
+        for values in pip_configuration["configuration"]:
+            for name, value in values.items():
+                setting = name.partition(".")[2].upper().replace("-", "_")
+                if setting in {"INDEX_URL", "EXTRA_INDEX_URL", "FIND_LINKS", "PROXY"}:
+                    secrets.update(known_secrets({f"PIP_{setting}": value}))
+    if returncode == _SNAPSHOT_ERROR_EXIT and pip_configuration is not None:
+        _read_marker_error(error_file)
+        raise PipConfigurationSnapshotError("the pip configuration snapshot could not be verified")
     if returncode in {_MARKER_ERROR_EXIT, _PATCH_ERROR_EXIT}:
         details = log_redact(redact(_read_marker_error(error_file), secrets))
         if returncode == _MARKER_ERROR_EXIT:
@@ -614,20 +715,81 @@ def install_requirements(
             ) + hint)
         )
 
-    for scripts_dir in (destination / "bin", destination / "Scripts"):
-        if scripts_dir.exists():
-            shutil.rmtree(scripts_dir)
-    _drop_external_record_entries(destination)
-    reject_credentialed_direct_urls(destination)
 
-    _check_stage_limits(destination.parent)
-    return requirement_files
+def _normalize_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def _pip_environment(temporary_dir: Path, *, log_redact=str) -> dict:
+def _sha256_file(path: Path) -> bytes:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.digest()
+
+
+def _hash_wheelhouse(wheelhouse: Path) -> List[Dict[str, object]]:
+    _check_stage_limits(wheelhouse)
+    wheels = []
+    for path in sorted(wheelhouse.iterdir(), key=lambda item: item.name):
+        match = re.fullmatch(
+            r"([A-Za-z0-9](?:[A-Za-z0-9._]*[A-Za-z0-9])?)-([^-]+)(?:-\d[^-]*)?"
+            r"-[^-]+-[^-]+-[^-]+\.whl",
+            path.name,
+        )
+        if not path.is_file() or path.is_symlink() or not match:
+            raise RuntimeError(
+                f"Dependency download produced a non-wheel artifact: {path.name}"
+            )
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+        wheels.append({
+            "filename": path.name,
+            "sha256": digest.hexdigest(),
+            "size": path.stat().st_size,
+            "name": _normalize_name(match.group(1)),
+            "version": match.group(2),
+        })
+    return wheels
+
+
+def _verify_installed_wheels(site_packages: Path, wheels: List[Dict[str, object]]) -> None:
+    installed = {
+        (_normalize_name(name), version.replace("-", "_").lower())
+        for name, version in staged_packages(site_packages, strict=True)
+    }
+    downloaded = {(w["name"], str(w["version"]).lower()) for w in wheels}
+    if installed != downloaded or len(downloaded) != len(wheels):
+        raise RuntimeError(
+            "Installed distributions do not match the downloaded wheels one-to-one."
+        )
+    for record in sorted(site_packages.glob("*.dist-info/RECORD")):
+        for row in csv.reader(record.read_text(encoding="utf-8").splitlines()):
+            if len(row) < 2 or not row[1]:
+                continue
+            relative = row[0].replace("\\", "/")
+            if relative.split("/", 1)[0] in ("bin", "Scripts"):
+                continue
+            algorithm, _, expected = row[1].partition("=")
+            path = site_packages / relative
+            if algorithm != "sha256" or ".." in relative.split("/") or not path.is_file():
+                raise RuntimeError(f"Installed file does not match its RECORD: {relative}")
+            actual = base64.urlsafe_b64encode(
+                hashlib.sha256(path.read_bytes()).digest()
+            ).rstrip(b"=").decode()
+            if actual != expected:
+                raise RuntimeError(f"Installed file does not match its RECORD: {relative}")
+
+
+def _pip_environment(
+    temporary_dir: Path, source_environment: Optional[Mapping[str, str]] = None,
+    *, log_redact=str,
+) -> dict:
     environment = {}
     ignored = []
-    for name, value in os.environ.items():
+    for name, value in (os.environ if source_environment is None else source_environment).items():
         upper = name.upper()
         if upper.startswith(("PIP_", "_PIP_")) and upper not in _PIP_ENVIRONMENT_ALLOWED:
             ignored.append(upper)
@@ -648,11 +810,13 @@ def _pip_environment(temporary_dir: Path, *, log_redact=str) -> dict:
     return environment
 
 
-def _locked_pip_environment(temporary_dir: Path) -> dict:
+def _locked_pip_environment(
+    temporary_dir: Path, source_environment: Optional[Mapping[str, str]] = None
+) -> dict:
     """Environment for a locked install: no host PIP_* settings or pip config files."""
     environment = {
         name: value
-        for name, value in os.environ.items()
+        for name, value in (os.environ if source_environment is None else source_environment).items()
         if not name.upper().startswith(("PIP_", "_PIP_"))
     }
     environment.update(
@@ -669,15 +833,14 @@ def _locked_pip_environment(temporary_dir: Path) -> dict:
 def _placeholder_names(requirement_files: Iterable[Path]) -> List[str]:
     names = set()
     for path in requirement_files:
-        names.update(
-            PLACEHOLDER.findall(path.read_text(encoding="utf-8", errors="replace"))
-        )
+        names.update(PLACEHOLDER.findall(_decode_requirements(path.read_bytes(), errors="replace")))
     return sorted(names)
 
 
 _PROXY_AUTH_FAILURE = re.compile(r"\b407\b[^\n]*proxy authentication", re.IGNORECASE)
 _INDEX_AUTH_FAILURE = re.compile(
-    r"\b(401|403)\b[^\n]*(unauthori[sz]ed|forbidden|client error|credentials not correct)",
+    r"\b(401|403)[ \t]+(?:Error,[ \t]+)?"
+    r"(unauthori[sz]ed|forbidden|client error|credentials not correct)",
     re.IGNORECASE,
 )
 _CONNECTION_FAILURE = re.compile(
@@ -785,6 +948,7 @@ def install_locked_requirements(
     variant: Optional[str] = None,
     base_image_tag_verified: bool = False,
     log_redact=str,
+    environment_snapshot: Optional[Mapping[str, str]] = None,
 ) -> None:
     """Install each recorded index's packages from that index alone, then merge them."""
     requirement_sets = list(requirement_sets)
@@ -800,6 +964,7 @@ def install_locked_requirements(
                 base_image, base_config, variant=variant, locked=True,
                 base_image_tag_verified=base_image_tag_verified,
                 **log_options,
+                environment_snapshot=environment_snapshot,
             )
             if target != destination:
                 _merge_site_packages(target, destination)
@@ -855,7 +1020,7 @@ def _decode_requirements(data: bytes, errors: str = "strict") -> str:
     return data.decode("utf-8-sig", errors)
 
 
-def _logical_requirement_lines(
+def _read_logical_requirements(
     path, *, display=None, context_root=None, log_redact=str,
     max_bytes=None, environment_path=False, size_error=ValueError,
 ):
@@ -901,7 +1066,12 @@ def _logical_requirement_lines(
                 f"Requirements file has an incomplete line continuation: {display or path}"
             )
 
-    return len(data), lines()
+    return data, lines()
+
+
+def _logical_requirement_lines(path, **options):
+    data, lines = _read_logical_requirements(path, **options)
+    return len(data), lines
 
 
 def _expand_requirement_variables(line):
@@ -911,17 +1081,7 @@ def _expand_requirement_variables(line):
     return _REQUIREMENT_VARIABLE.sub(expand, line)
 
 
-def validate_requirements(
-    requirements: Path,
-    context_dir: Path,
-    check_overrides: bool = True,
-    constraints: Optional[List[str]] = None,
-) -> List[str]:
-    """Validate requirements files and return their root requirement lines.
-
-    Constraint-file requirement lines are appended to ``constraints`` when given.
-    """
-    return _scan_requirements(requirements, context_dir, check_overrides, constraints)[0]
+RequirementsFile = Tuple[Path, bool, List[List[str]], bytes]
 
 
 def _redacted_os_error(error: OSError, log_redact):
@@ -942,15 +1102,15 @@ def _redacted_os_error(error: OSError, log_redact):
     return type(error)(*arguments)
 
 
-def _scan_requirements(
+def _inspect_requirements(
     requirements: Path,
     context_dir: Path,
     check_overrides: bool = True,
     constraints: Optional[List[str]] = None,
     *,
     log_redact=str,
-) -> Tuple[List[str], List[Path], bool]:
-    """Validate a local requirements graph and report roots, files and hash pinning."""
+) -> Tuple[bool, List[str], List[RequirementsFile], List[Path]]:
+    """Validate requirements; return pinning, roots, tokenized files and logical paths."""
     context_root = context_dir.resolve()
     logical_root = Path(os.path.abspath(context_dir))
     initial_path = Path(os.path.abspath(requirements))
@@ -961,7 +1121,8 @@ def _scan_requirements(
     parsed_files = {}
     total_bytes = 0
     hash_pinned = True
-    roots = []
+    scanned: List[RequirementsFile] = []
+    roots: List[str] = []
     while pending:
         path, environment_path, ancestors, constraint = pending.pop()
         shown = log_redact(str(path))
@@ -1000,14 +1161,16 @@ def _scan_requirements(
         visited.add((path, constraint))
         # Interpret each role separately without re-reading the same logical file.
         if path not in parsed_files:
-            size, lines = _logical_requirement_lines(
+            content, lines = _read_logical_requirements(
                 path, display=display, context_root=context_root, log_redact=log_redact,
                 max_bytes=MAX_REQUIREMENTS_BYTES - total_bytes,
                 environment_path=environment_path,
             )
-            total_bytes += size
-            parsed_files[path] = tuple(lines)
-        lines = parsed_files[path]
+            total_bytes += len(content)
+            parsed_files[path] = (content, tuple(lines))
+        content, lines = parsed_files[path]
+        file_lines: List[List[str]] = []
+        scanned.append((resolved, constraint, file_lines, content))
         for _, line in lines:
             expanded = _expand_requirement_variables(line)
             try:
@@ -1016,6 +1179,8 @@ def _scan_requirements(
                 raise ValueError(f"Invalid requirements syntax in {display}.") from exc
             if not options:
                 continue
+            # Tokens record the unexpanded line, as pip receives it.
+            file_lines.append(options if expanded == line else shlex.split(line, comments=True))
             if not options[0].startswith("-"):
                 if not constraint:
                     hash_pinned = hash_pinned and _is_hash_pinned(options)
@@ -1070,7 +1235,43 @@ def _scan_requirements(
                 pending.append(
                     (included_path, environment_include, ancestors | {path}, include_constraint)
                 )
-    return roots, sorted({path for path, _ in visited}), hash_pinned
+    return hash_pinned, roots, scanned, sorted({path for path, _ in visited})
+
+
+def _scan_requirements(
+    requirements: Path,
+    context_dir: Path,
+    check_overrides: bool = True,
+    constraints: Optional[List[str]] = None,
+    *,
+    log_redact=str,
+) -> Tuple[List[str], List[Path], bool]:
+    """Validate a local requirements graph and report roots, files and hash pinning."""
+    hash_pinned, roots, _, files = _inspect_requirements(
+        requirements, context_dir, check_overrides, constraints, log_redact=log_redact
+    )
+    return roots, files, hash_pinned
+
+
+def validate_requirements(
+    requirements: Path,
+    context_dir: Path,
+    check_overrides: bool = True,
+    constraints: Optional[List[str]] = None,
+) -> List[str]:
+    """Validate requirements files and return their root requirement lines.
+
+    Constraint-file requirement lines are appended to ``constraints`` when given.
+    """
+    return _scan_requirements(requirements, context_dir, check_overrides, constraints)[0]
+
+
+def scan_requirements(
+    requirements: Path, context_dir: Path
+) -> Tuple[bool, List[RequirementsFile]]:
+    """Validate a requirements tree and return pinning and tokenized files."""
+    hash_pinned, _, scanned, _ = _inspect_requirements(requirements, context_dir)
+    return hash_pinned, scanned
 
 
 def _is_hash_pinned(options: List[str]) -> bool:
@@ -1638,7 +1839,12 @@ def _record_key(path: str) -> str:
     return os.path.normcase(_normalize_record_path(path))
 
 
-def create_console_entrypoints(site_packages: Path, scripts_dir: Path) -> None:
+def create_console_entrypoints(
+    site_packages: Path,
+    scripts_dir: Path,
+    *,
+    owners: Optional[Dict[str, List[Path]]] = None,
+) -> None:
     scripts = {}
     entry_point_files = list(
         site_packages.glob("*.dist-info/entry_points.txt")
@@ -1669,6 +1875,8 @@ def create_console_entrypoints(site_packages: Path, scripts_dir: Path) -> None:
             if name in scripts and scripts[name] != (module, attribute):
                 raise ValueError(f"Conflicting console entrypoint name: {name}")
             scripts[name] = (module, attribute)
+            if owners is not None:
+                owners.setdefault(name, []).append(entry_points.parent)
 
     if not scripts:
         return

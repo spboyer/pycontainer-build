@@ -1,10 +1,14 @@
-import copy, hashlib, json, os, shutil, tarfile, tempfile, logging
-from dataclasses import dataclass
-from contextlib import nullcontext
+import copy, hashlib, json, os, re, shutil, tarfile, tempfile, logging
+from dataclasses import dataclass, field
+from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Optional, List, Dict, Tuple
-from .config import BuildConfig, MULTI_PLATFORM_SCAN_ERROR, canonical_registry, _is_generated_label
+from .config import (
+    BuildConfig, MULTI_PLATFORM_SCAN_ERROR, canonical_registry, _is_generated_label,
+    validate_exposed_ports,
+)
+from .tags import GitTagError
 from .system_packages import report_system_packages
 from .blob_store import (
     BlobIntegrityError,
@@ -21,6 +25,7 @@ from .fs_utils import (
     ensure_dir,
     iter_files,
     output_directory_lock,
+    output_directory_lock_path,
     relative_context_path,
     select_context_files,
 )
@@ -182,6 +187,7 @@ def _select_index_descriptor(
         f"variant. Available platforms: {available_text}."
     )
 from .oci import (
+    OCI_INDEX_MEDIA_TYPE,
     OCI_MANIFEST_MEDIA_TYPE,
     OCILayer,
     OCIManifestDescriptor,
@@ -205,6 +211,15 @@ from .registry_client import (
     parse_image_reference,
 )
 from .auth import get_mirror_auth, get_registry_auth
+from . import artifact
+from . import provenance as slsa
+from .base_trust import (
+    TrustVerificationError,
+    canonical_repository,
+    validate_trust_policy,
+    verify_base_image,
+)
+from .signing import SigningError, create_signer
 from .registry_mirrors import MirroredPullClient
 from .local_image import (
     LocalImageError,
@@ -214,6 +229,23 @@ from .local_image import (
     verify_layer_diff_ids,
 )
 from .cache import LayerCache, app_layer_arcname, emitted_hardlinks, ordered_app_files
+from .dependency_cache import (
+    MAX_INVENTORY_BYTES,
+    DependencyCacheMiss,
+    decode_inventory,
+    dependency_cache_key,
+    encode_inventory,
+    materialize_requirements_snapshot,
+)
+from .dependency_groups import (
+    GROUPS,
+    decode_group_bundle,
+    encode_group_bundle,
+    group_bundle_key,
+    group_layer_key,
+    partition_staged_files,
+    plan_groups,
+)
 from .history import BuildHistory, BuildTiming
 from .sbom import generate_sbom
 from .squash import SquashError, squash_layers
@@ -222,6 +254,7 @@ from .tags import local_reference_names
 from .security import SECURITY_DIR, render_security_fragments, write_security_fragments
 from .dependencies import (
     _LOCKFILE_STAGING_PREFIX,
+    PipConfigurationSnapshotError,
     create_console_entrypoints,
     install_locked_requirements,
     install_requirements,
@@ -236,7 +269,12 @@ from .dependencies import (
     target_wheel_platform,
     validate_target_platform,
 )
+from .locked_artifacts import install_locked_artifacts
 from .lockfiles import (
+    LockSelection,
+    _locked_verification_backend,
+    _locked_verification_roots,
+    LockfileError,
     detect_lockfile, load_lockfile, preflight_lockfile, target_environment,
     verify_locked_installation,
 )
@@ -291,6 +329,7 @@ class PlatformImage:
     config_size: int
     layers: List[OCILayer]
     app_layer_count: int
+    base_exposed_ports: List[str] = field(default_factory=list)
 
 
 def _read_verified_blob(layers_dir: Path, digest: str, size: int, description: str) -> bytes:
@@ -364,7 +403,14 @@ def _verify_platform_image(
     if check_diff_ids:
         # Compressed base layers need decompression; done once, before publication.
         try:
-            verify_layer_diff_ids(image.layers, config)
+            snapshot_layers=[
+                OCILayer(
+                    layer.media_type, layer.digest, layer.size,
+                    str(layers_dir / _digest_filename(layer.digest)),
+                )
+                for layer in image.layers
+            ]
+            verify_layer_diff_ids(snapshot_layers, config)
         except (BlobIntegrityError, LocalImageError) as error:
             raise LayerIntegrityError(
                 f"{target} layer DiffIDs their content: {error}"
@@ -401,7 +447,10 @@ def _verify_image_index(
 
 class ImageBuilder:
     def __init__(self, config: BuildConfig):
+        self._base_config_blobs=set()
+        config.validate_build_platforms()
         config.validate_metadata()
+        config.validate_healthcheck()
         self._history = (
             BuildHistory(config.history_dir)
             if config.record_history and not config.dry_run
@@ -483,6 +532,10 @@ class ImageBuilder:
             self.config.labels.pop("framework", None)
         self.verbose=getattr(config, 'verbose', False)
         self.dry_run=getattr(config, 'dry_run', False)
+        self._base_evidence={}
+        self._wheel_evidence={}
+        self._evidence_incomplete=[]
+        self._evidence_platform=config.platform
         if config.use_cache and not self.dry_run:
             self.cache=LayerCache(cache_dir=cache_dir, max_size_mb=config.max_cache_size_mb)
         else:
@@ -504,7 +557,11 @@ class ImageBuilder:
         return timing.phase(name) if timing else nullcontext()
 
     def build(self):
+        self.config.validate_git_tag()
+        self.config.validate_build_platforms()
+        validate_exposed_ports(self.config.exposed_ports)
         self.config.validate_metadata()
+        self.config.validate_healthcheck()
         self._conda_warning_emitted = False
         self._dependency_source_cache = None
         timing = BuildTiming() if self._history else None
@@ -523,6 +580,8 @@ class ImageBuilder:
                     )
                 if self.config.include_deps:
                     self._check_conda_dependencies()
+                    if self.config.dependency_layer_strategy != "single":
+                        self._grouped_dependency_source()
                 if self.dry_run:
                     logger.info("DRY RUN: Would build image %s", self.config.redact(self.config.tag))
                     self._show_build_plan()
@@ -579,11 +638,27 @@ class ImageBuilder:
         self._base_image_tag_verified=False
         self._local_base_snapshot=None
         self._app_layer=None
+        self._provenance_started=slsa.utc_now()
+        self._base_evidence={}
+        self._wheel_evidence={}
+        self._evidence_incomplete=[]
+        self.provenance_statement=None
+        self.provenance_path=None
+        (output/slsa.STATEMENT_FILENAME).unlink(missing_ok=True)
+        self._generated_cache_files=[]
+        self._base_config_blobs.clear()
         self._layer_reports=[]
+        if self.config.root_extras:
+            self._preflight_root_extras()
         if len(platforms)>1:
-            return self._build_multi_platform(output, layers_dir, refs_dir, platforms)
+            self._build_multi_platform(output, layers_dir, refs_dir, platforms)
+            self._write_provenance(output)
+            return self.config.tag
 
         image=self._build_platform_image(layers_dir, platforms[0])
+        self._check_provenance_complete()
+        self.config.validate_git_tag_reference(check_head=True)
+        self._validate_git_worktree(layers_dir, [image])
         if self.config.analyze_layers:
             self._write_layer_analysis(output, [image])
 
@@ -633,7 +708,106 @@ class ImageBuilder:
                     package_inventory=getattr(self, "_staged_packages", []),
                 )
             logger.info(self.config.redact(f"✓ SBOM saved to {sbom_path}"))
+
+        self._write_provenance(output)
         return self.config.tag
+
+    def _check_provenance_complete(self) -> None:
+        """Fail closed before any layout reference or tag is written."""
+        if self.config.provenance and self.config.provenance_require_complete:
+            slsa.require_complete(self._evidence_incomplete)
+
+    def _mark_incomplete(self, material: str, reason: str) -> None:
+        if self.config.provenance:
+            self._evidence_incomplete.append({"material": material, "reason": reason})
+
+    def _provenance_external_parameters(self) -> Dict:
+        local=parse_local_image_reference(self.config.base_image)
+        parameters={
+            "baseImage": f"local:{local.transport}" if local else self.config.base_image,
+            "platforms": self.config.target_platforms(),
+            "tags": self.config.all_tags(),
+            "workdir": self.config.workdir,
+            "includeDependencies": bool(self.config.include_deps),
+            "reproducible": bool(self.config.reproducible),
+        }
+        requirements=self.config.requirements_file
+        if not requirements and getattr(self, "_requirement_files", None):
+            try:
+                requirements=self._requirement_files[0].relative_to(Path(self.config.context_dir).resolve())
+            except ValueError:
+                requirements=None
+        if self.config.include_deps and requirements:
+            parameters["requirementsFile"]=Path(requirements).as_posix()
+        return parameters
+
+    def _write_provenance(self, output: Path) -> None:
+        """Write an unsigned statement of observed inputs for the built subject."""
+        if not self.config.provenance:
+            return
+        local=parse_local_image_reference(self.config.base_image)
+        base_name="local-base-image" if local else self.config.base_image
+        dependencies=[]
+        byproducts=[]
+        for image in self.platform_images:
+            platform="/".join(
+                image.platform[key] for key in ("os","architecture","variant") if key in image.platform
+            )
+            base=self._base_evidence.get(platform)
+            if base:
+                annotations={
+                    "kind": "base-image",
+                    "platform": platform,
+                    "platformManifestDigest": base["manifest"],
+                    "configDigest": base["config"],
+                }
+                if local:
+                    annotations["transport"]=local.transport
+                dependencies.append(slsa.descriptor(base_name, base["resolved"], annotations))
+            for wheel in self._wheel_evidence.get(platform) or []:
+                dependencies.append(slsa.descriptor(
+                    wheel["filename"], f"sha256:{wheel['sha256']}",
+                    {
+                        "kind": "installed-wheel",
+                        "platform": platform,
+                        "distribution": wheel["name"],
+                        "version": wheel["version"],
+                        "size": wheel["size"],
+                    },
+                ))
+            byproducts.append(slsa.descriptor(
+                f"manifest:{platform}", image.manifest_digest, {"configDigest": image.config_digest}
+            ))
+            if image.app_layer_count>1:
+                byproducts.append(slsa.descriptor(
+                    f"dependency-layer:{platform}", image.layers[-2].digest
+                ))
+        if self._app_layer is not None:
+            dependencies.append(slsa.descriptor(
+                "build-context", self._app_layer.digest,
+                {"kind": "build-context-layer", "digestOf": "uncompressed layer tar"},
+            ))
+        sbom_path=output/'sbom.json'
+        if getattr(self.config, 'generate_sbom', False) and sbom_path.is_file():
+            byproducts.append(slsa.descriptor(
+                "sbom.json", "sha256:"+hashlib.sha256(sbom_path.read_bytes()).hexdigest()
+            ))
+        registry, repo, _=parse_image_reference(self.config.tag)
+        statement=slsa.build_statement(
+            subject_name=f"{registry}/{repo}",
+            subject_digest=self.manifest_digest,
+            external_parameters=self._provenance_external_parameters(),
+            resolved_dependencies=dependencies,
+            byproducts=byproducts,
+            incomplete=list(self._evidence_incomplete),
+            started_on=self._provenance_started,
+            finished_on=slsa.utc_now(),
+            version=slsa.builder_version(),
+        )
+        path=output/slsa.STATEMENT_FILENAME
+        _atomic_write_bytes(path, slsa.statement_bytes(statement))
+        self.provenance_statement=statement
+        self.provenance_path=path
 
     def _build_multi_platform(self, output: Path, layers_dir: Path, refs_dir: Path, platforms: List[str]):
         """Build every platform in isolation, then publish one index only if all succeed."""
@@ -645,6 +819,9 @@ class ImageBuilder:
         index_digest, index_size=self._write_image_index(layers_dir, images)
         _verify_image_index(layers_dir, index_digest, index_size, images, check_diff_ids=True)
         self._verify_local_base_unchanged(layers_dir)
+        self._check_provenance_complete()
+        self.config.validate_git_tag_reference(check_head=True)
+        self._validate_git_worktree(layers_dir, images, index_digest)
         if self.config.analyze_layers:
             self._write_layer_analysis(output, images)
 
@@ -673,6 +850,24 @@ class ImageBuilder:
         self._print(f"✓ Image index created for {', '.join(platforms)} ({index_digest[:19]}...)")
         return self.config.tag
 
+    def _validate_git_worktree(self, layers_dir: Path, images, index_digest=None) -> None:
+        if not self.config.tag_from_git:
+            return
+        digests = {image.manifest_digest for image in images}
+        digests.update(image.config_digest for image in images)
+        digests.update(layer.digest for image in images for layer in image.layers)
+        digests.update(self._base_config_blobs)
+        if index_digest:
+            digests.add(index_digest)
+        generated = [layers_dir / _digest_filename(digest) for digest in digests]
+        generated.append(output_directory_lock_path(self.config.output_dir))
+        if self.cache:
+            generated.extend((self.cache.index_file, self.cache.lock_file))
+            if self._app_layer:
+                generated.append(self.cache.blobs_dir / _digest_filename(self._app_layer.digest))
+            generated.extend(self._generated_cache_files)
+        self.config.validate_git_worktree(generated)
+
     def _write_image_index(self, layers_dir: Path, images: List["PlatformImage"]) -> Tuple[str, int]:
         descriptors=[
             OCIManifestDescriptor(OCI_MANIFEST_MEDIA_TYPE, image.manifest_digest, image.manifest_size, dict(image.platform))
@@ -693,13 +888,28 @@ class ImageBuilder:
         self._dependency_site_packages=False
         self._base_image_tag_verified=False
         os_name, arch = parse_platform(platform)
+        self._last_base_evidence=None
         if self.config.include_deps:
             validate_target_platform(os_name, arch, parse_platform_variant(platform))
         with self._time_history_phase("base_image"):
             base_layers, base_config = self._pull_base_image(layers_dir, os_name, arch)
+        base_exposed = ((base_config or {}).get("config") or {}).get("ExposedPorts")
+        base_exposed_ports = list(base_exposed) if isinstance(base_exposed, dict) else []
         variant = (
             base_config.get("variant") if base_config else None
         ) or parse_platform_variant(platform)
+        evidence_platform=f"{os_name}/{arch}"+(f"/{variant}" if variant else "")
+        local_base=parse_local_image_reference(self.config.base_image)
+        if self._last_base_evidence is None:
+            self._mark_incomplete(f"base-image:{evidence_platform}", "base image digest evidence unavailable")
+        elif local_base is not None and local_base.transport != "oci":
+            self._mark_incomplete(
+                f"base-image:{evidence_platform}",
+                "docker-archive manifests are synthesized locally, not observed",
+            )
+        else:
+            self._base_evidence[evidence_platform]=self._last_base_evidence
+        self._evidence_platform=evidence_platform
         locked_names = ()
         if self.config.include_deps and self._uses_lockfile():
             locked_names = tuple(
@@ -724,11 +934,17 @@ class ImageBuilder:
                     base_image_tag_verified=self._has_verified_base_image_tag(),
                     variant=variant,
                 )
-                deps_layer=self._create_deps_layer(
-                    layers_dir, base_config=staging_config, os_name=os_name, arch=arch,
-                    variant=variant,
-                )
-            if deps_layer: app_layers.append(deps_layer)
+                if self.config.dependency_layer_strategy == "single":
+                    deps_layer=self._create_deps_layer(
+                        layers_dir, base_config=staging_config, os_name=os_name, arch=arch,
+                        variant=variant,
+                    )
+                    if deps_layer: app_layers.append(deps_layer)
+                else:
+                    app_layers.extend(self._create_grouped_deps_layers(
+                        layers_dir, base_config=staging_config, os_name=os_name, arch=arch,
+                        variant=variant,
+                    ))
         
         # The application tar is byte-identical for every target, so build it once.
         if self._app_layer is None:
@@ -863,7 +1079,8 @@ class ImageBuilder:
                                 labels=self.config.labels,user=self.config.user,cmd=self.config.cmd,base_config=base_config,
                                 layer_diff_ids=[layer.digest for layer in app_layers],
                                 stop_signal=self.config.stop_signal,volumes=self.config.volumes,
-                                generated_labels=self.release_notes_labels)
+                                generated_labels=self.release_notes_labels,
+                                healthcheck=self.config.healthcheck)
         if squash_stats is not None:
             _append_squash_history(cfg, len(base_layers), len(source_layers))
         if variant:
@@ -893,6 +1110,7 @@ class ImageBuilder:
             config_size=len(cfg_bytes),
             layers=all_layers,
             app_layer_count=len(app_layers),
+            base_exposed_ports=base_exposed_ports,
         )
         if self.config.analyze_layers:
             self._layer_reports.append(analyze_platform(image, source_layers, squash_stats))
@@ -947,9 +1165,16 @@ class ImageBuilder:
     def _requested_platform(self) -> str:
         return getattr(self, "_target_platform", None) or self.config.platform
 
-    def _registry_client(self, registry: str, repo: str, auth) -> RegistryClient:
+    def _registry_client(self, registry: str, repo: str, auth, policy=None) -> RegistryClient:
         """Create a registry client honoring insecure-host and CA settings."""
         insecure=registry.lower() in self.config.insecure_registries
+        trust_options = {}
+        if policy is not None:
+            trust_options = {
+                "strict_auth": True,
+                "trusted_auth_realm": policy.get("auth_realm"),
+            }
+        log_options = {"log_redact": self.config.redact}
         client=RegistryClient(
             registry,
             repo,
@@ -958,7 +1183,8 @@ class ImageBuilder:
             password=auth.password,
             insecure=insecure,
             ca_file=self.config.registry_ca_file,
-            log_redact=self.config.redact,
+            **trust_options,
+            **log_options,
         )
         warned=self.__dict__.setdefault('_warned_insecure_registries', set())
         if insecure and registry.lower() not in warned:
@@ -993,9 +1219,30 @@ class ImageBuilder:
         self._base_image_name=self.config.base_image
         requested_variant = parse_platform_variant(self._requested_platform())
         local=parse_local_image_reference(self.config.base_image)
+        policy = self.config.base_image_trust
+        if policy is not None:
+            validate_trust_policy(policy)
+            if local is not None:
+                raise TrustVerificationError(
+                    "Required registry trust cannot verify a local base image."
+                )
         if local is None:
             registry, repo, reference=parse_image_reference(self.config.base_image)
-            client=self._base_image_client(registry, repo)
+            if policy is not None:
+                if canonical_repository(registry, repo) != policy["repository"]:
+                    raise TrustVerificationError(
+                        "Base-image repository does not match the required trust policy."
+                    )
+                if self.config.registry_mirrors.get(canonical_registry(registry), []):
+                    raise TrustVerificationError(
+                        "Required base-image trust cannot be combined with registry "
+                        "mirrors for the base registry."
+                    )
+                # Generic REGISTRY_* variables target the destination, not the base registry.
+                auth=get_registry_auth(registry, include_generic_environment=False)
+                client=self._registry_client(registry, repo, auth, policy)
+            else:
+                client=self._base_image_client(registry, repo)
             return self._read_base_image(client, reference, layers_dir, os_name, arch)
 
         target = f"{os_name}/{arch}" + (
@@ -1051,21 +1298,42 @@ class ImageBuilder:
         snapshot = None if local else getattr(self, "_registry_base_snapshot", None)
         if not local:
             self._print(f"Pulling base image {self.config.base_image} for {target}...")
+        policy = self.config.base_image_trust
+        manifest_bytes = None
         if snapshot is None:
-            manifest, resolved_digest = client.pull_manifest(
-                reference,
-                expected_digest=(
-                    reference
-                    if reference and reference.startswith("sha256:")
-                    else None
-                ),
+            expected_digest = (
+                reference if reference and reference.startswith("sha256:") else None
             )
+            if policy is not None:
+                if local:
+                    raise TrustVerificationError(
+                        "Required registry trust cannot verify a local base image."
+                    )
+                manifest, resolved_digest, manifest_bytes = client.pull_manifest_bytes(
+                    reference, expected_digest=expected_digest
+                )
+            else:
+                manifest, resolved_digest = client.pull_manifest(
+                    reference, expected_digest=expected_digest
+                )
         else:
             manifest, resolved_digest = copy.deepcopy(snapshot[0]), snapshot[1]
+            manifest_bytes = snapshot[2]
+        if policy is not None:
+            verify_base_image(
+                policy,
+                canonical_repository(client.registry, client.repository),
+                resolved_digest,
+                manifest,
+                manifest_bytes,
+                client,
+            )
         if local:
             self._base_image_tag_verified = False
         elif snapshot is None:
-            self._registry_base_snapshot = (copy.deepcopy(manifest), resolved_digest)
+            self._registry_base_snapshot = (
+                copy.deepcopy(manifest), resolved_digest, manifest_bytes
+            )
             # Only a registry pull by tag can vouch for the tag; a user-supplied
             # tag@digest or digest is pulled by digest and never proves its tag.
             # RegistryClient verifies sha256 and sha512 digests against the bytes.
@@ -1096,11 +1364,18 @@ class ImageBuilder:
                 raise RegistryRequestError(
                     "Selected base image descriptor does not reference an image manifest."
                 )
-            manifest, _ = client.pull_manifest(
-                manifest_digest,
-                expected_digest=manifest_digest,
-                expected_size=manifest_size,
-            )
+            if policy is not None:
+                manifest, _, _ = client.pull_manifest_bytes(
+                    manifest_digest,
+                    expected_digest=manifest_digest,
+                    expected_size=manifest_size,
+                )
+            else:
+                manifest, _ = client.pull_manifest(
+                    manifest_digest,
+                    expected_digest=manifest_digest,
+                    expected_size=manifest_size,
+                )
             if manifest.get("mediaType") != descriptor_media_type:
                 raise RegistryRequestError(
                     "Selected base image manifest media type does not match its index descriptor."
@@ -1136,6 +1411,7 @@ class ImageBuilder:
 
         config_path=layers_dir/_digest_filename(config_digest)
         client.pull_blob(config_digest, config_path, config_size)
+        self._base_config_blobs.add(config_digest)
         try:
             base_config=json.loads(config_path.read_bytes())
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -1197,12 +1473,21 @@ class ImageBuilder:
         if self.verbose and isinstance(client, MirroredPullClient):
             served=", ".join(client.serving_hosts) or "local blob store"
             self._print(f"  Served by: {served}")
+        self._last_base_evidence={
+            "resolved": resolved_digest,
+            "manifest": manifest_digest if selected_from_index else resolved_digest,
+            "config": config_digest,
+        } if isinstance(resolved_digest, str) and resolved_digest.startswith("sha256:") else None
         return base_layers, base_config
     
     def push(self, registry_url: Optional[str]=None, auth_token: Optional[str]=None, username: Optional[str]=None, password: Optional[str]=None, show_progress: bool=True, *, _output_locked: bool=False):
         """Push built image to registry."""
+        self.config.validate_build_platforms()
         if not hasattr(self, 'manifest_digest'):
             raise RuntimeError("Must call build() before push()")
+        self.pushed_refs=[]
+        self.signed_ref=None
+        self.config.validate_git_tag_reference(check_head=False)
         if self.config.scan:
             if getattr(self, "index_digest", None):
                 raise ValueError(MULTI_PLATFORM_SCAN_ERROR)
@@ -1218,22 +1503,46 @@ class ImageBuilder:
     def _push_image(self, registry_url, auth_token, username, password, show_progress, output=None, descriptor=None):
         output=output or Path(self.config.output_dir)
         layers_dir=output/'blobs'/'sha256'
-        manifest_digest=descriptor["digest"] if descriptor else self.manifest_digest
-        manifest_path=layers_dir/manifest_digest.split(":",1)[1]
-        manifest_data=manifest_path.read_bytes()
-        if descriptor:
-            manifest=json.loads(manifest_data)
-            layers=manifest["layers"]
-            config_digest=manifest["config"]["digest"]
-        else:
-            layers=[layer.to_descriptor() for layer in self.layers]
-            config_digest=self.config_digest
         target=registry_url or self.config.tag
+        if registry_url and self.config.tag_from_git:
+            from .tags import replace_primary_tag
+
+            version=parse_image_reference(self.config.tag)[2]
+            if "@" in registry_url:
+                raise GitTagError("--registry cannot use a digest with --tag-from-git.")
+            if (
+                ":" in registry_url.rsplit("/", 1)[-1]
+                and parse_image_reference(registry_url)[2] != version
+            ):
+                raise GitTagError(
+                    f"--registry tag must match the Git-derived version {version!r}."
+                )
+            target=replace_primary_tag(registry_url, version)
         registry, repo, tag=parse_image_reference(target)
         push_tags=[tag]
         for tag_ref in self.config.all_tags()[1:]:
             extra_tag=parse_image_reference(tag_ref)[2]
             if extra_tag not in push_tags: push_tags.append(extra_tag)
+
+        signer=None
+        attestor=None
+        self.attested_ref=None
+        if self.config.sign:
+            self.pushed_refs=[]
+            if "@" in target:
+                raise ValueError("A signed push target must specify a tag, not a digest.")
+            if registry.lower() in self.config.insecure_registries:
+                raise ValueError("Signed pushes require an HTTPS registry.")
+            signer=create_signer(self.config)
+            if self.config.attest_provenance:
+                if getattr(self, "provenance_statement", None) is None:
+                    raise ValueError("Provenance attestation requires a provenance statement from build().")
+                if self.provenance_statement["subject"][0]["name"] != f"{registry}/{repo}":
+                    raise ValueError(
+                        "Provenance subject names a different repository than the push target; "
+                        "build with --tag set to the push target."
+                    )
+                attestor=slsa.create_attestor(self.config)
 
         if getattr(self, "index_digest", None):
             self.pushed_refs=[]
@@ -1250,10 +1559,27 @@ class ImageBuilder:
         
         if show_progress: self._print(f"Pushing to {registry}/{repo}:{tag}")
 
+        if signer:
+            self._push_signed_image(
+                client, layers_dir, push_tags, f"{registry}/{repo}", signer, show_progress, attestor,
+            )
+            return f"{registry}/{repo}:{tag}"
+
         if getattr(self, "index_digest", None):
             self._push_image_index(client, layers_dir, push_tags, f"{registry}/{repo}", show_progress)
             return f"{registry}/{repo}:{tag}"
-        
+
+        manifest_digest=descriptor["digest"] if descriptor else self.manifest_digest
+        manifest_path=layers_dir/manifest_digest.split(":",1)[1]
+        manifest_data=manifest_path.read_bytes()
+        if descriptor:
+            manifest=json.loads(manifest_data)
+            layers=manifest["layers"]
+            config_digest=manifest["config"]["digest"]
+        else:
+            layers=[layer.to_descriptor() for layer in self.layers]
+            config_digest=self.config_digest
+
         for i, layer in enumerate(layers, 1):
             digest=layer["digest"]
             if show_progress: self._print(f"  Pushing layer {i}/{len(layers)} ({digest[:19]}...)")
@@ -1266,12 +1592,236 @@ class ImageBuilder:
         client.push_blob(config_digest, cfg_path, check_exists=True)
         
         if show_progress: self._print(f"  Pushing manifest ({manifest_digest[:19]}...)")
-        for push_tag in push_tags:
+        for i, push_tag in enumerate(push_tags):
+            try:
+                self.config.validate_git_tag_reference(check_head=False)
+            except GitTagError as error:
+                confirmed=", ".join(f"{registry}/{repo}:{tag}" for tag in push_tags[:i]) or "(none)"
+                remaining=", ".join(f"{registry}/{repo}:{tag}" for tag in push_tags[i:])
+                raise GitTagError(
+                    f"Git tag validation failed before manifest tag publication. "
+                    f"Confirmed pushed: {confirmed}. Not attempted: {remaining}. "
+                    f"Previously pushed tags were not rolled back. Cause: {error}"
+                ) from error
             client.push_manifest(push_tag, manifest_data)
+            self.pushed_refs.append(f"{registry}/{repo}:{push_tag}")
             if show_progress: self._print(f"✓ Pushed {registry}/{repo}:{push_tag}")
-        self.pushed_refs=[f"{registry}/{repo}:{t}" for t in push_tags]
 
         return f"{registry}/{repo}:{tag}"
+
+    @staticmethod
+    def _verify_published_manifest(client, reference: str, digest: str, size: int, media_type: str) -> None:
+        manifest, actual_digest=client.pull_manifest(
+            reference, expected_digest=digest, expected_size=size
+        )
+        if actual_digest != digest or manifest.get("mediaType") != media_type:
+            raise BlobIntegrityError(
+                "Registry manifest digest or media type does not match the built image."
+            )
+        client.verify_manifest_descriptor(reference, digest, size, media_type)
+
+    def _push_signed_image(self, client, layers_dir: Path, push_tags: List[str], repository: str, signer, show_progress: bool, attestor=None) -> None:
+        is_index=bool(getattr(self, "index_digest", None))
+        digest=self.index_digest if is_index else self.manifest_digest
+        size=self.index_size if is_index else self.platform_images[0].manifest_size
+        media_type=OCI_INDEX_MEDIA_TYPE if is_index else OCI_MANIFEST_MEDIA_TYPE
+        subject=f"{repository}@{digest}"
+        if any(
+            re.fullmatch(r"sha256-[0-9a-f]{64}(?:\.(?:sig|att|sbom))?", tag)
+            for tag in push_tags
+        ):
+            raise ValueError(
+                "Requested image tags conflict with signature or referrers storage tags."
+            )
+
+        if is_index:
+            _verify_image_index(
+                layers_dir, digest, size, self.platform_images, check_diff_ids=True
+            )
+        else:
+            _verify_platform_image(layers_dir, self.platform_images[0], check_diff_ids=True)
+        data=_read_verified_blob(layers_dir, digest, size, "Signed image")
+        blobs={}
+        for image in self.platform_images:
+            for layer in image.layers:
+                blobs.setdefault(layer.digest, None)
+            blobs.setdefault(image.config_digest, None)
+        tag_refs=[f"{repository}:{tag}" for tag in push_tags]
+        blob_results=[]
+        acknowledged_manifests=[]
+        verified_manifests=[]
+
+        def publication_details():
+            return (
+                f"Blob results: {', '.join(blob_results) or '(none)'}. "
+                f"Acknowledged manifest writes: "
+                f"{', '.join(acknowledged_manifests) or '(none)'}. "
+                f"GET-verified manifests: {', '.join(verified_manifests) or '(none)'}."
+            )
+
+        active_stage=subject
+        try:
+            for blob_digest in blobs:
+                active_stage=f"blob {blob_digest}"
+                uploaded=client.push_blob(
+                    blob_digest, layers_dir/_digest_filename(blob_digest), check_exists=True
+                )
+                state="upload acknowledged" if uploaded else "already present"
+                blob_results.append(f"{blob_digest} ({state})")
+            if is_index:
+                for image in self.platform_images:
+                    active_stage=f"{repository}@{image.manifest_digest}"
+                    manifest_data=_read_verified_blob(
+                        layers_dir, image.manifest_digest, image.manifest_size,
+                        "Platform manifest",
+                    )
+                    client.push_manifest(image.manifest_digest, manifest_data)
+                    acknowledged_manifests.append(active_stage)
+                    self._verify_published_manifest(
+                        client, image.manifest_digest, image.manifest_digest,
+                        image.manifest_size, OCI_MANIFEST_MEDIA_TYPE,
+                    )
+                    verified_manifests.append(active_stage)
+                active_stage=subject
+                client.push_index(digest, data)
+                acknowledged_manifests.append(active_stage)
+            else:
+                active_stage=subject
+                client.push_manifest(digest, data)
+                acknowledged_manifests.append(active_stage)
+            self._verify_published_manifest(client, digest, digest, size, media_type)
+            verified_manifests.append(subject)
+        except (RegistryRequestError, BlobIntegrityError, OSError) as error:
+            raise RegistryRequestError(
+                f"Preparing {subject}: unable to stage or verify {active_stage} "
+                f"({type(error).__name__}). "
+                f"{publication_details()} The failed operation's outcome may be unknown; "
+                "uploaded content may remain. Digest-first publication is required. "
+                f"Requested image tags not attempted: {', '.join(tag_refs)}."
+            ) from None
+
+        try:
+            signer.sign(subject)
+        except SigningError as error:
+            raise SigningError(
+                f"Signing {subject} failed: {error} {publication_details()} "
+                "signature publication may be incomplete. Requested image tags "
+                f"not attempted: {', '.join(tag_refs)}."
+            ) from None
+
+        try:
+            signer.verify(subject)
+        except SigningError as error:
+            raise SigningError(
+                f"Verifying the signature of {subject} failed: {error} "
+                f"{publication_details()} Signature artifacts may remain. "
+                f"Requested image tags not attempted: {', '.join(tag_refs)}."
+            ) from None
+
+        if attestor is not None:
+            def publish_attestation(bundle: bytes) -> None:
+                try:
+                    if len(bundle) > slsa.MAX_VERIFY_OUTPUT_BYTES:
+                        raise slsa.ProvenanceError("Attestation bundle exceeds the size limit.")
+                    manifest, referrer_blobs=slsa.referrer_manifest(
+                        bundle, {"mediaType": media_type, "size": size, "digest": digest}
+                    )
+                    bundle_digest=f"sha256:{hashlib.sha256(bundle).hexdigest()}"
+                    with tempfile.TemporaryDirectory(prefix="pycontainer-referrer-") as workdir:
+                        staged=[]
+                        for blob_digest, blob in referrer_blobs.items():
+                            blob_path=Path(workdir)/_digest_filename(blob_digest)
+                            blob_path.write_bytes(blob)
+                            if not _blob_matches(blob_path, blob_digest, len(blob)):
+                                raise BlobIntegrityError("Staged attestation blob is corrupt.")
+                            staged.append((blob_digest, len(blob), blob_path))
+                        published=artifact.publish_artifact_manifest(client, manifest, staged)
+                        actual, _, content_type=client.fetch_manifest_bytes(
+                            published.descriptor.digest, artifact.OCI_MANIFEST_MEDIA_TYPE,
+                            len(manifest), expected_digest=published.descriptor.digest,
+                        )
+                        if actual != manifest or content_type != artifact.OCI_MANIFEST_MEDIA_TYPE:
+                            raise BlobIntegrityError("Attestation manifest readback did not match.")
+                        downloaded=Path(workdir)/"verified-bundle"
+                        client.pull_blob(bundle_digest, downloaded, len(bundle))
+                        if downloaded.read_bytes() != bundle:
+                            raise BlobIntegrityError("Attestation bundle readback did not match.")
+                        artifact.require_referrer(client, digest, published.descriptor)
+                except (
+                    artifact.ArtifactPublicationError, artifact.InvalidArtifactError,
+                    RegistryRequestError, BlobIntegrityError, OSError,
+                ) as error:
+                    stage=getattr(error, "stage", None) or type(error).__name__
+                    raise slsa.ProvenanceError(
+                        f"unable to publish or discover the attestation referrer ({stage})."
+                    ) from None
+
+            try:
+                statement=self.provenance_statement
+                if statement["subject"][0]["digest"]["sha256"] != digest.split(":",1)[1]:
+                    raise slsa.ProvenanceError("Provenance subject does not match the pushed digest.")
+                attestor.attest_and_verify(
+                    subject, statement, publish_attestation,
+                    require_complete_evidence=self.config.provenance_require_complete,
+                )
+            except slsa.ProvenanceError as error:
+                raise slsa.ProvenanceError(
+                    f"Attesting provenance for {subject} failed: {error} {publication_details()} "
+                    "The signature and any attestation artifacts may remain. Requested image "
+                    f"tags not attempted: {', '.join(tag_refs)}."
+                ) from None
+            self.attested_ref=subject
+            if show_progress:
+                print(f"✓ Attested and verified provenance for {subject}")
+
+        try:
+            self._verify_published_manifest(client, digest, digest, size, media_type)
+        except (RegistryRequestError, BlobIntegrityError, OSError):
+            raise RegistryRequestError(
+                f"Signed subject {subject} could not be reverified. {publication_details()} "
+                f"Signature artifacts may remain. Requested image tags not attempted: "
+                f"{', '.join(tag_refs)}."
+            ) from None
+
+        self.signed_ref=subject
+        if show_progress:
+            self._print(f"✓ Signed {subject}")
+        push_method=client.push_index if is_index else client.push_manifest
+        for index, tag in enumerate(push_tags):
+            ref=tag_refs[index]
+            remaining=", ".join(tag_refs[index+1:]) or "(none)"
+            try:
+                self.config.validate_git_tag_reference(check_head=False)
+            except GitTagError as error:
+                confirmed=", ".join(self.pushed_refs) or "(none)"
+                not_attempted=", ".join(tag_refs[index:])
+                raise GitTagError(
+                    f"Git tag validation failed before signed image tag publication. "
+                    f"Signed subject: {subject}. Acknowledged tag writes: {confirmed}. "
+                    f"Not attempted: {not_attempted}. No rollback was attempted. Cause: {error}"
+                ) from error
+            try:
+                push_method(tag, data)
+            except (RegistryRequestError, OSError):
+                confirmed=", ".join(self.pushed_refs) or "(none)"
+                raise RegistryRequestError(
+                    f"Signed subject: {subject}. {publication_details()} "
+                    f"Acknowledged tag writes: {confirmed}. "
+                    f"Failed tag write (outcome unknown): {ref}. Not attempted: "
+                    f"{remaining}. No rollback was attempted."
+                ) from None
+            self.pushed_refs.append(ref)
+            try:
+                self._verify_published_manifest(client, tag, digest, size, media_type)
+            except (RegistryRequestError, BlobIntegrityError, OSError):
+                raise RegistryRequestError(
+                    f"Signed subject: {subject}. {publication_details()} Acknowledged tag writes: "
+                    f"{', '.join(self.pushed_refs)}. Tag readback failed or mismatched: "
+                    f"{ref}; its current outcome is unknown. Not attempted: {remaining}. "
+                    "No rollback was attempted."
+                ) from None
+            if show_progress:
+                self._print(f"✓ Pushed signed image tag {ref}")
 
     def _push_image_index(self, client, layers_dir: Path, push_tags: List[str], repository: str, show_progress: bool) -> None:
         """Push blobs, then platform manifests by digest, then the index; tags go last."""
@@ -1294,6 +1844,16 @@ class ImageBuilder:
         client.push_index(self.index_digest, index_data)
         for i, push_tag in enumerate(push_tags):
             ref=f"{repository}:{push_tag}"
+            try:
+                self.config.validate_git_tag_reference(check_head=False)
+            except GitTagError as error:
+                confirmed=", ".join(self.pushed_refs) or "(none)"
+                remaining=", ".join(f"{repository}:{tag}" for tag in push_tags[i:])
+                raise GitTagError(
+                    f"Git tag validation failed before image index tag publication. "
+                    f"Confirmed pushed: {confirmed}. Not attempted: {remaining}. "
+                    f"Previously pushed tags were not rolled back. Cause: {error}"
+                ) from error
             try:
                 client.push_index(push_tag, index_data)
             except (RegistryRequestError, OSError) as error:
@@ -1349,21 +1909,53 @@ class ImageBuilder:
             self._print(f"  Stop Signal: {self.config.stop_signal}")
         if self.config.volumes:
             self._print(f"  Volumes (metadata, merged with base): {', '.join(self.config.volumes)}")
+        if self.config.healthcheck is not None:
+            hc = self.config.healthcheck
+            detail = f" {json.dumps(hc['command'])}" if hc["mode"] == "exec" else ""
+            timings = ", ".join(f"{k}={v}" for k, v in hc.items() if k not in ("mode", "command"))
+            self._print(f"  Health Check (Docker metadata): {hc['mode']}{detail}"
+                        + (f" ({timings})" if timings else ""))
         self._print(f"  Include Dependencies: {self.config.include_deps}")
         if self.config.squash:
             self._print("  Squash: builder-created layers flattened into one (base layers unchanged)")
         if self.config.analyze_layers:
             self._print("  Layer Analysis: layer-analysis.json in the output directory")
         if self.config.include_deps:
+            self._print(f"  Dependency Layer Strategy: {self.config.dependency_layer_strategy}")
+            if self.config.dependency_layer_strategy != "single":
+                self._print(f"  Stable Dependencies: {', '.join(self.config.stable_dependencies) or '<none>'}")
+                self._print(f"  Frequent Dependencies: {', '.join(self.config.frequent_dependencies) or '<none>'}")
+                if self.config.dependency_layer_strategy == "history":
+                    self._print(f"  Dependency History Ref: {self.config.dependency_history_ref or 'HEAD'}")
+                self._grouped_dependency_source()
             try:
                 kind, value = self._dependency_source()
             except FileNotFoundError as error:
                 self._print(f"  Dependency Source: unresolved ({error})")
             else:
-                if kind == "lock":
+                if self.config.root_extras:
+                    self._preflight_root_extras()
+                elif kind == "lock":
                     preflight_lockfile(Path(self.config.context_dir), value)
+                if kind == "lock" and self.config.dependency_layer_strategy == "history":
+                    from .dependency_history import read_dependency_history
+
+                    snapshot, commits, _ = read_dependency_history(
+                        Path(self.config.context_dir), value,
+                        self.config.dependency_history_ref,
+                    )
+                    self._print(
+                        f"  Dependency history snapshot: {snapshot}; "
+                        f"first-parent lock commits: {', '.join(commits)}"
+                    )
+                    self._print("  Target-specific history assignments: checked during build.")
                 described = "virtualenv site-packages" if kind == "venv" else value.as_posix()
                 self._print(f"  Dependency Source: {kind} ({described})")
+                if self.config.root_extras:
+                    self._print(
+                        f"  Root Extras: {', '.join(self.config.root_extras)} "
+                        "(target markers and wheels checked during build)"
+                    )
                 if kind == "lock":
                     self._print("  Lockfile target markers (including uv marker freshness) and wheels: checked during build.")
             if self.config.strip_type_stubs:
@@ -1425,6 +2017,18 @@ class ImageBuilder:
             self._dependency_source_cache = source
         return source
 
+    def _preflight_root_extras(self):
+        """Reject root extras for non-uv sources before any base-image pull."""
+        kind, value = self._dependency_source()
+        if kind != "lock":
+            raise LockfileError(
+                "Root extras require a uv.lock dependency source; "
+                f"the selected source is {kind}. Remove --extra/root_extras or use uv.lock."
+            )
+        preflight_lockfile(
+            Path(self.config.context_dir), value, root_extras=tuple(self.config.root_extras)
+        )
+
     def _lock_selection(self, base_config, os_name, arch, *, variant=None, base_image_tag_verified=False):
         _, relative = self._dependency_source()
         environment = target_environment(
@@ -1437,12 +2041,15 @@ class ImageBuilder:
             target_python_full_version(base_config),
             variant=variant,
         )
-        key = (os_name, arch, variant, environment["python_version"], environment["python_full_version"])
+        key = tuple(sorted(environment.items()))
         cache = getattr(self, "_lock_selection_cache", None)
         if cache is None:
             cache = self._lock_selection_cache = {}
         if key not in cache:
-            cache[key] = load_lockfile(Path(self.config.context_dir), relative, environment)
+            cache[key] = load_lockfile(
+                Path(self.config.context_dir), relative, environment,
+                root_extras=tuple(self.config.root_extras),
+            )
         return cache[key]
 
     def _check_conda_dependencies(self):
@@ -1496,6 +2103,15 @@ class ImageBuilder:
             )
             self._conda_warning_emitted = True
         return True
+
+    def _grouped_dependency_source(self):
+        source_kind, source_value = self._dependency_source()
+        if source_kind != "lock" or source_value.name != "uv.lock":
+            raise ValueError(
+                "Grouped dependency layers currently require uv.lock; requirements, "
+                "other lock formats, and virtualenv grouping are not supported."
+            )
+        return source_kind, source_value
 
     def _create_deps_layer(
         self,
@@ -1552,6 +2168,67 @@ class ImageBuilder:
             variant=variant,
         )
         layers_dir=Path(layers_dir)
+        cache_key = None
+        verification_roots = None
+        static_lock = source_kind == "lock" and self._lock_selection(
+            base_config, os_name, arch, variant=variant,
+            base_image_tag_verified=base_image_tag_verified,
+        ).static_urls
+        wheel_evidence = (
+            [] if self.config.provenance and source_kind == "requirements" else None
+        )
+        if source_kind == "lock":
+            self._mark_incomplete(
+                f"dependencies:{self._evidence_platform}",
+                "locked installation does not report installed wheel hashes",
+            )
+        elif source_kind == "venv":
+            self._mark_incomplete(
+                f"dependencies:{self._evidence_platform}",
+                "virtualenv staging copies installed files without wheel artifacts",
+            )
+        if self.cache and static_lock:
+            # The cache key does not yet cover recorded artifact URLs, so never read or store.
+            self._print(
+                "Dependency layer cache bypassed: the lockfile records artifact URLs, "
+                "which the dependency cache does not key yet."
+            )
+        elif self.cache and wheel_evidence is not None:
+            # A cached layer carries no observation of the wheels installed for this build.
+            self._print(
+                "Dependency layer cache bypassed: provenance records the wheels "
+                "installed by this build."
+            )
+        elif self.cache:
+            try:
+                cache_key, verification_roots = self._dependency_cache_key(
+                    source_kind, source_value, base_config, os_name, arch, version,
+                    base_image_name, base_image_tag_verified, variant=variant,
+                )
+            except DependencyCacheMiss as miss:
+                self._print(f"Dependency layer cache miss: {miss}.")
+            else:
+                cached_layer = self._cached_dependency_layer(layers_dir, cache_key)
+                if cached_layer:
+                    if source_kind == "lock":
+                        selection = self._lock_selection(
+                            base_config, os_name, arch, variant=variant,
+                            base_image_tag_verified=base_image_tag_verified,
+                        )
+                        _locked_verification_roots(
+                            selection,
+                            ctx,
+                            target_environment(
+                                os_name, arch, version, target_python_full_version(base_config),
+                                variant=variant,
+                            ),
+                        )
+                    elif source_kind == "requirements":
+                        self._requirement_files = [
+                            ctx / path for path in cache_key.source_files
+                        ]
+                    return cached_layer
+                self._print("Dependency layer cache miss: no verified entry for these inputs.")
         with tempfile.TemporaryDirectory(prefix="pycontainer-deps-") as stage:
             stage_root = Path(stage)
             site_packages = stage_root / "site-packages"
@@ -1565,19 +2242,34 @@ class ImageBuilder:
                     f"Staging {len(selection.packages)} locked packages from "
                     f"{selection.path.as_posix()}..."
                 )
-                install_locked_requirements(
-                    selection.requirement_sets(),
-                    site_packages,
-                    ctx,
-                    os_name,
-                    arch,
-                    version,
-                    base_image_name,
-                    base_config,
-                    variant=variant,
-                    base_image_tag_verified=base_image_tag_verified,
-                    **log_options,
-                )
+                if selection.static_urls:
+                    install_locked_artifacts(
+                        selection.packages,
+                        site_packages,
+                        ctx,
+                        os_name,
+                        arch,
+                        version,
+                        base_image_name,
+                        base_config,
+                        variant=variant,
+                        base_image_tag_verified=base_image_tag_verified,
+                    )
+                else:
+                    install_locked_requirements(
+                        selection.requirement_sets(),
+                        site_packages,
+                        ctx,
+                        os_name,
+                        arch,
+                        version,
+                        base_image_name,
+                        base_config,
+                        variant=variant,
+                        base_image_tag_verified=base_image_tag_verified,
+                        environment_snapshot=cache_key.environment if cache_key else None,
+                        **log_options,
+                    )
                 verify_locked_installation(
                     selection,
                     ctx,
@@ -1586,21 +2278,88 @@ class ImageBuilder:
                         os_name, arch, version, target_python_full_version(base_config),
                         variant=variant,
                     ),
+                    verification_roots=verification_roots,
                 )
             elif source_kind == "requirements":
-                self._requirement_files = install_requirements(
-                    ctx / requirements_relative,
-                    site_packages,
-                    ctx,
-                    os_name,
-                    arch,
-                    version,
-                    base_image_name,
-                    base_config,
-                    variant=variant,
-                    base_image_tag_verified=base_image_tag_verified,
-                    **log_options,
+                snapshot_dir = (
+                    tempfile.TemporaryDirectory(prefix="pycontainer-inputs-")
+                    if cache_key else nullcontext(None)
                 )
+                with snapshot_dir as temporary, ExitStack() as stack:
+                    requirement_path = ctx / requirements_relative
+                    snapshot_options = {}
+                    if cache_key:
+                        snapshot = cache_key.requirements_snapshot
+                        if snapshot is None:
+                            raise RuntimeError("Dependency cache key has no requirements snapshot.")
+                        snapshot_root = Path(temporary)
+                        try:
+                            materialize_requirements_snapshot(snapshot, snapshot_root)
+                        except DependencyCacheMiss as miss:
+                            self._print(f"Dependency layer cache miss: {miss}.")
+                            cache_key = None
+                        else:
+                            requirement_path = snapshot_root / requirements_relative
+                            snapshot_options = {
+                                "requirements_context": snapshot_root,
+                                "environment_snapshot": snapshot.ambient.environment,
+                                "pip_configuration": {
+                                    "configuration": snapshot.ambient.configuration,
+                                    "ordered": snapshot.ambient.ordered,
+                                },
+                            }
+                    evidence_options = {}
+                    if wheel_evidence is not None:
+                        # Keep downloaded wheels outside the stage and its size limits.
+                        evidence_root = Path(stack.enter_context(
+                            tempfile.TemporaryDirectory(prefix="pycontainer-wheels-")
+                        ))
+                        evidence_options = {
+                            "evidence_dir": evidence_root,
+                            "wheel_evidence": wheel_evidence,
+                        }
+                    try:
+                        self._requirement_files = install_requirements(
+                            requirement_path,
+                            site_packages,
+                            ctx,
+                            os_name,
+                            arch,
+                            version,
+                            base_image_name,
+                            base_config,
+                            variant=variant,
+                            base_image_tag_verified=base_image_tag_verified,
+                            **snapshot_options,
+                            **evidence_options,
+                            **log_options,
+                        )
+                    except PipConfigurationSnapshotError as miss:
+                        if not cache_key:
+                            raise
+                        self._print(f"Dependency layer cache miss: {miss}.")
+                        cache_key = None
+                        self._requirement_files = install_requirements(
+                            ctx / requirements_relative,
+                            site_packages,
+                            ctx,
+                            os_name,
+                            arch,
+                            version,
+                            base_image_name,
+                            base_config,
+                            variant=variant,
+                            base_image_tag_verified=base_image_tag_verified,
+                        )
+                    if cache_key:
+                        self._requirement_files = [ctx / path for path in cache_key.source_files]
+                if wheel_evidence:
+                    self._wheel_evidence[self._evidence_platform] = wheel_evidence
+                elif wheel_evidence is not None:
+                    self._mark_incomplete(
+                        f"dependencies:{self._evidence_platform}",
+                        "installer did not report installed wheel hashes",
+                    )
             else:
                 stage_virtualenv(
                     deps_paths,
@@ -1644,41 +2403,347 @@ class ImageBuilder:
                 return None
 
             self._print(f"Creating dependency layer ({len(files)} staged files)...")
-            tmp=_create_temporary_file(layers_dir,"deps-layer")
-            try:
-                with tarfile.open(tmp, "w") as tar:
-                    for path in files:
-                        relative = path.relative_to(stage_root)
-                        arc = (
-                            f"{self.config.workdir.rstrip('/')}/.python/"
-                            f"{relative.as_posix()}"
+            layer = self._write_dependency_layer(layers_dir, stage_root, files)
+            if cache_key:
+                self._store_dependency_layer(cache_key, layer.digest, Path(layer.tar_path), site_packages)
+            return layer
+
+    def _write_dependency_layer(self, layers_dir, stage_root, files):
+        tmp=_create_temporary_file(layers_dir,"deps-layer")
+        try:
+            with tarfile.open(tmp, "w") as tar:
+                for path in files:
+                    relative = path.relative_to(stage_root)
+                    arc = (
+                        f"{self.config.workdir.rstrip('/')}/.python/"
+                        f"{relative.as_posix()}"
+                    )
+                    if self.config.reproducible:
+                        info = tar.gettarinfo(path, arcname=arc)
+                        info.mtime = 0
+                        info.uid = 0
+                        info.gid = 0
+                        info.uname = "root"
+                        info.gname = "root"
+                        info.mode = (
+                            0o755
+                            if relative.parts[0] == "bin"
+                            or path.stat().st_mode & 0o111
+                            else 0o644
                         )
-                        if self.config.reproducible:
-                            info = tar.gettarinfo(path, arcname=arc)
-                            info.mtime = 0
-                            info.uid = 0
-                            info.gid = 0
-                            info.uname = "root"
-                            info.gname = "root"
-                            info.mode = (
-                                0o755
-                                if relative.parts[0] == "bin"
-                                or path.stat().st_mode & 0o111
-                                else 0o644
-                            )
-                            with path.open("rb") as source:
-                                tar.addfile(info, source)
-                        else:
-                            tar.add(path, arcname=arc)
-                digest, size = _hash_file(tmp)
-                final=layers_dir/digest.split(":",1)[1]
-                _publish_content_addressed(tmp, final, digest, size)
-                self._print(f"✓ Dependency layer created ({digest[:19]}...)")
-                return OCILayer(
-                    "application/vnd.oci.image.layer.v1.tar", digest, size, str(final)
+                        with path.open("rb") as source:
+                            tar.addfile(info, source)
+                    else:
+                        tar.add(path, arcname=arc)
+            digest, size = _hash_file(tmp)
+            final=layers_dir/digest.split(":",1)[1]
+            _publish_content_addressed(tmp, final, digest, size)
+            self._print(f"✓ Dependency layer created ({digest[:19]}...)")
+            return OCILayer(
+                "application/vnd.oci.image.layer.v1.tar", digest, size, str(final)
+            )
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _create_grouped_deps_layers(self, layers_dir, *, base_config, os_name, arch, variant=None):
+        source_kind, source_value = self._grouped_dependency_source()
+        validate_target_platform(os_name, arch, variant)
+        if base_config and (
+            base_config.get("os") != os_name
+            or base_config.get("architecture") != arch
+            or (variant is not None and base_config.get("variant") not in (None, variant))
+        ):
+            raise ValueError(
+                "Pulled base image platform does not match the requested "
+                f"target {os_name}/{arch}" + (f"/{variant}" if variant else "") + "."
+            )
+        ctx = Path(self.config.context_dir)
+        for _, relative in select_context_files(
+            ctx, self.context_include_paths, self.context_excludes,
+        ):
+            if relative.parts and relative.parts[0].casefold() == ".python":
+                raise ValueError(
+                    "Grouped dependencies reserve the .python directory; "
+                    "application files cannot overwrite it."
                 )
-            finally:
-                tmp.unlink(missing_ok=True)
+        base_image_name = getattr(self, "_base_image_name", self.config.base_image)
+        base_image_tag_verified = self._has_verified_base_image_tag()
+        version = target_python_version(
+            base_image_name, base_config,
+            base_image_tag_verified=base_image_tag_verified,
+        )
+        target_wheel_platform(
+            os_name, arch, base_image_name, base_config,
+            base_image_tag_verified=base_image_tag_verified,
+            variant=variant,
+        )
+        selection = self._lock_selection(
+            base_config, os_name, arch, variant=variant,
+            base_image_tag_verified=base_image_tag_verified,
+        )
+        environment = target_environment(
+            os_name, arch, version, target_python_full_version(base_config),
+            variant=variant,
+        )
+        plan = plan_groups(
+            selection, self.config.dependency_layer_strategy,
+            self.config.stable_dependencies, self.config.frequent_dependencies,
+            ctx, self.config.dependency_history_ref, self._requested_platform(),
+            environment=environment, report=self._print,
+        )
+        assignments = dict(plan.assignments)
+        cache_key = None
+        verification_roots = None
+        scoped_keys = {}
+        if self.cache:
+            try:
+                cache_key, verification_roots = self._dependency_cache_key(
+                    source_kind, source_value, base_config, os_name, arch, version,
+                    base_image_name, base_image_tag_verified,
+                    variant=variant, selection_override=selection,
+                )
+                for group in GROUPS:
+                    packages = tuple(
+                        package for package in selection.packages
+                        if assignments[package.name] == group
+                    )
+                    if not packages:
+                        continue
+                    subset = LockSelection(
+                        selection.kind, selection.path, packages, selection.verification_roots
+                    )
+                    scoped, _ = self._dependency_cache_key(
+                        source_kind, source_value, base_config, os_name, arch, version,
+                        base_image_name, base_image_tag_verified,
+                        variant=variant, selection_override=subset,
+                        environment_snapshot=cache_key.environment,
+                    )
+                    scoped_keys[group] = scoped.layer
+            except DependencyCacheMiss as miss:
+                cache_key = None
+                verification_roots = None
+                self._print(f"Dependency group cache miss: {miss}.")
+            else:
+                cached = self._cached_group_bundle(
+                    layers_dir, cache_key, plan, selection, scoped_keys
+                )
+                if cached is not None:
+                    _locked_verification_roots(selection, ctx, environment)
+                    return cached
+                self._print("Dependency group cache miss: no complete verified bundle for these inputs.")
+
+        with tempfile.TemporaryDirectory(prefix="pycontainer-deps-") as stage:
+            stage_root = Path(stage)
+            site_packages = stage_root / "site-packages"
+            self._print(f"Staging {len(selection.packages)} locked packages from {selection.path.as_posix()}...")
+            install_locked_requirements(
+                selection.requirement_sets(), site_packages, ctx,
+                os_name, arch, version, base_image_name, base_config,
+                variant=variant, base_image_tag_verified=base_image_tag_verified,
+                environment_snapshot=cache_key.environment if cache_key else None,
+            )
+            verify_locked_installation(
+                selection, ctx, site_packages, environment,
+                verification_roots=verification_roots,
+            )
+            partition_selection = selection
+            if self.config.strip_type_stubs:
+                partition_staged_files(stage_root, selection, plan, {})
+                removed = strip_type_stubs(site_packages)
+                if removed:
+                    self._print(f"Removed type stub distributions: {', '.join(removed)}")
+                    partition_selection = LockSelection(
+                        selection.kind, selection.path,
+                        tuple(package for package in selection.packages if package.name not in removed),
+                        selection.verification_roots,
+                    )
+            script_owners = {}
+            create_console_entrypoints(site_packages, stage_root / "bin", owners=script_owners)
+            self._staged_packages = staged_packages(site_packages, strict=True)
+            groups = partition_staged_files(stage_root, partition_selection, plan, script_owners)
+            self._dependency_site_packages = any(groups.values())
+            layers, bundle_layers = [], []
+            for group in GROUPS:
+                files = groups[group]
+                if not files:
+                    continue
+                key = None
+                if cache_key:
+                    files_key = self.cache._compute_files_digest(
+                        [(path, path.relative_to(stage_root)) for path in files],
+                        workdir=f"{self.config.workdir.rstrip('/')}/.python",
+                        reproducible=True,
+                    )
+                    key = group_layer_key(scoped_keys[group], plan, group, files_key)
+                    cached = self.cache.get_entry(key)
+                else:
+                    cached = None
+                if cached:
+                    try:
+                        layer = self._publish_cached_layer(layers_dir, *cached, "deps-group-cache")
+                    except (FileNotFoundError, LayerIntegrityError):
+                        self._print(
+                            f"Dependency group cache miss: {group} blob was evicted "
+                            "or changed during reuse."
+                        )
+                        cached = None
+                if cached:
+                    self._print(f"✓ Dependency group cache hit ({group}, {layer.digest[:19]}...)")
+                else:
+                    self._print(f"Creating {group} dependency layer ({len(files)} staged files)...")
+                    layer = self._write_dependency_layer(layers_dir, stage_root, files)
+                    if key:
+                        self.cache.store_entry(
+                            key, layer.digest, Path(layer.tar_path), list(cache_key.source_files)
+                        )
+                layers.append(layer)
+                if key:
+                    bundle_layers.append(
+                        {"group": group, "key": key, "digest": layer.digest, "files": files_key}
+                    )
+            if cache_key and layers:
+                self.cache.store_bytes(
+                    group_bundle_key(cache_key.layer, plan),
+                    encode_group_bundle(cache_key.layer, plan, bundle_layers, self._staged_packages),
+                    list(cache_key.source_files),
+                )
+            return layers
+
+    def _cached_group_bundle(self, layers_dir, cache_key, plan, selection, scoped_keys):
+        content = self.cache.get_bytes(group_bundle_key(cache_key.layer, plan), MAX_INVENTORY_BYTES)
+        if content is None:
+            return None
+        decoded = decode_group_bundle(
+            content, cache_key.layer, plan, selection,
+            scoped_keys=scoped_keys, strip_type_stubs=self.config.strip_type_stubs,
+        )
+        if decoded is None:
+            self._print("Dependency group cache miss: bundle metadata is invalid.")
+            return None
+        records, packages = decoded
+        cached_layers = []
+        for record in records:
+            cached = self.cache.get_entry(record["key"])
+            if not cached or cached[0] != record["digest"]:
+                self._print(f"Dependency group cache miss: {record['group']} blob is missing or invalid.")
+                return None
+            cached_layers.append((record["group"], cached))
+        try:
+            layers = [
+                self._publish_cached_layer(layers_dir, *cached, "deps-group-cache")
+                for _, cached in cached_layers
+            ]
+        except (FileNotFoundError, LayerIntegrityError):
+            self._print("Dependency group cache miss: a blob was evicted or changed during reuse.")
+            return None
+        self._staged_packages = packages
+        self._dependency_site_packages = bool(layers)
+        for (group, _), layer in zip(cached_layers, layers):
+            self._print(f"✓ Dependency group cache hit ({group}, {layer.digest[:19]}...)")
+        return layers
+
+    def _dependency_cache_key(
+        self, source_kind, source_value, base_config, os_name, arch, version,
+        base_image_name, base_image_tag_verified, *, variant=None, selection_override=None,
+        environment_snapshot=None,
+    ):
+        """Return the cache key and the manifest roots it must verify."""
+        ctx = Path(self.config.context_dir)
+        common = dict(
+            source_kind=source_kind,
+            context_dir=ctx,
+            os_name=os_name,
+            arch=arch,
+            python_version=version,
+            python_full_version=target_python_full_version(base_config),
+            base_image=base_image_name,
+            base_config=base_config,
+            base_image_tag_verified=base_image_tag_verified,
+            variant=variant,
+            workdir=self.config.workdir,
+            reproducible=self.config.reproducible,
+            strip_type_stubs=self.config.strip_type_stubs,
+            environment_snapshot=environment_snapshot,
+        )
+        if source_kind == "lock":
+            selection = selection_override or self._lock_selection(
+                base_config, os_name, arch, variant=variant,
+                base_image_tag_verified=base_image_tag_verified,
+            )
+            verification_roots = _locked_verification_roots(
+                selection,
+                ctx,
+                target_environment(
+                    os_name, arch, version, target_python_full_version(base_config),
+                    variant=variant,
+                ),
+            )
+            return dependency_cache_key(
+                requirement_sets=selection.requirement_sets(),
+                lock_name=selection.path.as_posix(),
+                lock_kind=selection.kind,
+                lock_roots=tuple(str(root) for root in verification_roots[0]),
+                lock_verifier=_locked_verification_backend(),
+                lock_extras=selection.root_extras,
+                **common,
+            ), verification_roots
+        if source_kind == "requirements":
+            return dependency_cache_key(requirements=ctx / source_value, **common), None
+        return dependency_cache_key(**common), None
+
+    def _cached_dependency_layer(self, layers_dir, cache_key):
+        cached = self.cache.get_entry(cache_key.layer)
+        if not cached:
+            return None
+        content = self.cache.get_bytes(cache_key.inventory, MAX_INVENTORY_BYTES)
+        packages = decode_inventory(content, cached[0]) if content is not None else None
+        if packages is None:
+            return None
+        layer = self._publish_cached_layer(layers_dir, *cached, "deps-cache")
+        self._staged_packages = packages
+        self._dependency_site_packages = True
+        self._print(f"✓ Dependency layer cache hit ({layer.digest[:19]}...)")
+        return layer
+
+    def _store_dependency_layer(self, cache_key, digest, layer_path, site_packages):
+        try:
+            packages = staged_packages(site_packages, strict=True)
+        except (UnicodeDecodeError, ValueError):
+            self._print("Dependency layer not cached: staged package metadata is not strictly readable.")
+            return
+        # The layer is indexed first; a hit requires the inventory, so interruption here is a miss.
+        stored = [
+            self.cache.store_entry(cache_key.layer, digest, layer_path, list(cache_key.source_files)),
+            self.cache.store_bytes(
+                cache_key.inventory,
+                encode_inventory(digest, packages),
+                list(cache_key.source_files),
+            ),
+        ]
+        self._generated_cache_files.extend(path for path in stored if path is not None)
+
+    def _publish_cached_layer(self, layers_dir, digest, cache_path, label):
+        final=layers_dir/digest.split(":",1)[1]
+        tmp=_create_temporary_file(layers_dir,label)
+        try:
+            with cache_path.open("rb") as source, tmp.open("wb") as target:
+                shutil.copyfileobj(source, target, _HASH_CHUNK_SIZE)
+                target.flush()
+                os.fsync(target.fileno())
+            actual_digest, size = _hash_file(tmp)
+            if actual_digest != digest:
+                raise LayerIntegrityError(
+                    f"Cached layer hashes to {actual_digest}, not {digest}."
+                )
+            _publish_content_addressed(tmp, final, digest, size)
+            return OCILayer(
+                "application/vnd.oci.image.layer.v1.tar",
+                digest,
+                size,
+                str(final),
+            )
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def _create_app_layer(self, layers_dir, include_paths):
         ctx=Path(self.config.context_dir)
@@ -1701,28 +2766,7 @@ class ImageBuilder:
                 namespace=self.config.cache_identity(),
             )
             if cached:
-                digest, cache_path=cached
-                final=layers_dir/digest.split(":",1)[1]
-                tmp=_create_temporary_file(layers_dir,"app-cache")
-                try:
-                    with cache_path.open("rb") as source, tmp.open("wb") as target:
-                        shutil.copyfileobj(source, target, _HASH_CHUNK_SIZE)
-                        target.flush()
-                        os.fsync(target.fileno())
-                    actual_digest, size = _hash_file(tmp)
-                    if actual_digest != digest:
-                        raise LayerIntegrityError(
-                            f"Cached layer hashes to {actual_digest}, not {digest}."
-                        )
-                    _publish_content_addressed(tmp, final, digest, size)
-                    return OCILayer(
-                        "application/vnd.oci.image.layer.v1.tar",
-                        digest,
-                        size,
-                        str(final),
-                    )
-                finally:
-                    tmp.unlink(missing_ok=True)
+                return self._publish_cached_layer(layers_dir, *cached, "app-cache")
 
         tmp=_create_temporary_file(layers_dir,"app-layer")
         files_sorted=ordered_app_files(files, self.config.reproducible)
