@@ -20,6 +20,13 @@ class ContainerBuildCommand(Command):
         option("no-include-deps", None, "Exclude Poetry dependencies", flag=True),
         option("sbom", "s", "Generate SBOM (spdx or cyclonedx)", flag=False, default=None),
         option("dry-run", None, "Show what would be built without building", flag=True),
+        option(
+            "image-user",
+            None,
+            "OCI image User (user, uid, user:group, uid:gid, uid:group or user:gid; empty inherits the base)",
+            flag=False,
+            default=None,
+        ),
     ]
 
     def handle(self) -> int:
@@ -82,6 +89,10 @@ class ContainerBuildCommand(Command):
             no_cache = self.option("no-cache")
         else:
             no_cache = tool_config.get("no_cache", False)
+        if self.io.input.has_parameter_option("--image-user"):
+            user = self.option("image-user")
+        else:
+            user = tool_config.get("user")
         
         # Get environment variables from config
         env = dict(tool_config.get("env", {}))
@@ -118,6 +129,7 @@ class ContainerBuildCommand(Command):
             generate_sbom=sbom or False,
             env=env,
             labels=labels,
+            user=user,
             verbose=verbose,
             dry_run=dry_run,
             use_cache=not no_cache,

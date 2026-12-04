@@ -3,12 +3,33 @@ import re
 import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Union
+from decimal import Decimal
+from typing import Any, Dict, List, Optional, Tuple, Union
+from urllib.parse import unquote, urlsplit
 from .build_args import BuildArgument, EXPANDABLE_FIELDS, expand_field, redact_values, resolve_arguments
 
 from .release_notes import DEFAULT_RELEASE_NOTES_LABEL
 
 SBOM_FORMATS = ("spdx", "cyclonedx")
+DEPENDENCY_LAYER_STRATEGIES = ("single", "explicit", "history")
+SIGNING_PROVIDERS = ("cosign", "notation")
+NOTATION_SIGNATURE_FORMATS = ("jws", "cose")
+MIN_PORT, MAX_PORT = 1, 65535
+
+
+def validate_exposed_ports(ports):
+    """Reject non-integer, out-of-range or duplicate exposed ports."""
+    if not isinstance(ports, list):
+        raise ValueError("exposed_ports must be a list of integers.")
+    seen = set()
+    for port in ports:
+        if type(port) is not int:
+            raise ValueError(f"exposed port {port!r} is not an integer.")
+        if not MIN_PORT <= port <= MAX_PORT:
+            raise ValueError(f"exposed port {port} is outside {MIN_PORT}-{MAX_PORT}.")
+        if port in seen:
+            raise ValueError(f"exposed port {port} is listed more than once.")
+        seen.add(port)
 MULTI_PLATFORM_TARGETS = ("linux/amd64", "linux/arm64", "linux/arm/v7")
 SCAN_SEVERITIES = ("negligible", "low", "medium", "high", "critical")
 MULTI_PLATFORM_SCAN_ERROR = (
@@ -62,6 +83,30 @@ def normalize_platforms(value: str) -> List[str]:
         if platform not in platforms:
             platforms.append(platform)
     return platforms
+
+
+UNSUPPORTED_IMAGE_OS = ("windows",)
+
+
+def validate_image_build_platforms(value) -> None:
+    """Reject image build targets whose OS this builder cannot produce.
+
+    Only build entry points apply this policy; generic platform parsing and
+    offline inspection of existing layouts stay unchanged.
+    """
+    if not isinstance(value, str):
+        return
+    unsupported = [
+        entry.strip()
+        for entry in value.split(",")
+        if entry.strip().split("/", 1)[0].lower() in UNSUPPORTED_IMAGE_OS
+    ]
+    if unsupported:
+        raise ValueError(
+            "Windows image build targets are not supported: "
+            f"{', '.join(unsupported)}. pycontainer-build produces Linux images "
+            "only; choose a linux/<arch> platform."
+        )
 
 
 def validate_insecure_registries(registries: List[str]) -> List[str]:
@@ -129,6 +174,40 @@ def validate_stop_signal(value: str) -> str:
     return value
 
 
+def _identity_defect(component: str, name: str) -> Optional[str]:
+    if not component:
+        return f"{name} is empty"
+    if component != component.strip():
+        return f"{name} has surrounding whitespace"
+    if any(unicodedata.category(ch).startswith("C") for ch in component):
+        return f"{name} contains a control or format character"
+    return None
+
+
+def validate_user(value: object) -> object:
+    """Validate an OCI Linux User value; None or "" inherits the base image's User.
+
+    Diagnostics describe the defect without echoing the value, which may come
+    from build arguments.
+    """
+    if value is None or value == "":
+        return value
+    if not isinstance(value, str):
+        raise ValueError("user must be a string such as app, 1000, app:staff or 1000:1001.")
+    user, colon, group = value.partition(":")
+    defect = _identity_defect(user, "the user component")
+    if defect is None and colon:
+        if ":" in group:
+            defect = "it contains more than one ':'"
+        else:
+            defect = _identity_defect(group, "the group component")
+    if defect is not None:
+        raise ValueError(
+            f"user must be user, uid, user:group, uid:gid, uid:group or user:gid; {defect}."
+        )
+    return value
+
+
 def validate_volume(path: str) -> str:
     """Return path if it is a normalized absolute container path, else raise ValueError."""
     if (
@@ -146,6 +225,21 @@ def validate_volume(path: str) -> str:
             f"characters; got {path!r}."
         )
     return path
+
+
+_EXTRA_NAME = re.compile(r"^([a-z0-9]|[a-z0-9][a-z0-9._-]*[a-z0-9])$", re.IGNORECASE)
+
+
+def validate_root_extra_names(extras) -> List[str]:
+    """Return sorted, deduplicated PEP 685 canonical extra names."""
+    if not isinstance(extras, list):
+        raise ValueError("root_extras must be a list of extra names.")
+    canonical = set()
+    for name in extras:
+        if not isinstance(name, str) or not _EXTRA_NAME.fullmatch(name):
+            raise ValueError(f"root_extras entry {name!r} is not a valid extra name.")
+        canonical.add(re.sub(r"[-_.]+", "-", name).lower())
+    return sorted(canonical)
 
 
 @dataclass
@@ -173,6 +267,11 @@ class BuildConfig:
     requirements_file: Optional[str] = None
     lockfile: Optional[str] = None
     use_lockfile: bool = True
+    dependency_layer_strategy: str = "single"
+    stable_dependencies: List[str] = field(default_factory=list)
+    frequent_dependencies: List[str] = field(default_factory=list)
+    dependency_history_ref: Optional[str] = None
+    root_extras: List[str] = field(default_factory=list)
     strip_type_stubs: bool = False
     verbose: bool = False
     dry_run: bool = False
@@ -184,6 +283,30 @@ class BuildConfig:
     tags: Optional[List[str]] = None
     semver_tags: bool = False
     latest_tag: bool = False
+    tag_from_git: bool = False
+    git_fallback: Optional[str] = None
+    allow_dirty: bool = False
+    _git_tag_snapshot: Optional[Tuple[str, str, str, bool]] = field(
+        init=False, default=None, repr=False, compare=False
+    )
+    sign: bool = False
+    sign_provider: Optional[str] = None
+    sign_key: Optional[str] = None
+    sign_plugin: Optional[str] = None
+    sign_key_id: Optional[str] = None
+    sign_timestamp_url: Optional[str] = None
+    sign_timestamp_root_cert: Optional[str] = None
+    sign_signature_format: Optional[str] = None
+    sign_verify_key: Optional[str] = None
+    sign_certificate_identity: Optional[str] = None
+    sign_certificate_oidc_issuer: Optional[str] = None
+    provenance: bool = False
+    provenance_require_complete: bool = False
+    attest_provenance: bool = False
+    provenance_verify_key: Optional[str] = None
+    provenance_certificate_identity: Optional[str] = None
+    provenance_certificate_oidc_issuer: Optional[str] = None
+    validate: Dict[str, Any] = field(default_factory=dict)
     squash: bool = False
     analyze_layers: bool = False
     manifest_annotations: Optional[Dict[str, str]] = None
@@ -205,12 +328,21 @@ class BuildConfig:
     security: Optional[dict] = None
     stop_signal: Optional[str] = None
     volumes: List[str] = field(default_factory=list)
+    healthcheck: Optional[dict] = None
     release_notes_file: Optional[str] = None
     release_notes_label: str = DEFAULT_RELEASE_NOTES_LABEL
     build_args: Optional[Dict[str, BuildArgument]] = field(default=None, repr=False)
+    base_image_trust: Optional[Dict[str, str]] = None
     _resolved_build_args: Dict[str, str] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
+        from .image_validation import SIZE_THRESHOLDS
+
+        if isinstance(self.validate, dict):
+            self.validate = {
+                name: str(value) if name in SIZE_THRESHOLDS and isinstance(value, Decimal) else value
+                for name, value in self.validate.items()
+            }
         if self.build_args is not None:
             self._resolved_build_args = resolve_arguments(self.build_args)
             for name in EXPANDABLE_FIELDS:
@@ -224,9 +356,15 @@ class BuildConfig:
         from .release_notes import validate_release_notes_settings
         from .system_packages import validate_system_packages
 
+        if self.base_image_trust is not None:
+            from .base_trust import validate_trust_policy
+
+            validate_trust_policy(self.base_image_trust)
         self.validate_metadata()
         validate_release_notes_settings(self.release_notes_file, self.release_notes_label)
         self.system_packages = validate_system_packages(self.system_packages)
+        self.validate_signing()
+        self.validate_provenance()
         if self.scan_threshold not in SCAN_SEVERITIES:
             raise ValueError("scan_threshold must be one of: " + ", ".join(SCAN_SEVERITIES))
         if self.scan_unknown not in ("fail", "ignore"):
@@ -257,6 +395,7 @@ class BuildConfig:
         if not isinstance(self.volumes, list):
             raise ValueError("volumes must be a list of absolute container paths.")
         self.volumes = list(dict.fromkeys(validate_volume(p) for p in self.volumes))
+        self.validate_healthcheck()
         if not isinstance(self.generate_sbom, (bool, str)):
             raise ValueError(
                 "generate_sbom must be a boolean or one of: spdx, cyclonedx"
@@ -265,10 +404,56 @@ class BuildConfig:
             raise ValueError(
                 "generate_sbom must be a boolean or one of: spdx, cyclonedx"
             )
+        if not isinstance(self.tag_from_git, bool) or not isinstance(self.allow_dirty, bool):
+            raise ValueError("tag_from_git and allow_dirty must be booleans.")
+        if self.git_fallback not in (None, "sha"):
+            raise ValueError("git_fallback must be 'sha' when specified.")
+        if not self.tag_from_git and (self.git_fallback is not None or self.allow_dirty):
+            raise ValueError("--git-fallback and --allow-dirty require --tag-from-git.")
+        if self.tag_from_git:
+            from .tags import git_tag_snapshot, replace_primary_tag
+
+            self._git_tag_snapshot = git_tag_snapshot(
+                self.context_dir, self.git_fallback, self.allow_dirty
+            )
+            self.tag = replace_primary_tag(self.tag, self._git_tag_snapshot[2])
         if self.lockfile and self.requirements_file:
             raise ValueError("lockfile and requirements_file are mutually exclusive.")
         if self.lockfile and not self.use_lockfile:
             raise ValueError("lockfile cannot be combined with use_lockfile = false.")
+        if self.dependency_layer_strategy not in DEPENDENCY_LAYER_STRATEGIES:
+            raise ValueError(
+                "dependency_layer_strategy must be one of: "
+                + ", ".join(DEPENDENCY_LAYER_STRATEGIES)
+            )
+        groups = []
+        for field_name in ("stable_dependencies", "frequent_dependencies"):
+            values = getattr(self, field_name)
+            if not isinstance(values, list) or not all(
+                isinstance(value, str)
+                and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", value)
+                for value in values
+            ):
+                raise ValueError(f"{field_name} must be a list of distribution names.")
+            normalized = [re.sub(r"[-_.]+", "-", value).lower() for value in values]
+            if len(normalized) != len(set(normalized)):
+                raise ValueError(f"{field_name} contains duplicate distribution names.")
+            groups.append(set(normalized))
+        if groups[0] & groups[1]:
+            raise ValueError("A distribution cannot be both stable and frequent.")
+        if self.dependency_layer_strategy == "single" and any(groups):
+            raise ValueError("Dependency groups require the explicit or history strategy.")
+        if self.dependency_layer_strategy != "single" and not self.include_deps:
+            raise ValueError("Grouped dependency layers require include_deps = true.")
+        if self.dependency_history_ref is not None and (
+            self.dependency_layer_strategy != "history"
+            or not isinstance(self.dependency_history_ref, str)
+            or not self.dependency_history_ref.strip()
+        ):
+            raise ValueError("dependency_history_ref requires the history strategy and a non-empty ref.")
+        self.root_extras = validate_root_extra_names(self.root_extras)
+        if self.root_extras and not self.include_deps:
+            raise ValueError("root_extras requires include_deps (--include-deps).")
         if self.tags or self.semver_tags or self.latest_tag:
             from .tags import resolve_tags
 
@@ -286,6 +471,7 @@ class BuildConfig:
                     "non-reproducible layers embed host timestamps and ownership."
                 )
         platforms = normalize_platforms(self.platform)
+        self.validate_build_platforms()
         if len(platforms) > 1:
             unsupported = [p for p in platforms if p not in MULTI_PLATFORM_TARGETS]
             if unsupported:
@@ -301,6 +487,138 @@ class BuildConfig:
                 )
             if self.scan:
                 raise ValueError(MULTI_PLATFORM_SCAN_ERROR)
+
+    def validate_signing(self) -> None:
+        if not isinstance(self.sign, bool):
+            raise ValueError("sign must be a boolean.")
+        if self.sign_provider is not None and self.sign_provider not in SIGNING_PROVIDERS:
+            raise ValueError("sign_provider must be cosign or notation.")
+        if not self.sign:
+            return
+        if self.sign_provider is None:
+            raise ValueError("Signing requires an explicit sign_provider.")
+        self._validate_references(
+            "sign_key", "sign_plugin", "sign_key_id",
+            "sign_timestamp_url", "sign_timestamp_root_cert", "sign_signature_format",
+            "sign_verify_key", "sign_certificate_identity", "sign_certificate_oidc_issuer",
+        )
+        if self.sign_provider == "cosign":
+            if any(
+                value is not None
+                for value in (
+                    self.sign_plugin, self.sign_key_id, self.sign_timestamp_url,
+                    self.sign_timestamp_root_cert, self.sign_signature_format,
+                )
+            ):
+                raise ValueError("Cosign does not use Notation plugin, timestamp, or format options.")
+            keyless_trust = (self.sign_certificate_identity, self.sign_certificate_oidc_issuer)
+            if self.sign_key is not None:
+                if self.sign_verify_key is None or any(keyless_trust):
+                    raise ValueError(
+                        "Cosign key signing requires sign_verify_key, the public key used to "
+                        "verify the signature, and no keyless certificate options."
+                    )
+            elif self.sign_verify_key is not None or not all(keyless_trust):
+                raise ValueError(
+                    "Cosign keyless signing requires sign_certificate_identity and "
+                    "sign_certificate_oidc_issuer for verification."
+                )
+        elif any(
+            value is not None
+            for value in (
+                self.sign_verify_key, self.sign_certificate_identity,
+                self.sign_certificate_oidc_issuer,
+            )
+        ):
+            raise ValueError(
+                "Notation verification uses its trust policy; Cosign verification "
+                "options are not supported."
+            )
+        elif (
+            (self.sign_key is None) == (self.sign_plugin is None)
+            or (self.sign_plugin is None) != (self.sign_key_id is None)
+        ):
+            raise ValueError(
+                "Notation requires either a named sign_key or both sign_plugin "
+                "and sign_key_id."
+            )
+        if self.sign_timestamp_url is not None:
+            timestamp_url = urlsplit(self.sign_timestamp_url)
+            if timestamp_url.scheme not in {"http", "https"} or not timestamp_url.hostname:
+                raise ValueError("sign_timestamp_url must be an HTTP(S) URL.")
+        if self.sign_timestamp_root_cert is not None and self.sign_timestamp_url is None:
+            raise ValueError("sign_timestamp_root_cert requires sign_timestamp_url.")
+        if (
+            self.sign_signature_format is not None
+            and self.sign_signature_format not in NOTATION_SIGNATURE_FORMATS
+        ):
+            raise ValueError("sign_signature_format must be jws or cose.")
+
+    def _validate_references(self, *names: str) -> None:
+        for name in names:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if (
+                not isinstance(value, str)
+                or not value
+                or value != value.strip()
+                or any(character in value for character in "\0\r\n")
+                or "PRIVATE KEY" in value.upper()
+            ):
+                raise ValueError(f"{name} must be a non-empty reference, not secret material.")
+            if value.lower().startswith("pkcs11:"):
+                decoded = unquote(value).lower()
+                if "pin-value=" in decoded or "pin-source=" in decoded:
+                    raise ValueError(
+                        f"{name} must not contain a PKCS#11 PIN; use COSIGN_PKCS11_PIN."
+                    )
+            if "://" in value:
+                parsed = urlsplit(value)
+                if parsed.username or parsed.password or parsed.query or parsed.fragment:
+                    raise ValueError(f"{name} must not contain credentials or URL parameters.")
+
+    def validate_provenance(self) -> None:
+        for name in ("provenance", "provenance_require_complete", "attest_provenance"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a boolean.")
+        if self.provenance_require_complete or self.attest_provenance:
+            self.provenance = True
+        verifier_names = (
+            "provenance_verify_key", "provenance_certificate_identity",
+            "provenance_certificate_oidc_issuer",
+        )
+        self._validate_references(*verifier_names)
+        if not self.attest_provenance:
+            if any(getattr(self, name) is not None for name in verifier_names):
+                raise ValueError("Provenance verification options require attest_provenance.")
+            return
+        if not self.sign or self.sign_provider != "cosign":
+            raise ValueError(
+                "attest_provenance requires sign = true with sign_provider = cosign; "
+                "Notation has no in-toto attestation path."
+            )
+        if all(getattr(self, name) is None for name in verifier_names):
+            # Default to the signature trust policy so the same key is not configured twice.
+            self.provenance_verify_key = self.sign_verify_key
+            self.provenance_certificate_identity = self.sign_certificate_identity
+            self.provenance_certificate_oidc_issuer = self.sign_certificate_oidc_issuer
+        identity = self.provenance_certificate_identity
+        issuer = self.provenance_certificate_oidc_issuer
+        if (self.provenance_verify_key is None) == (identity is None and issuer is None) or (
+            (identity is None) != (issuer is None)
+        ):
+            raise ValueError(
+                "attest_provenance requires either provenance_verify_key or both "
+                "provenance_certificate_identity and provenance_certificate_oidc_issuer."
+            )
+
+    def validate_build_platforms(self) -> None:
+        """Revalidate the image build targets, including after direct mutation."""
+        try:
+            validate_image_build_platforms(self.platform)
+        except ValueError as exc:
+            raise ValueError(self.redact(str(exc))) from None
 
     def target_platforms(self) -> List[str]:
         """Return the normalized, de-duplicated target platforms in request order."""
@@ -336,9 +654,53 @@ class BuildConfig:
                 name,
                 protect_reference=name != "labels",
             )
+        validate_user(self.user)
+
+    def validate_healthcheck(self) -> None:
+        """Validate and canonicalize health-check settings, including after mutation."""
+        from .healthcheck import validate_healthcheck
+
+        self.healthcheck = validate_healthcheck(self.healthcheck)
 
     def all_tags(self) -> List[str]:
         """Return every full image reference this build is tagged with."""
         from .tags import resolve_tags
 
         return resolve_tags(self.tag, self.tags, self.semver_tags, self.latest_tag)
+
+    def validate_git_tag(self) -> None:
+        """Check that the Git state used to configure this build has not changed."""
+        if not self.tag_from_git:
+            return
+        from .registry_client import parse_image_reference
+        from .tags import GitTagError, git_tag_snapshot
+
+        snapshot = git_tag_snapshot(self.context_dir, self.git_fallback, self.allow_dirty)
+        if snapshot != self._git_tag_snapshot:
+            raise GitTagError(
+                "Git context, HEAD or exact tag changed after configuration; "
+                "create a fresh build configuration."
+            )
+        if parse_image_reference(self.tag)[2] != snapshot[2]:
+            raise GitTagError("The Git-derived primary image tag changed after configuration.")
+
+    def validate_git_tag_reference(self, *, check_head: bool) -> None:
+        """Check the build's selected Git tag before publishing its image."""
+        if not self.tag_from_git:
+            return
+        from .registry_client import parse_image_reference
+        from .tags import GitTagError, validate_git_tag_reference
+
+        snapshot = self._git_tag_snapshot
+        if snapshot is None or parse_image_reference(self.tag)[2] != snapshot[2]:
+            raise GitTagError("The Git-derived primary image tag changed after configuration.")
+        validate_git_tag_reference(snapshot, check_head=check_head)
+
+    def validate_git_worktree(self, generated_paths) -> None:
+        """Check for source changes while allowing untracked build artifacts."""
+        if not self.tag_from_git:
+            return
+        from pathlib import Path
+        from .tags import _validate_worktree_status
+
+        _validate_worktree_status(Path(self.context_dir), self.allow_dirty, generated_paths)

@@ -33,12 +33,58 @@ This will:
 4. Build your container image
 5. Push to GitHub Container Registry (ghcr.io)
 
-The reusable workflow does not install the unpublished core package from
-PyPI. It uses GitHub's `job.workflow_repository` and `job.workflow_sha` values
+The reusable workflow deliberately keeps its immutable source install rather
+than using PyPI. It uses GitHub's `job.workflow_repository` and `job.workflow_sha` values
 to install from the exact commit serving the workflow. Pin the `uses` reference
 to a commit or release tag when you also need a fixed workflow definition.
 Pinned Node 24 actions require Actions Runner 2.327.1 or later; the workflow's
 `ubuntu-latest` runner satisfies this requirement.
+
+### Package releases
+
+The MIT-licensed core is published on `v*.*.*` tags via PyPI Trusted Publishing,
+starting with `v0.4.0`. The tag must exactly equal `v` plus `[project].version`;
+a mismatch fails before building or publishing. Released installs use
+`pip install pycontainer-build` or `uv tool install pycontainer-build`.
+Plugin publication is separate.
+
+The release workflow runs hermetic tests, builds wheel and sdist once, checks
+their metadata with Twine, and smoke-installs those exact archives in clean
+environments. Only the resulting `dist` artifact is downloaded for the GitHub
+release and PyPI upload; the publishing job never rebuilds distributions.
+Native amd64 and arm64 runtime evidence must pass and be re-verified for the
+current commit, run and attempt before the GitHub release is created.
+
+**Ordering:** GitHub release creation precedes PyPI publication. The final
+`publish-pypi` job depends on tests, distribution smoke checks, the runtime gate
+and the GitHub release, then waits for the protected `pypi` environment approval.
+A GitHub release alone is not proof of PyPI availability: confirm that the
+publishing job succeeded and both files and attestations appear on PyPI.
+This keeps failures in GitHub release creation ahead of immutable PyPI uploads.
+
+The owner must register the PyPI pending trusted publisher with project
+`pycontainer-build`, GitHub owner `spboyer`, repository `pycontainer-build`,
+workflow filename `release.yml`, and environment `pypi` (case-sensitive).
+The GitHub environment requires owner review and permits only `v*.*.*` tags.
+No API token or `PYPI_API_TOKEN` secret is used. Only the publishing job receives
+`id-token: write`; only the GitHub release job receives `contents: write`.
+The pinned publisher action is v1.14.3 (including its certificate-security fix);
+its Linux/composite-action requirements and PEP 740 attestation inputs were
+reviewed against its [release notes](https://github.com/pypa/gh-action-pypi-publish/releases/tag/v1.14.3)
+and action definition. Attestations are explicitly enabled.
+
+**Recovery:** Never move a tag or blindly retry a PyPI upload. There is no
+`skip-existing` bypass: an existing filename fails rather than concealing a
+different artifact. If failure occurred before any PyPI upload, correct external
+publisher/approval settings and re-run **all** jobs, not failed jobs alone, so
+runtime evidence matches the new attempt. Build artifacts replace the earlier
+attempt's artifact. If any upload succeeded or its outcome is uncertain, inspect
+PyPI's file list, SHA-256 digests and attestations against the downloaded `dist`
+artifact first. Do not delete/re-upload files or replay the workflow. Preserve
+the run and artifacts for investigation; an incomplete or incorrect upload
+requires an owner-reviewed new patch version and new tag. If both files and
+attestations are present but the job lost its response, record that verified
+outcome rather than uploading again.
 
 ### Complete Configuration
 
@@ -345,6 +391,6 @@ Optimize your base image:
 
 ## Next Steps
 
-- See [example-build.yml.example](../../.github/workflows/example-build.yml.example) for complete examples
+- See [example-build.yml.example](../.github/workflows/example-build.yml.example) for complete examples
 - Read [Configuration](../README.md#configuration) for all build options
-- Explore [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) for roadmap
+- Explore the [roadmap](https://github.com/spboyer/pycontainer-build/issues/66) for planned work

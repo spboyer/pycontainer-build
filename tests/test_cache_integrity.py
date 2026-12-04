@@ -231,6 +231,36 @@ def test_cache_discards_missing_and_corrupt_blobs(tmp_path, caplog):
     assert cache.get_stats()["entries"] == 0
 
 
+def test_cache_bytes_miss_when_blob_is_evicted_after_lookup(tmp_path, monkeypatch, caplog):
+    cache = LayerCache(tmp_path / "cache")
+    cache.store_bytes("inventory", b"inventory contents", [])
+    original = cache.get_entry
+
+    def evict_after_lookup(key, *, record_source_files=True):
+        cached = original(key, record_source_files=record_source_files)
+        cached[1].unlink()
+        return cached
+
+    monkeypatch.setattr(cache, "get_entry", evict_after_lookup)
+    with caplog.at_level(logging.INFO, logger="pycontainer.cache"):
+        assert cache.get_bytes("inventory", 1024) is None
+    assert "evicted" in caplog.text
+
+
+def test_cache_hit_omits_only_accessed_source_paths(tmp_path):
+    import json
+
+    cache = LayerCache(tmp_path / "cache")
+    cache.store_bytes("accessed", b"shared blob", ["private/used.txt"])
+    cache.store_bytes("untouched", b"shared blob", ["private/other.txt"])
+
+    assert cache.get_bytes("accessed", 1024, record_source_files=False) == b"shared blob"
+    assert cache.get_entry("untouched") is not None
+    entries = json.loads(cache.index_file.read_text(encoding="utf-8"))
+    assert entries["accessed"]["source_files"] == []
+    assert entries["untouched"]["source_files"] == ["private/other.txt"]
+
+
 def test_cache_rejects_malformed_index(tmp_path):
     cache_dir = tmp_path / "cache"
     cache = LayerCache(cache_dir)

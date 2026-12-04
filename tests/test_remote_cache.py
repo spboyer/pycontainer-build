@@ -619,6 +619,99 @@ def test_locked_build_remote_cache_excludes_concurrent_staging(
             assert "app/.python/site-packages/fixture_dep/__init__.py" in archive.getnames()
 
 
+@pytest.mark.parametrize("strategy", ["single", "explicit"])
+@pytest.mark.parametrize(
+    "argument_state", ["none", "present", "cleared", "empty", "restored", "restored-local"]
+)
+def test_remote_app_cache_with_restored_dependency_cache(
+    tmp_path, registry, monkeypatch, indexes, strategy, argument_state
+):
+    from pycontainer import dependency_cache
+    from test_dependency_groups import _fixture
+    from test_dependency_staging import BASE_CONFIG as LOCKED_BASE_CONFIG
+
+    for name in tuple(os.environ):
+        if name.upper().startswith(("PIP_", "PYTHON")) or name.upper() in {
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        }:
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setenv("NETRC", os.devnull)
+    monkeypatch.setattr(dependency_cache, "_system_proxies", lambda: {})
+    monkeypatch.setattr(
+        ImageBuilder, "_pull_base_image",
+        lambda self, layers_dir, os_name, arch: ([], LOCKED_BASE_CONFIG),
+    )
+    _, _, index = _fixture(tmp_path, indexes)
+    options = {
+        "include_deps": True,
+        "include_paths": ["app.py"],
+        "dependency_layer_strategy": strategy,
+    }
+    if argument_state != "none":
+        options["build_args"] = (
+            {"EMPTY": ""} if argument_state == "empty" else {"LOCKFILE": "uv.lock"}
+        )
+    if strategy == "explicit":
+        options.update(
+            stable_dependencies=["stable-dep"],
+            frequent_dependencies=["frequent-dep"],
+        )
+
+    writer_options = dict(options)
+    if argument_state in {"restored", "restored-local"}:
+        writer_options.pop("build_args")
+    elif "build_args" in writer_options:
+        writer_options["build_args"] = dict(writer_options["build_args"])
+    writer = _builder(tmp_path, "combined-writer", cache_to=CACHE_SPEC, **writer_options)
+    if argument_state == "cleared":
+        writer.config.build_args.clear()
+    writer.build()
+    metadata = writer.cache.index_file.read_text(encoding="utf-8")
+    cached = json.loads(metadata)
+    dependencies = {key: entry for key, entry in cached.items() if key.startswith("deps-")}
+    assert dependencies
+    if argument_state in {"none", "restored", "restored-local"}:
+        assert any(entry["source_files"] for entry in dependencies.values())
+    else:
+        assert "uv.lock" not in metadata
+        assert all(not entry["source_files"] for entry in cached.values())
+    restored_dir = tmp_path / "restored-dependency-cache"
+    restored = cache_module.LayerCache(cache_dir=restored_dir)
+    entries = cached if argument_state == "restored-local" else dependencies
+    for key, entry in entries.items():
+        digest, path = writer.cache.get_entry(key)
+        restored.store_entry(key, digest, path, entry["source_files"])
+
+    _forbid_tar_build(monkeypatch)
+    monkeypatch.setattr(
+        builder_module, "install_locked_requirements",
+        lambda *_args, **_kwargs: pytest.fail("restored dependency cache invoked pip"),
+    )
+    index.requests.clear()
+    registry.requests.clear()
+    reader = _builder(
+        tmp_path, "combined-reader", cache_dir=str(restored_dir),
+        cache_from=CACHE_SPEC, **options,
+    )
+    if argument_state == "cleared":
+        reader.config.build_args.clear()
+    reader.build()
+
+    assert not index.requests
+    if argument_state == "restored-local":
+        assert not registry.requests
+    else:
+        assert any(method == "GET" and "/manifests/" in path for _, method, path, _ in registry.requests)
+    assert [layer.digest for layer in reader.layers] == [layer.digest for layer in writer.layers]
+    assert reader._app_layer.digest == writer._app_layer.digest
+    if argument_state != "none":
+        metadata = reader.cache.index_file.read_text(encoding="utf-8")
+        assert "uv.lock" not in metadata
+        assert all(not entry["source_files"] for entry in json.loads(metadata).values())
+
+
 def test_cache_key_distinguishes_hardlinks(tmp_path, registry):
     writer = _builder(tmp_path, "writer", cache_to=CACHE_SPEC)
     writer.context_include_paths.append("copy.py")
