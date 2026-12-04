@@ -212,6 +212,8 @@ class RegistryLayerCache:
 
     Credentials are resolved for the cache registry itself; credentials passed
     for image push are never used.
+    A dynamic redactor can supply a predicate to suppress exception chains only
+    while values require redaction; otherwise a supplied redactor suppresses them.
     """
 
     def __init__(
@@ -221,12 +223,14 @@ class RegistryLayerCache:
         *,
         client_factory: Optional[Callable[[str, str, RegistryAuth], RegistryClient]] = None,
         log_redact: Optional[Callable[[str], str]] = None,
+        redact_exception_context: Optional[Callable[[], bool]] = None,
     ):
         self.ref = ref
         self._client = client
         self._client_factory = client_factory
         self._log_redact = log_redact
         self._redact = log_redact if log_redact is not None else str
+        self._redact_exception_context = redact_exception_context
 
     @property
     def client(self) -> RegistryClient:
@@ -332,7 +336,12 @@ class RegistryLayerCache:
             message = self._redact(
                 f"Failed to export remote cache record {tag} to {self.ref}: {error}"
             )
-            if self._log_redact is None:
+            redact_context = (
+                self._redact_exception_context()
+                if self._redact_exception_context is not None
+                else self._log_redact is not None
+            )
+            if not redact_context:
                 raise RemoteCacheError(message) from error
         else:
             logger.info("%s", self._redact(f"Exported remote cache record {tag} to {self.ref}"))

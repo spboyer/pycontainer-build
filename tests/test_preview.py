@@ -223,6 +223,14 @@ def test_short_build_arguments_do_not_corrupt_report_enums(tmp_path, secret):
     assert all(item["status"] == "identical" for item in result["settings"])
 
 
+def test_framework_runtime_settings_match_the_built_image(tmp_path):
+    context(tmp_path / "ctx", {"requirements.txt": "jupyterlab\n", "analysis.ipynb": "{}"})
+    cfg = config(tmp_path, include_deps=False)
+    result = preview_image(cfg, build(cfg))
+    assert "--allow-root" in setting(result, "Entrypoint")["after"]
+    assert all(item["status"] == "identical" for item in result["settings"])
+
+
 def test_workdir_change_reports_moved_files(built, tmp_path):
     cfg, baseline = built
     result = preview_image(config(tmp_path, workdir="/srv"), baseline)

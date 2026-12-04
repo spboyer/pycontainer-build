@@ -305,21 +305,23 @@ def _env(items) -> Dict[str, str]:
     return {item.split("=", 1)[0]: item.split("=", 1)[1] for item in items or [] if isinstance(item, str) and "=" in item}
 
 
-def _planned_settings(cfg: BuildConfig, base_config: Optional[Dict], generated_labels: Dict) -> Tuple[Dict, set]:
+def _planned_settings(builder: ImageBuilder, base_config: Optional[Dict]) -> Tuple[Dict, set]:
     """Return the predicted config fields and the names whose planned value cannot be established."""
+    cfg = builder.config
     if cfg.entrypoint is not None:
         entry = cfg.entrypoint
     elif cfg.cmd is not None:
         entry = None
     else:
         entry = detect_entrypoint(cfg.context_dir)
+    entry, exposed_ports, image_env, _ = builder._runtime_command_settings(entry, base_config)
     os_name, arch = parse_platform(cfg.platform)
     unknown = {f"Env.{name}" for name in DEPENDENCY_ENV} if cfg.include_deps else set()
     predicted = build_config_json(
-        arch, os_name, dict(cfg.env), cfg.workdir, entry, cfg.exposed_ports,
+        arch, os_name, image_env, cfg.workdir, entry, exposed_ports,
         labels=cfg.labels, user=cfg.user, cmd=cfg.cmd, base_config=base_config,
         layer_diff_ids=[], stop_signal=cfg.stop_signal, volumes=cfg.volumes,
-        generated_labels=generated_labels, healthcheck=cfg.healthcheck,
+        generated_labels=builder.release_notes_labels, healthcheck=cfg.healthcheck,
     )["config"]
     if base_config is not None:
         return predicted, unknown
@@ -332,7 +334,7 @@ def _planned_settings(cfg: BuildConfig, base_config: Optional[Dict], generated_l
         unknown.add("Cmd")
     if not cfg.user:
         unknown.add("User")
-    if not cfg.exposed_ports:
+    if not exposed_ports:
         unknown.add("ExposedPorts")
     if not cfg.stop_signal:
         unknown.add("StopSignal")
@@ -480,7 +482,7 @@ def preview_image(cfg: BuildConfig, baseline: str) -> Dict:
     else:
         deps = {"status": UNKNOWN, "reason": "The baseline's dependency layer could not be identified."}
 
-    predicted, unknown = _planned_settings(plan, base_config, builder.release_notes_labels)
+    predicted, unknown = _planned_settings(builder, base_config)
     provenance_reason = (
         "The dependency and application layers may be squashed together."
         if squashed else PROVENANCE_NOTES[provenance]

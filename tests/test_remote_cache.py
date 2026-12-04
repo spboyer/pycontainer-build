@@ -6,12 +6,14 @@ import json
 import logging
 import os
 import subprocess
+import sys
 import tarfile
 import threading
 import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import asdict, replace
 from email.message import Message
 from pathlib import Path
 
@@ -21,6 +23,7 @@ from pycontainer import remote_cache
 from pycontainer import auth as auth_module
 from pycontainer import builder as builder_module
 from pycontainer import cache as cache_module
+from pycontainer import cli as cli_module
 from pycontainer.auth import (
     AzureCLIAuthProvider,
     ChainAuthProvider,
@@ -487,6 +490,51 @@ def test_remote_cache_redacts_retained_build_argument_diagnostics(
         assert error.value.__context__ is None
 
 
+@pytest.mark.parametrize("operation", ["import", "export"])
+@pytest.mark.parametrize("arguments", [None, {"EMPTY": ""}])
+@pytest.mark.parametrize("client_ready", [False, True])
+def test_remote_cache_redacts_arguments_added_after_construction(
+    tmp_path, registry, monkeypatch, caplog, operation, arguments, client_ready
+):
+    value = "late-cache-redaction-205"
+    config = BuildConfig(
+        context_dir=str(tmp_path), output_dir=str(tmp_path / "out"),
+        cache_dir=str(tmp_path / "cache"), cache_from=CACHE_SPEC,
+        cache_to=CACHE_SPEC, build_args=None if arguments is None else dict(arguments),
+    )
+    builder = ImageBuilder(config)
+    cache = builder.remote_cache_from if operation == "import" else builder.remote_cache_to
+    if client_ready:
+        cache.client
+    if builder.config.build_args is None:
+        builder.config.build_args = {}
+    builder.config.build_args["VALUE"] = value
+
+    def fail_lookup(*args, **kwargs):
+        raise RegistryRequestError(f"synthetic lookup failure: {value}")
+
+    monkeypatch.setattr(RegistryClient, "pull_manifest", fail_lookup)
+    with caplog.at_level(logging.WARNING):
+        if operation == "import":
+            assert cache.fetch("a" * 64, tmp_path / "layers") is None
+        else:
+            data = b"synthetic layer"
+            layer = tmp_path / "layer.tar"
+            layer.write_bytes(data)
+            with pytest.raises(RemoteCacheError) as error:
+                cache.store("a" * 64, _digest(data), layer, len(data))
+
+    builder.config.build_args.clear()
+    assert builder.config.redact(value) == "<redacted>"
+    assert value not in caplog.text
+    if operation == "import":
+        assert "<redacted>" in caplog.text
+    else:
+        assert "<redacted>" in str(error.value)
+        assert value not in "".join(traceback.format_exception(error.value))
+        assert error.value.__context__ is None
+
+
 @pytest.mark.parametrize("arguments", [None, {"EMPTY": ""}])
 def test_remote_cache_preserves_failure_cause_without_redactable_values(
     tmp_path, registry, monkeypatch, arguments
@@ -509,6 +557,41 @@ def test_remote_cache_preserves_failure_cause_without_redactable_values(
     assert isinstance(error.value.__cause__, RegistryRequestError)
 
 
+@pytest.mark.parametrize("redact", [False, True])
+def test_cli_remote_cache_error_suppresses_sensitive_context_only(
+    tmp_path, monkeypatch, capsys, redact
+):
+    value = "synthetic-cache-error-205"
+    config = BuildConfig(
+        context_dir=str(tmp_path), use_cache=False,
+        build_args={"VALUE": value} if redact else None,
+    )
+
+    class FailedBuilder:
+        def __init__(self, _config):
+            pass
+
+        def build(self):
+            try:
+                raise OSError(value)
+            except OSError as error:
+                raise RemoteCacheError(f"cache failed: {value}") from error
+
+    monkeypatch.setattr(cli_module, "resolve_build_config", lambda *args: (config, None))
+    monkeypatch.setattr(cli_module, "ImageBuilder", FailedBuilder)
+    monkeypatch.setattr(sys, "argv", ["pycontainer", "build", "--context", str(tmp_path)])
+    with pytest.raises(SystemExit) as error:
+        cli_module.main()
+    assert error.value.code == 1
+    stderr = capsys.readouterr().err
+    traceback_text = "".join(traceback.format_exception(error.value))
+    if redact:
+        assert value not in stderr + traceback_text
+        assert "<redacted>" in stderr
+    else:
+        assert value in stderr and value in traceback_text
+
+
 def test_remote_cache_success_redacts_build_arguments(tmp_path, registry, monkeypatch, caplog):
     with caplog.at_level(logging.INFO):
         writer = _builder(
@@ -527,8 +610,9 @@ def test_remote_cache_success_redacts_build_arguments(tmp_path, registry, monkey
     assert CACHE_HOST not in caplog.text
 
 
+@pytest.mark.parametrize("late_argument", [False, True])
 def test_remote_cache_azure_auth_redacts_build_arguments(
-    tmp_path, registry, monkeypatch, caplog
+    tmp_path, registry, monkeypatch, caplog, late_argument
 ):
     host = "private.azurecr.io"
     monkeypatch.setattr(remote_cache, "get_registry_auth", auth_module.get_registry_auth)
@@ -540,9 +624,11 @@ def test_remote_cache_azure_auth_redacts_build_arguments(
         lambda command, **kwargs: subprocess.CompletedProcess(command, 1, stdout=""),
     )
     builder = _builder(
-        tmp_path, "redaction", build_args={"REGISTRY": host},
+        tmp_path, "redaction", build_args={"EMPTY": ""} if late_argument else {"REGISTRY": host},
         cache_from=f"type=registry,ref={host}/{CACHE_REPO}",
     )
+    if late_argument:
+        builder.config.build_args["REGISTRY"] = host
     with caplog.at_level(logging.WARNING):
         _app_layer(builder, tmp_path, "redaction")
 
@@ -649,7 +735,10 @@ def test_locked_build_remote_cache_excludes_concurrent_staging(
 
 @pytest.mark.parametrize("strategy", ["single", "explicit"])
 @pytest.mark.parametrize(
-    "argument_state", ["none", "present", "cleared", "empty", "restored", "restored-local"]
+    "argument_state", [
+        "none", "present", "cleared", "empty", "restored", "restored-local",
+        "restored-copy", "restored-json", "restored-local-copy", "restored-local-json",
+    ]
 )
 def test_remote_app_cache_with_restored_dependency_cache(
     tmp_path, registry, monkeypatch, indexes, strategy, argument_state
@@ -688,7 +777,7 @@ def test_remote_app_cache_with_restored_dependency_cache(
         )
 
     writer_options = dict(options)
-    if argument_state in {"restored", "restored-local"}:
+    if argument_state.startswith("restored"):
         writer_options.pop("build_args")
     elif "build_args" in writer_options:
         writer_options["build_args"] = dict(writer_options["build_args"])
@@ -700,14 +789,14 @@ def test_remote_app_cache_with_restored_dependency_cache(
     cached = json.loads(metadata)
     dependencies = {key: entry for key, entry in cached.items() if key.startswith("deps-")}
     assert dependencies
-    if argument_state in {"none", "restored", "restored-local"}:
+    if argument_state == "none" or argument_state.startswith("restored"):
         assert any(entry["source_files"] for entry in dependencies.values())
     else:
         assert "uv.lock" not in metadata
         assert all(not entry["source_files"] for entry in cached.values())
     restored_dir = tmp_path / "restored-dependency-cache"
     restored = cache_module.LayerCache(cache_dir=restored_dir)
-    entries = cached if argument_state == "restored-local" else dependencies
+    entries = cached if argument_state.startswith("restored-local") else dependencies
     for key, entry in entries.items():
         digest, path = writer.cache.get_entry(key)
         restored.store_entry(key, digest, path, entry["source_files"])
@@ -725,10 +814,22 @@ def test_remote_app_cache_with_restored_dependency_cache(
     )
     if argument_state == "cleared":
         reader.config.build_args.clear()
+    if argument_state.endswith(("-copy", "-json")):
+        for value in ("first-observed-value", "second-observed-value"):
+            reader.config.build_args["EXTRA"] = value
+            assert reader.config.redact(value) == "<redacted>"
+        reader.config.build_args.clear()
+        if argument_state.endswith("-copy"):
+            restored_config = replace(reader.config, build_args=None)
+        else:
+            restored_config = BuildConfig(**json.loads(json.dumps(asdict(reader.config))))
+        for value in ("uv.lock", "first-observed-value", "second-observed-value"):
+            assert restored_config.redact(value) == "<redacted>"
+        reader = ImageBuilder(restored_config)
     reader.build()
 
     assert not index.requests
-    if argument_state == "restored-local":
+    if argument_state.startswith("restored-local"):
         assert not registry.requests
     else:
         assert any(method == "GET" and "/manifests/" in path for _, method, path, _ in registry.requests)
