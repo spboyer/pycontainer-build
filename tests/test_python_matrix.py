@@ -2,6 +2,7 @@
 import base64
 import json
 import hashlib
+import logging
 import tarfile
 import subprocess
 import traceback
@@ -964,6 +965,62 @@ def test_target_wheel_staging_uses_each_minor_and_architecture(tmp_path, monkeyp
     build.build()
     assert targets == [("3.11", "linux", "amd64"), ("3.11", "linux", "arm64"),
                        ("3.12", "linux", "amd64"), ("3.12", "linux", "arm64")]
+
+
+@pytest.mark.parametrize("clear_arguments", [False, True])
+def test_matrix_redacts_stub_warnings_for_every_version(
+    tmp_path, monkeypatch, caplog, clear_arguments,
+):
+    from test_type_stub_stripping import _site_packages
+
+    build, _, _ = matrix(
+        tmp_path, monkeypatch, include_deps=True, strip_type_stubs=True,
+        build_args={"STUB": "Django_Stubs"},
+    )
+    (Path(build.config.context_dir) / "requirements.txt").write_text("synthetic==1\n")
+    if clear_arguments:
+        build.config.build_args = None
+
+    def install(requirements, site, *_args, **_kwargs):
+        _site_packages(site)
+        return [requirements]
+
+    monkeypatch.setattr(builder_module, "install_requirements", install)
+    builder = ImageBuilder(build.config)
+    with caplog.at_level(logging.WARNING):
+        builder.build()
+
+    assert set(builder._python_matrix.children) == {"3.11", "3.12"}
+    assert caplog.text.count("Keeping <redacted>-1.0.dist-info") == 2
+    assert "Django_Stubs" not in caplog.text
+
+
+@pytest.mark.parametrize("clear_arguments", [False, True])
+def test_matrix_redacts_stub_failures_before_publication(tmp_path, monkeypatch, clear_arguments):
+    from test_type_stub_stripping import _site_packages
+
+    build, _, _ = matrix(
+        tmp_path, monkeypatch, include_deps=True, strip_type_stubs=True,
+        build_args={"STUB": "types_requests"},
+    )
+    (Path(build.config.context_dir) / "requirements.txt").write_text("synthetic==1\n")
+    if clear_arguments:
+        build.config.build_args = None
+
+    def install(requirements, site, *_args, **_kwargs):
+        _site_packages(site)
+        (site / "types_requests-1.0.dist-info" / "RECORD").unlink()
+        return [requirements]
+
+    monkeypatch.setattr(builder_module, "install_requirements", install)
+    builder = ImageBuilder(build.config)
+    with pytest.raises(ValueError, match="without a RECORD: <redacted>") as caught:
+        builder.build()
+
+    assert "types_requests" not in "".join(traceback.format_exception(caught.value))
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+    with pytest.raises(RuntimeError, match="successfully build and validate every"):
+        builder.push(show_progress=False)
 
 
 def _write_matrix_lock_project(context, registry, *, include_stubs=False):
