@@ -13,6 +13,7 @@
 
 - `website/` (Astro site), including the `website/site.config.mjs` publish allowlist
 - Documentation information architecture, terminology, and the documentation-impact assessment
+- `docs/features.md`: the feature map in user vocabulary, each feature linked to its guide and test
 - Normal documentation review gate
 
 ## Current Codebase
@@ -23,6 +24,7 @@ Start with `website/README.md`, `website/site.config.mjs`, and `website/scripts/
 
 - Publish docs through the `site.config.mjs` allowlist; never edit generated website docs pages
 - Assess documentation impact for CLI, config, and output changes using `.squad/routing.md`
+- Add or update a `docs/features.md` row when a user-visible feature ships or changes; `tests/test_feature_map.py` checks every link resolves
 - Keep the docs gate to one reviewer unless a specific orthogonal gate is justified
 - Follow `.squad/governance.md`; one accountable owner and one selected review gate
 
