@@ -8,7 +8,7 @@ pipelines on that protected branch or protected tags, not merge requests.
 Use a Linux runner supporting the `python:3.11` image.
 
 The builder installs from immutable merged commit
-`7bdec100c773d9a51e5aae63eb0d4456894ae43f`, not the unpublished PyPI package.
+`7bdec100c773d9a51e5aae63eb0d4456894ae43f`, not a PyPI release.
 Python 3.11, pip and Git are required; the Python image provides them.
 Review and update this pin when adopting a newer builder release.
 

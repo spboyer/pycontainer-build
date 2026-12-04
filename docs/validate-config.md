@@ -27,7 +27,9 @@ pycontainer validate config -c PATH [OVERRIDES]
 
 The shared build options also include `--build-arg`, dependency lockfile and
 type-stub options, registry transport settings, metadata and release-note
-options, scanner configuration, `--stop-signal` and `--volume`. These settings
+options, scanner configuration, `--stop-signal`, `--volume` and
+`--image-user`. Invalid `--image-user` values are attributed to the CLI option
+without echoing the value. These settings
 are resolved offline; scanners are not executed, release-note contents are not
 embedded, and no dependency or base-image content is loaded. History recording
 flags are operational and are rejected.

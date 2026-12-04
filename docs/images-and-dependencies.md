@@ -38,6 +38,9 @@ Explicit lockfile and requirements-file options are mutually exclusive.
 Poetry, Pipenv, PDM and uv locks are read without running their respective tools.
 Stale locks, unverifiable package sources or incompatible target selections fail
 closed. PDM static-URL locks and package/file URL rows are not supported.
+With a `uv.lock`, `--extra NAME` (repeatable, or `[build] root-extras`) also
+stages selected project extras for each target; other sources reject extras.
+See [uv root extras](../README.md#uv-root-extras).
 
 Requirements and lockfile installs stage wheels only. A compatible wheel must
 exist for the target Python version, architecture and libc. Source distributions

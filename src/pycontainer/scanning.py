@@ -18,7 +18,7 @@ from .config import SCAN_SEVERITIES
 from .fs_utils import output_directory_lock
 
 
-GRYPE_VERSION = "0.119.0"
+GRYPE_VERSION = "0.122.1"
 SCAN_TIMEOUT_SECONDS = 300
 MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 MAX_METADATA_BYTES = 4 * 1024 * 1024
@@ -99,12 +99,15 @@ def selected_image_snapshot(output, digest, platform):
             raise ScanError("identity", "missing index manifests")
         selected = [item for item in manifests if isinstance(item, dict) and item.get("digest") == digest]
         if not selected:
-            raise ScanError("identity", "selected manifest is missing or ambiguous")
-        descriptor = _descriptor(selected[0])
-        for item in selected[1:]:
-            item = _descriptor(item)
-            if any(item.get(key) != descriptor.get(key) for key in ("size", "mediaType", "platform")):
-                raise ScanError("identity", "selected manifest is missing or ambiguous")
+            raise ScanError("identity", "selected manifest is missing")
+        descriptors = [_descriptor(item) for item in selected]
+        descriptor = descriptors[0]
+        identity = {key: value for key, value in descriptor.items() if key != "annotations"}
+        if any(
+            {key: value for key, value in item.items() if key != "annotations"} != identity
+            for item in descriptors[1:]
+        ):
+            raise ScanError("identity", "selected manifest is ambiguous")
         if descriptor["mediaType"] != "application/vnd.oci.image.manifest.v1+json":
             raise ScanError("unsupported", "only OCI image manifests are supported")
         manifest = verify_snapshot(output, descriptor)
@@ -231,7 +234,7 @@ def _database(status, db_dir, max_age):
 
 
 def _layers_match(reported, layers, diff_ids):
-    """Grype 0.119.0 reports uncompressed diffIDs with cataloged sizes, not blob descriptors."""
+    """Grype 0.122.1 reports uncompressed diffIDs with cataloged sizes, not blob descriptors."""
     if not (isinstance(reported, list) and isinstance(diff_ids, list)
             and len(reported) == len(layers) == len(diff_ids)):
         return False
@@ -407,7 +410,7 @@ def scan_image(root, descriptor, config, *, report=None):
     scanner_config = {
         "check-for-app-update": False, "only-fixed": False, "only-notfixed": False,
         "ignore": [], "exclude": [], "vex-documents": [], "vex-add": [],
-        # Otherwise Grype 0.119.0 injects default kernel-header ignore rules.
+        # Otherwise Grype 0.122.1 injects default kernel-header ignore rules.
         "match-upstream-kernel-headers": True,
         "search": {"scope": "squashed"},
         "external-sources": {"enable": False},
@@ -428,14 +431,8 @@ def scan_image(root, descriptor, config, *, report=None):
                 or version.get("supportedDbSchema") != 6
                 or not isinstance(version.get("platform"), str)):
             raise ScanError("scanner", "incomplete scanner version metadata")
-        if version["platform"].startswith("windows/"):
-            raise ScanError(
-                "unsupported",
-                "Grype 0.119.0 native Windows oci-dir layer caching uses invalid "
-                "sha256: filenames; run the builder and scanner together on Linux/WSL "
-                "or another independently validated host",
-            )
-        if version["platform"] not in ("linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64"):
+        if version["platform"] not in (
+                "linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64", "windows/amd64"):
             raise ScanError("unsupported", f"unsupported scanner host: {version['platform']}")
         try:
             with _database_lock(db_dir):

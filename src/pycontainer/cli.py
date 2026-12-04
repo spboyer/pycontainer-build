@@ -1,16 +1,22 @@
 import argparse, json, os, logging, sys
 from contextlib import ExitStack
 from pathlib import Path
-from .config import SBOM_FORMATS, SCAN_SEVERITIES
-from .config_loader import _declared_default_values, _validate_config, load_explicit_file_config
+from .config import DEPENDENCY_LAYER_STRATEGIES, SBOM_FORMATS, SCAN_SEVERITIES, SIGNING_PROVIDERS, NOTATION_SIGNATURE_FORMATS
+from .config_loader import (
+    _declared_default_values, _merge_validate_overrides, _validate_config, load_explicit_file_config,
+)
 from .builder import ImageBuilder
 from .config_loader import load_config_file, merge_configs
 from .history import BuildHistory, HistoryStorageError
-from .build_args import redact_values, resolve_arguments
+from .build_args import ARGUMENT_NAME, redact_values, resolve_arguments
 from .effective_config import ConfigValidationError, NOT_PERFORMED, resolve_build_config
 from .fs_utils import output_directory_lock
-from .image_validation import finding_exit_code, validate_ignores, validate_image
+from .image_validation import (
+    MIB, SIZE_THRESHOLDS, finding_exit_code, parse_size_threshold, validate_ignores, validate_image,
+)
+from .tags import GitTagError
 from .release_notes import DEFAULT_RELEASE_NOTES_LABEL, ReleaseNotesError
+from .scanning import GRYPE_VERSION
 from .devloop import (
     DevLoopError,
     TILT_PLACEHOLDER_TAG,
@@ -37,16 +43,61 @@ def _metadata_argument(value: str) -> tuple[str, str]:
         raise argparse.ArgumentTypeError("expected KEY=VALUE with a non-empty key")
     return key, item
 
-def _image_validation(output, tag, platform, ignores, format_, fail_on, expected_digest=None,
-                      redact=str, base_exposed_ports=None):
+def _add_size_threshold_arguments(parser, suffix=""):
+    for name in SIZE_THRESHOLDS:
+        subject = "total stored image" if name == "max_image_size_mb" else "largest stored layer"
+        parser.add_argument(
+            "--" + name.replace("_", "-"), metavar="MIB",
+            help=f"Warn when the {subject} size exceeds MIB mebibytes{suffix}",
+        )
+
+def _size_thresholds(parser, args):
+    """Parse explicitly supplied CLI thresholds."""
+    thresholds = {}
+    for name in SIZE_THRESHOLDS:
+        value = getattr(args, name, None)
+        if value is not None:
+            try:
+                thresholds[name] = parse_size_threshold(value, "--" + name.replace("_", "-"))
+            except ValueError as exc:
+                parser.error(str(exc))
+    return thresholds
+
+def _mib(size):
+    return f"{size} bytes ({size / MIB:.2f} MiB)"
+
+def _terminal_text(value):
+    """Escape untrusted text containing control or other non-printable characters."""
+    return value if value.isprintable() else json.dumps(value, ensure_ascii=True)[1:-1]
+
+def _print_size(size):
+    largest = size["largest_layer"]
+    layers = "no layers" if largest is None else (
+        f"largest layer {_mib(largest['bytes'])}, {_terminal_text(largest['media_type'])}"
+    )
+    print(f"Stored image size: {_mib(size['image_bytes'])} "
+          f"(config and {len(size['layers'])} layer descriptor(s); {layers}).")
+    contributions = size["contributions"]
+    if contributions["status"] == "determined":
+        print(f"Contributions: base {_mib(contributions['base_bytes'])}; application/dependency "
+              f"{_mib(contributions['application_bytes'])}; config {_mib(size['config_bytes'])}.")
+    else:
+        print("Contributions: base versus application/dependency unknown (the layout does not "
+              f"record layer origin); config {_mib(size['config_bytes'])}.")
+    print(f"Note: {size['note']}")
+
+def _image_validation(
+    output, tag, platform, ignores, format_, fail_on, expected_digest=None,
+    thresholds=None, base_layer_count=None, redact=str, base_exposed_ports=None,
+):
     try:
-        report=validate_image(output, tag=tag, platform=platform, ignores=ignores,
-                              base_exposed_ports=base_exposed_ports, redact=redact)
+        report=validate_image(
+            output, tag=tag, platform=platform, ignores=ignores, thresholds=thresholds,
+            expected_digest=expected_digest, base_layer_count=base_layer_count,
+            base_exposed_ports=base_exposed_ports, redact=redact,
+        )
     except (OSError, ValueError) as exc:
         print(f"error: {redact(str(exc))}", file=sys.stderr)
-        return 2
-    if expected_digest is not None and report["image"]["digest"] != expected_digest:
-        print("error: the built image no longer matches the selected layout manifest.", file=sys.stderr)
         return 2
     if format_ == "json":
         print(json.dumps(report, sort_keys=True))
@@ -56,6 +107,7 @@ def _image_validation(output, tag, platform, ignores, format_, fail_on, expected
             print(f"  remediation: {finding['remediation']}")
         if not report["findings"]:
             print("No image validation findings.")
+        _print_size(report["size"])
         print("Base image provenance: unknown (PCB002 is deferred).")
     return finding_exit_code(report, fail_on)
 
@@ -69,13 +121,19 @@ def _validate_image_command(parser, args):
         if getattr(args, option) == "":
             parser.error(f"--{option} must not be empty.")
     ignores=list(args.ignore or [])
+    file_validate=_size_thresholds(parser, args)
     redact=str
     if args.config is not None:
         try:
-            table, config=load_explicit_file_config(Path(args.config))
+            table, config=load_explicit_file_config(
+                Path(args.config), threshold_overrides=file_validate
+            )
             redact=_declared_argument_redactor(config.get("build_args"))
+            if file_validate:
+                _merge_validate_overrides(config, file_validate)
             _validate_config(config, table)
-            ignores=[*config.get("validate", {}).get("ignore", []), *ignores]
+            file_validate=config.get("validate", {})
+            ignores=[*file_validate.get("ignore", []), *ignores]
         except (OSError, ValueError) as exc:
             print(f"error: {redact(str(exc))}", file=sys.stderr)
             raise SystemExit(2)
@@ -83,7 +141,11 @@ def _validate_image_command(parser, args):
         validate_ignores(ignores)
     except ValueError as exc:
         parser.error(redact(str(exc)))
-    code=_image_validation(Path(args.output), args.tag, args.platform, ignores, args.format, args.fail_on, redact=redact)
+    thresholds={name: file_validate.get(name) for name in SIZE_THRESHOLDS}
+    code=_image_validation(
+        Path(args.output), args.tag, args.platform, ignores, args.format, args.fail_on,
+        thresholds=thresholds, redact=redact,
+    )
     if code:
         raise SystemExit(code)
 
@@ -142,14 +204,34 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
         b.add_argument("--tag",action="append",help="Image tag (repeatable; the first is the primary tag)")
         b.add_argument("--semver-tags",action="store_true",default=None,help="Also tag the minor and major versions (v1.2.3 -> v1.2, v1)")
         b.add_argument("--latest",dest="latest_tag",action="store_true",default=None,help="Also tag the image as latest")
+        b.add_argument("--tag-from-git",action="store_true",default=None,help="Use the exact Git tag on HEAD as the primary image tag")
+        b.add_argument("--git-fallback",choices=("sha",),help="Use sha-<12 chars> if HEAD has no exact Git tag")
+        b.add_argument("--allow-dirty",action="store_true",default=None,help="Allow Git-derived tags with a dirty worktree")
     b.add_argument("--base-image",help="Base image to layer on: a registry reference, oci:<path>[:<ref>|@sha256:<digest>], or docker-archive:<path>[:<repo-tag>] (auto-detected from requires-python if not specified)")
     if context:
         b.add_argument("--context",dest="context_dir")
     if push:
         b.add_argument("--push",action="store_true",help="Push image to registry after build")
         b.add_argument("--registry",help="Override registry from tag (e.g., ghcr.io/user/repo:v1)")
+        b.add_argument("--sign",action=argparse.BooleanOptionalAction,default=None,help="Sign the registry-published image before moving tags (requires --push)")
+        b.add_argument("--sign-provider",choices=SIGNING_PROVIDERS,help="Signing provider: cosign or notation")
+        b.add_argument("--sign-key",help="Cosign key reference or configured Notation key name")
+        b.add_argument("--sign-plugin",help="Notation signing plugin name")
+        b.add_argument("--sign-key-id",help="Notation plugin key identifier")
+        b.add_argument("--sign-timestamp-url",help="Notation timestamp authority URL (without credentials)")
+        b.add_argument("--sign-timestamp-root-cert",help="Notation timestamp authority root certificate path")
+        b.add_argument("--sign-signature-format",choices=NOTATION_SIGNATURE_FORMATS,help="Notation signature envelope format")
+        b.add_argument("--sign-verify-key",help="Cosign public key reference used to verify a key-signed image before tagging")
+        b.add_argument("--sign-certificate-identity",help="Expected Cosign keyless certificate identity, verified before tagging")
+        b.add_argument("--sign-certificate-oidc-issuer",help="Expected Cosign keyless OIDC issuer, verified before tagging")
+        b.add_argument("--attest-provenance",action="store_true",default=None,help="Attach and verify a cosign provenance attestation before moving tags (requires --sign --push)")
+        b.add_argument("--provenance-verify-key",help="Cosign public key used to verify the provenance attestation (defaults to --sign-verify-key)")
+        b.add_argument("--provenance-certificate-identity",help="Expected keyless signer identity for provenance verification")
+        b.add_argument("--provenance-certificate-oidc-issuer",help="Expected keyless OIDC issuer for provenance verification")
         b.add_argument("--username",help="Registry username (or use REGISTRY_USERNAME env var)")
         b.add_argument("--password",help="Registry password/token (or use env vars)")
+    b.add_argument("--provenance",action=argparse.BooleanOptionalAction,default=None,help="Write an unsigned SLSA provenance statement (dist/image/provenance.intoto.json)")
+    b.add_argument("--provenance-require-complete",action="store_true",default=None,help="Fail before writing tags if any provenance evidence is unavailable")
     b.add_argument("--insecure-registry",dest="insecure_registries",action="append",metavar="HOST[:PORT]",help="Use plain HTTP for this exact registry host[:port] (repeatable; unsafe outside trusted networks)")
     b.add_argument("--registry-ca-file",metavar="PATH",help="Trust an additional PEM CA bundle for registry HTTPS (verification stays enabled)")
     b.add_argument("--registry-mirror",dest="registry_mirrors",action="append",metavar="UPSTREAM=MIRROR",help="Pull base images from UPSTREAM through MIRROR host[:port] first (repeatable, tried in order; pushes never use mirrors)")
@@ -174,6 +256,13 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
     b.add_argument("--requirements",dest="requirements_file",help="Requirements file for dependency layer (takes precedence over auto-detected lockfiles and venvs)")
     b.add_argument("--lockfile",help="poetry.lock, Pipfile.lock, pdm.lock or uv.lock to stage dependencies from")
     b.add_argument("--no-lockfile",dest="use_lockfile",action="store_false",default=None,help="Ignore auto-detected lockfiles")
+    b.add_argument("--dependency-layer-strategy",choices=DEPENDENCY_LAYER_STRATEGIES,help="Dependency grouping strategy (default: single)")
+    b.add_argument("--stable-dependency",dest="stable_dependencies",action="append",help="Assign a distribution to the stable group (repeatable)")
+    b.add_argument("--frequent-dependency",dest="frequent_dependencies",action="append",help="Assign a distribution to the frequent group (repeatable)")
+    b.add_argument("--dependency-history-ref",help="Git commit/ref for history-based dependency grouping (default: HEAD)")
+    extra_options=b.add_mutually_exclusive_group()
+    extra_options.add_argument("--extra",dest="root_extras",action="append",default=None,metavar="NAME",help="Stage a root project extra from uv.lock (repeatable; replaces [build].root_extras)")
+    extra_options.add_argument("--no-extras",dest="root_extras",action="store_const",const=[],help="Clear [build].root_extras")
     b.add_argument("--strip-type-stubs",action="store_true",default=None,help="Remove .pyi files and stub-only distributions (types-*, *-stubs) from the dependency layer")
     if not validation:
         b.add_argument("--verbose","-v",action="store_true",default=None,help="Verbose output with detailed logging")
@@ -200,7 +289,7 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
     b.add_argument("--index-annotation",dest="index_annotations",action="append",type=_metadata_argument,metavar="KEY=VALUE",help="Set a local image-index annotation (repeatable)")
     b.add_argument("--release-notes",dest="release_notes_file",metavar="FILE",help="Embed a UTF-8 release notes file (max 8 KiB after LF normalization) as an image label; relative to the build context")
     b.add_argument("--release-notes-label",dest="release_notes_label",metavar="KEY",help=f"Label key for --release-notes (default: {DEFAULT_RELEASE_NOTES_LABEL})")
-    b.add_argument("--scan",action="store_true",default=None,help="Gate the generated image using optional Grype 0.119.0 (experimental)")
+    b.add_argument("--scan",action="store_true",default=None,help=f"Gate the generated image using optional Grype {GRYPE_VERSION} (experimental)")
     b.add_argument("--scan-executable",help="Grype executable path or name")
     b.add_argument("--scan-threshold",choices=SCAN_SEVERITIES,help="Fail at this severity or higher (default: high)")
     b.add_argument("--scan-unknown",choices=("fail","ignore"),help="Unknown severity policy (default: fail)")
@@ -211,6 +300,7 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
     b.add_argument("--scan-db-max-age-hours",type=int,help="Maximum database build age (default: 120 hours)")
     b.add_argument("--stop-signal",help="OCI StopSignal, e.g. SIGTERM or SIGRTMIN+3 (overrides the base image value)")
     b.add_argument("--volume",dest="volumes",action="append",help="Declare an absolute container path as an OCI volume (repeatable; merged with base volumes; metadata only, no mount is created)")
+    b.add_argument("--image-user",dest="user",metavar="USER[:GROUP]",help="OCI image User: user, uid, user:group, uid:gid, uid:group or user:gid; an empty value inherits the base image User (metadata only; names resolve in the target image at run time)")
 
 def main():
     _tolerate_unencodable_output()
@@ -220,6 +310,7 @@ def main():
     _add_build_options(b)
     b.add_argument("--validate",action="store_true",help="Validate the image after building and before pushing")
     b.add_argument("--ignore",action="append",metavar="RULE",help="Ignore an image validation rule (requires --validate; repeatable)")
+    _add_size_threshold_arguments(b, " (requires --validate)")
     # --- validate subcommand ---
     val=sub.add_parser("validate",help="Validate configuration or an OCI image offline")
     val_sub=val.add_subparsers(dest="validate_cmd",metavar="{config,image}",required=True)
@@ -246,6 +337,7 @@ def main():
     vi.add_argument("--fail-on",choices=("warning","error"),default="warning",help="Minimum failing severity (default: warning)")
     vi.add_argument("--config","-c",help="Read validation ignores from a configuration file")
     vi.add_argument("--ignore",action="append",metavar="RULE",help="Ignore a rule ID (repeatable; extends config ignores)")
+    _add_size_threshold_arguments(vi, " (overrides the config value)")
     # --- end validate subcommand ---
     sk=sub.add_parser("skaffold-build",help="Build and push for a Skaffold custom buildCommand (reads IMAGE, BUILD_CONTEXT, PUSH_IMAGE, PLATFORMS)")
     _add_build_options(sk,tagging=False,context=False,push=False,platform=False)
@@ -260,7 +352,15 @@ def main():
     imp.add_argument("--force",action="store_true",help="Merge into an existing output file")
     imp.add_argument("--build-arg",action="append",default=[],metavar="KEY=VALUE",help="Value for a Dockerfile ARG (repeatable)")
     imp.add_argument("--shell",metavar="JSON",help='Shell for shell-form CMD/ENTRYPOINT conversion as a JSON array, e.g. \'["/bin/bash", "-c"]\' (default: ["/bin/sh", "-c"]); a later Dockerfile SHELL still applies')
+    imp.add_argument("--format",choices=("text","toml"),default="text",help="text (default): report and snippet; toml: TOML on stdout unless --output, report on stderr")
+    imp.add_argument("--strict",action="store_true",help="Fail on import warnings before writing or emitting configuration (exit 3)")
     # --- end import subcommand ---
+    vp=sub.add_parser("verify-provenance",help="Verify a cosign SLSA provenance attestation for an image digest")
+    vp.add_argument("image",help="Immutable image reference: registry/repository@sha256:<digest>")
+    vp.add_argument("--key",help="Trusted cosign public key")
+    vp.add_argument("--certificate-identity",help="Expected keyless signer identity")
+    vp.add_argument("--certificate-oidc-issuer",help="Expected keyless OIDC issuer")
+    vp.add_argument("--require-complete",action="store_true",help="Reject attestations that record incomplete evidence")
     # --- init subcommand (templates and interactive wizard) ---
     from .init_config import DEFAULT_OUTPUT, TEMPLATES
     ini=sub.add_parser(
@@ -337,15 +437,51 @@ def main():
         return
 
     if args.cmd=="import":
-        from .dockerfile_import import parse_shell_option, run_import
+        from .dockerfile_import import parse_shell_option, run_import_streams
+        if args.strict:
+            for item in args.build_arg:
+                key,separator,_=item.partition("=")
+                if not separator or not ARGUMENT_NAME.fullmatch(key):
+                    parser.error("--build-arg requires KEY=VALUE with a valid argument name.")
         build_args=dict(a.partition("=")[::2] for a in args.build_arg)
         try:
             shell=parse_shell_option(args.shell) if args.shell is not None else None
-            message,code=run_import(Path(args.dockerfile),Path(args.output) if args.output else None,args.force,build_args,shell)
+            stdout,stderr,code=run_import_streams(
+                Path(args.dockerfile),Path(args.output) if args.output else None,args.force,build_args,shell,
+                strict=args.strict,toml_only=args.format=="toml",
+            )
         except (FileNotFoundError,ValueError) as exc:
             parser.error(str(exc))
-        print(message)
+        if stderr:
+            print(stderr,file=sys.stderr)
+        if stdout:
+            if args.format=="toml":
+                stream=getattr(sys.stdout,"buffer",None)
+                if stream is None:
+                    sys.stdout.write(stdout)
+                else:
+                    sys.stdout.flush()
+                    stream.write(stdout.encode("utf-8"))
+            else:
+                print(stdout)
         raise SystemExit(code)
+
+    if args.cmd=="verify-provenance":
+        from .provenance import ProvenanceError, create_verifier
+        try:
+            verifier=create_verifier(args.key,args.certificate_identity,args.certificate_oidc_issuer)
+            statements=verifier.verify(args.image,require_complete_evidence=args.require_complete)
+        except ValueError as exc:
+            parser.error(str(exc))
+        except ProvenanceError as exc:
+            print(f"Provenance verification failed: {exc}",file=sys.stderr)
+            raise SystemExit(1)
+        complete=sum(
+            1 for statement in statements
+            if statement["predicate"]["buildDefinition"]["internalParameters"]["evidence"]["complete"]
+        )
+        print(f"Verified {len(statements)} provenance attestation(s) for {args.image}; {complete} record complete evidence.")
+        return
 
     if args.cmd=="validate" and args.validate_cmd=="image":
         _validate_image_command(vi, args)
@@ -353,6 +489,10 @@ def main():
 
     if args.cmd=="build" and args.ignore and not args.validate:
         b.error("--ignore requires --validate.")
+    if args.cmd=="build":
+        for name in SIZE_THRESHOLDS:
+            if getattr(args, name) is not None and not args.validate:
+                b.error(f"--{name.replace('_', '-')} requires --validate.")
     if args.cmd=="generate":
         from .deployment import generate_compose, generate_kubernetes
         try:
@@ -391,6 +531,9 @@ def main():
         'tags': tag_args[1:] if tag_args else None,
         'semver_tags': getattr(args,"semver_tags",None),
         'latest_tag': getattr(args,"latest_tag",None),
+        'tag_from_git': getattr(args,"tag_from_git",None),
+        'git_fallback': getattr(args,"git_fallback",None),
+        'allow_dirty': getattr(args,"allow_dirty",None),
         'base_image': args.base_image,
         'context_dir': getattr(args,"context_dir",None),
         'include_paths': args.include_paths,
@@ -404,6 +547,11 @@ def main():
         'requirements_file': args.requirements_file,
         'lockfile': args.lockfile,
         'use_lockfile': args.use_lockfile,
+        'dependency_layer_strategy': args.dependency_layer_strategy,
+        'stable_dependencies': args.stable_dependencies,
+        'frequent_dependencies': args.frequent_dependencies,
+        'dependency_history_ref': args.dependency_history_ref,
+        'root_extras': args.root_extras,
         'strip_type_stubs': args.strip_type_stubs,
         'verbose': args.verbose,
         'dry_run': getattr(args,"dry_run",None),
@@ -412,6 +560,23 @@ def main():
         'generate_sbom': args.generate_sbom,
         'system_packages': args.system_packages,
         'detect_system_packages': args.detect_system_packages,
+        'provenance': args.provenance,
+        'provenance_require_complete': args.provenance_require_complete,
+        'attest_provenance': getattr(args,"attest_provenance",None),
+        'provenance_verify_key': getattr(args,"provenance_verify_key",None),
+        'provenance_certificate_identity': getattr(args,"provenance_certificate_identity",None),
+        'provenance_certificate_oidc_issuer': getattr(args,"provenance_certificate_oidc_issuer",None),
+        'sign': getattr(args,"sign",None),
+        'sign_provider': getattr(args,"sign_provider",None),
+        'sign_key': getattr(args,"sign_key",None),
+        'sign_plugin': getattr(args,"sign_plugin",None),
+        'sign_key_id': getattr(args,"sign_key_id",None),
+        'sign_timestamp_url': getattr(args,"sign_timestamp_url",None),
+        'sign_timestamp_root_cert': getattr(args,"sign_timestamp_root_cert",None),
+        'sign_signature_format': getattr(args,"sign_signature_format",None),
+        'sign_verify_key': getattr(args,"sign_verify_key",None),
+        'sign_certificate_identity': getattr(args,"sign_certificate_identity",None),
+        'sign_certificate_oidc_issuer': getattr(args,"sign_certificate_oidc_issuer",None),
         'squash': args.squash,
         'analyze_layers': args.analyze_layers,
         'labels': dict(args.labels) if args.labels is not None else None,
@@ -429,12 +594,17 @@ def main():
         'scan_db_dir': args.scan_db_dir,
         'scan_db_max_age_hours': args.scan_db_max_age_hours,
         'stop_signal': args.stop_signal,
+        'user': args.user,
         'volumes': args.volumes,
         'insecure_registries': args.insecure_registries,
         'registry_ca_file': args.registry_ca_file,
         'registry_mirrors': registry_mirrors,
     }
     cli_overrides={k:v for k,v in cli_overrides.items() if v is not None}
+    if args.cmd=="build":
+        thresholds=_size_thresholds(b, args)
+        if thresholds:
+            cli_overrides["validate"]=thresholds
 
     if args.cmd=="validate":
         if args.config_paths and (len(args.config_paths)>1 or args.paths):
@@ -490,6 +660,15 @@ def main():
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
+    if cfg.sign and not push:
+        parser.error("--sign requires --push; local-only image signing is not supported.")
+    if cfg.sign and cfg.dry_run:
+        parser.error("--sign cannot be used with --dry-run.")
+    if cfg.provenance and cfg.dry_run:
+        parser.error("--provenance cannot be used with --dry-run.")
+    if cfg.attest_provenance and not push:
+        parser.error("--attest-provenance requires --push.")
+
     validate = args.cmd=="build" and args.validate
     if validate and cfg.dry_run:
         b.error("--validate cannot be used with --dry-run.")
@@ -498,8 +677,11 @@ def main():
         validate_ignores(ignores)
     except ValueError as exc:
         b.error(cfg.redact(str(exc)))
+    thresholds={name: cfg.validate.get(name) for name in SIZE_THRESHOLDS}
     if devloop:
         try:
+            if cfg.tag_from_git:
+                raise DevLoopError("Git-derived tags cannot be used with Skaffold or Tilt; the tool supplies the image reference.")
             source="--platform" if args.cmd=="tilt-build" and args.platform is not None else "platform"
             platform=single_platform(cfg.platform,source)
             if not platform: raise DevLoopError("platform must specify a single target platform.")
@@ -521,7 +703,7 @@ def main():
         try:
             builder=ImageBuilder(cfg)
             out=builder.build()
-        except ReleaseNotesError as exc:
+        except (GitTagError, ReleaseNotesError) as exc:
             parser.error(cfg.redact(str(exc)))
         except HistoryStorageError as exc:
             parser.exit(1,f"Build history error: {cfg.redact(str(exc))}\n")
@@ -544,6 +726,8 @@ def main():
                         Path(builder.config.output_dir),
                         "@" + builder.manifest_digest if multi else builder.config.tag,
                         platform, ignores, "text", "warning", expected_digest=image.manifest_digest,
+                        thresholds=thresholds,
+                        base_layer_count=len(image.layers) - image.app_layer_count,
                         redact=cfg.redact, base_exposed_ports=image.base_exposed_ports,
                     )
                     if code:
@@ -562,7 +746,10 @@ def main():
                 )
                 if validate and cfg.scan:
                     push_options["_output_locked"]=True
-                pushed=builder.push(**push_options)
+                try:
+                    pushed=builder.push(**push_options)
+                except GitTagError as exc:
+                    parser.error(cfg.redact(str(exc)))
                 if getattr(args,"output_ref",None):
                     write_reference(Path(args.output_ref),pushed)
                     print("Wrote image reference to", cfg.redact(str(args.output_ref)))

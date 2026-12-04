@@ -36,14 +36,24 @@ RETRY_BACKOFF_SECONDS = 0.25
 TRANSFER_CHUNK_SIZE = 1024 * 1024
 MAX_ERROR_BODY_BYTES = 4096
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+MAX_ARTIFACT_CONTROL_RESPONSE_BYTES = 64 * 1024
 RETRYABLE_STATUSES = {408, 429, 500, 502, 503, 504}
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+MANIFEST_ACCEPT = (
+    "application/vnd.oci.image.manifest.v1+json,"
+    "application/vnd.docker.distribution.manifest.v2+json,"
+    "application/vnd.oci.image.index.v1+json,"
+    "application/vnd.docker.distribution.manifest.list.v2+json"
+)
 MAX_REPORTED_ERRORS = 5
 MAX_ERROR_TEXT_CHARS = 200
 LOW_RATE_LIMIT_REMAINING = 10
 QUOTA_STATUSES = {413, 507}
 MAX_TAG_PAGES = 10_000
 MAX_LISTED_TAGS = 100_000
+MAX_REFERRER_PAGES = 32
+MAX_REFERRER_DESCRIPTORS = 1_000
+MAX_REFERRER_LINK_BYTES = 16 * 1024
 DOCKER_HUB_ALIASES = frozenset({"docker.io", "index.docker.io", "registry-1.docker.io"})
 SENSITIVE_HEADERS = ("Authorization", "Proxy-Authorization", "Cookie")
 
@@ -53,6 +63,7 @@ _TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 _NEXT_LINK = re.compile(
     r'<([^>]*)>\s*;[^,]*?\brel=(?:"next"|next)(?=\s*(?:[;,]|$))', re.IGNORECASE
 )
+_LINK_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _AUTH_SCHEME_VALUE = re.compile(r"(?i)(bearer|basic)\s+[^\s\"',;]+")
 _TEXT_URL = re.compile(r"""(?i)\bhttps?://[^\s"'<>]+""")
@@ -230,6 +241,9 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
     def http_error_302(self, req, fp, code, msg, headers):
         location = headers.get("Location") or headers.get("URI")
         if location is not None:
+            validate_redirect = getattr(req, "_validate_redirect", None)
+            if validate_redirect is not None:
+                validate_redirect(req.full_url, location)
             _join_url(req.full_url, location, self.insecure)
         return super().http_error_302(req, fp, code, msg, headers)
 
@@ -237,7 +251,12 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         _check_transport(req.full_url, newurl, self.insecure)
+        validate_redirect = getattr(req, "_validate_redirect", None)
+        if validate_redirect is not None:
+            validate_redirect(req.full_url, newurl)
         new_request = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_request is not None and validate_redirect is not None:
+            new_request._validate_redirect = validate_redirect
         if new_request is not None and _origin(req.full_url) != _origin(newurl):
             for key, _value in new_request.header_items():
                 if any(key.lower() == header.lower() for header in SENSITIVE_HEADERS):
@@ -556,6 +575,118 @@ def _next_link(header: Optional[str]) -> Optional[str]:
     return match.group(1) if match else None
 
 
+def _referrer_next_link(header: Optional[str]) -> Optional[str]:
+    """Parse Link values without silently dropping ambiguous continuation links."""
+    if header is None:
+        return None
+    if (
+        not isinstance(header, str)
+        or not header
+        or len(header) > MAX_REFERRER_LINK_BYTES
+        or any((ord(char) < 32 and char != "\t") or 127 <= ord(char) <= 159
+               for char in header)
+    ):
+        raise RegistryRequestError("Invalid registry referrers Link header.")
+
+    position = 0
+    next_target = None
+
+    def skip_whitespace():
+        nonlocal position
+        while position < len(header) and header[position] in " \t":
+            position += 1
+
+    def token():
+        nonlocal position
+        match = _LINK_TOKEN.match(header, position)
+        if match is None:
+            raise RegistryRequestError("Invalid registry referrers Link header.")
+        position = match.end()
+        return match.group()
+
+    while True:
+        skip_whitespace()
+        if position >= len(header) or header[position] != "<":
+            raise RegistryRequestError("Invalid registry referrers Link header.")
+        end = header.find(">", position + 1)
+        if end < 0:
+            raise RegistryRequestError("Invalid registry referrers Link header.")
+        target = header[position + 1:end]
+        if not target or "<" in target:
+            raise RegistryRequestError("Invalid registry referrers Link header.")
+        position = end + 1
+        relation = None
+        anchor = False
+        while True:
+            skip_whitespace()
+            if position >= len(header) or header[position] != ";":
+                break
+            position += 1
+            skip_whitespace()
+            name = token().lower()
+            skip_whitespace()
+            value = None
+            if position < len(header) and header[position] == "=":
+                position += 1
+                skip_whitespace()
+                if position < len(header) and header[position] == '"':
+                    position += 1
+                    quoted = []
+                    while position < len(header) and header[position] != '"':
+                        if header[position] == "\\":
+                            position += 1
+                            if position >= len(header):
+                                raise RegistryRequestError(
+                                    "Invalid registry referrers Link header."
+                                )
+                        quoted.append(header[position])
+                        position += 1
+                    if position >= len(header):
+                        raise RegistryRequestError("Invalid registry referrers Link header.")
+                    position += 1
+                    value = "".join(quoted)
+                else:
+                    value = token()
+            if name == "rel":
+                if relation is not None or not value:
+                    raise RegistryRequestError("Invalid registry referrers Link header.")
+                relation = value.lower().split()
+            elif name == "anchor":
+                anchor = True
+        if not relation:
+            raise RegistryRequestError("Invalid registry referrers Link header.")
+        if "next" in relation:
+            if anchor or next_target is not None:
+                raise RegistryRequestError("Ambiguous registry referrers pagination.")
+            next_target = target
+        if position == len(header):
+            return next_target
+        if header[position] != ",":
+            raise RegistryRequestError("Invalid registry referrers Link header.")
+        position += 1
+
+
+def _referrer_json(body: bytes) -> object:
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate JSON key")
+            result[key] = value
+        return result
+
+    def reject_constant(_value):
+        raise ValueError("Invalid JSON constant")
+
+    try:
+        return json.loads(
+            body.decode("utf-8"), object_pairs_hook=unique_object,
+            parse_constant=reject_constant,
+        )
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise RegistryRequestError("Registry returned invalid referrers JSON.") from None
+
+
 def _page_key(url: str) -> Tuple[str, Tuple[Tuple[str, str], ...]]:
     parsed = urllib.parse.urlsplit(url)
     query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
@@ -589,6 +720,8 @@ class RegistryClient:
         insecure: bool = False,
         ca_file: Optional[str] = None,
         *,
+        strict_auth: bool = False,
+        trusted_auth_realm: Optional[str] = None,
         log_redact: Optional[Callable[[str], str]] = None,
     ):
         if timeout <= 0:
@@ -601,6 +734,12 @@ class RegistryClient:
         self.username = username
         self.password = password
         self.timeout = timeout
+        self.strict_auth = strict_auth
+        self.trusted_auth_realm = trusted_auth_realm
+        if strict_auth and insecure:
+            raise RegistryAuthenticationError(
+                "Required registry trust refuses plain HTTP registries."
+            )
         self._log_redact = log_redact
         self.insecure = insecure
         scheme = "http" if insecure else "https"
@@ -752,12 +891,33 @@ class RegistryClient:
 
         try:
             _check_transport(self.base_url, realm, self.insecure)
+            parsed = _validate_url(realm, self.insecure)
         except RegistryRequestError as error:
             raise RegistryAuthenticationError(
                 f"Refusing registry token realm {_safe_url(realm)}: "
                 f"HTTPS registries require an HTTPS token realm. {error}"
-            ) from error
-        parsed = _validate_url(realm, self.insecure)
+            ) from None
+        if self.strict_auth:
+            if (
+                parsed.scheme.lower() != "https"
+                or not parsed.netloc
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.fragment
+            ):
+                raise RegistryAuthenticationError(
+                    "Required trust only permits HTTPS registry token realms."
+                )
+            has_credentials = bool(self.username or self.password or self.auth_token)
+            if (
+                has_credentials
+                and not self._is_registry_url(realm)
+                and realm != self.trusted_auth_realm
+            ):
+                raise RegistryAuthenticationError(
+                    "Registry requested credentials for an untrusted token realm; "
+                    "configure the exact auth_realm for required trust."
+                )
         query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
         for key in ("service", "scope"):
             value = auth_params.get(key)
@@ -790,6 +950,10 @@ class RegistryClient:
                 ) as response:
                     body = response.read(MAX_ERROR_BODY_BYTES * 16 + 1)
                 break
+            except RegistryRequestError:
+                raise RegistryAuthenticationError(
+                    "Registry bearer-token redirect was rejected."
+                ) from None
             except urllib.error.HTTPError as error:
                 if _should_retry(error.code, error.headers, attempt):
                     time.sleep(_retry_delay(error.headers, attempt))
@@ -875,6 +1039,7 @@ class RegistryClient:
         headers: Optional[Dict[str, str]] = None,
         retry_auth: bool = True,
         max_response_bytes: Optional[int] = None,
+        validate_redirect: Optional[Callable[[str, str], None]] = None,
     ) -> Tuple[int, bytes, Dict]:
         method = method.upper()
         _check_transport(self.base_url, url, self.insecure)
@@ -899,6 +1064,8 @@ class RegistryClient:
             request = urllib.request.Request(
                 url, data=data, headers=request_headers, method=method
             )
+            if validate_redirect is not None:
+                request._validate_redirect = validate_redirect
             for name in SENSITIVE_HEADERS:
                 value = request.get_header(name)
                 if value is not None:
@@ -909,17 +1076,35 @@ class RegistryClient:
                 with self._opener.open(
                     request, timeout=self.timeout
                 ) as response:
+                    response_body = response.read(
+                        max_response_bytes + 1 if max_response_bytes is not None else -1
+                    )
+                    if (
+                        max_response_bytes is not None
+                        and len(response_body) > max_response_bytes
+                    ):
+                        raise RegistryRequestError(
+                            f"Registry response exceeds {max_response_bytes} bytes."
+                        )
                     response_headers = dict(response.headers)
                     self._observe_rate_limit(response_headers, url)
-                    if max_response_bytes is None:
-                        return response.status, response.read(), response_headers
-                    body = response.read(max_response_bytes + 1)
-                    if len(body) > max_response_bytes:
-                        raise RegistryRequestError(
-                            f"{method} response from {self._safe_request_url(url)} exceeds "
-                            f"{max_response_bytes} bytes."
-                        )
-                    return response.status, body, response_headers
+                    get_all = getattr(response.headers, "get_all", None)
+                    if get_all is not None:
+                        digests = get_all("Docker-Content-Digest", [])
+                        if len(digests) > 1:
+                            response_headers = {
+                                key: value for key, value in response_headers.items()
+                                if key.lower() != "docker-content-digest"
+                            }
+                            response_headers["Docker-Content-Digest"] = ",".join(digests)
+                        links = get_all("Link", [])
+                        if len(links) > 1:
+                            response_headers = {
+                                key: value for key, value in response_headers.items()
+                                if key.lower() != "link"
+                            }
+                            response_headers["Link"] = ",".join(links)
+                    return response.status, response_body, response_headers
             except urllib.error.HTTPError as error:
                 response_headers = dict(error.headers)
                 self._observe_rate_limit(response_headers, url)
@@ -969,6 +1154,7 @@ class RegistryClient:
             headers,
             retry_auth=False,
             max_response_bytes=max_response_bytes,
+            validate_redirect=validate_redirect,
         )
 
     def blob_exists(self, digest: str) -> bool:
@@ -981,10 +1167,32 @@ class RegistryClient:
             return False
         raise self._error("Registry blob HEAD", url, status, body, headers)
 
-    def initiate_blob_upload(self, blob_size: Optional[int] = None) -> str:
+    def blob_descriptor_matches(self, digest: str, size: int) -> bool:
+        """HEAD a blob; False if absent, True if its size and digest match."""
+        url = f"{self.base_url}/{self.repository}/blobs/{digest}"
+        status, body, headers = self._make_request("HEAD", url)
+        if status == 404:
+            return False
+        if status != 200:
+            raise self._error("Registry blob HEAD", url, status, body, headers)
+        normalized = {name.lower(): value for name, value in headers.items()}
+        length = (normalized.get("content-length") or "").strip()
+        reported = (normalized.get("docker-content-digest") or "").strip()
+        if length != str(size) or (reported and reported != digest):
+            raise BlobIntegrityError(
+                f"Registry blob {digest} reported Content-Length {length or '(missing)'} "
+                f"and digest {reported or '(missing)'}, expected size {size}."
+            )
+        return True
+
+    def initiate_blob_upload(
+        self, blob_size: Optional[int] = None, *, max_response_bytes: Optional[int] = None
+    ) -> str:
         """Initiate blob upload and return its absolute upload URL."""
         url = f"{self.base_url}/{self.repository}/blobs/uploads/"
-        status, body, headers = self._make_request("POST", url, data=b"")
+        status, body, headers = self._make_request(
+            "POST", url, data=b"", max_response_bytes=max_response_bytes
+        )
         if status not in (200, 202):
             raise self._error(
                 "Blob upload initiation", url, status, body, headers, blob_size=blob_size
@@ -996,7 +1204,9 @@ class RegistryClient:
             )
         return _join_url(url, location, self.insecure)
 
-    def upload_blob_monolithic(self, digest: str, blob_path: Path) -> bool:
+    def upload_blob_monolithic(
+        self, digest: str, blob_path: Path, *, max_response_bytes: Optional[int] = None
+    ) -> bool:
         """Upload a content-addressed file without loading it into memory."""
         if blob_path.is_symlink() or not blob_path.is_file():
             raise FileNotFoundError(f"Registry blob is not a regular file: {blob_path}")
@@ -1007,7 +1217,10 @@ class RegistryClient:
             )
 
         try:
-            upload_url = self.initiate_blob_upload()
+            if max_response_bytes is None:
+                upload_url = self.initiate_blob_upload()
+            else:
+                upload_url = self.initiate_blob_upload(max_response_bytes=max_response_bytes)
         except RegistryQuotaError as error:
             if error.blob_size is not None:
                 raise
@@ -1021,7 +1234,8 @@ class RegistryClient:
         }
         with blob_path.open("rb") as source:
             status, body, response_headers = self._make_request(
-                "PUT", final_url, data=source, headers=headers
+                "PUT", final_url, data=source, headers=headers,
+                max_response_bytes=max_response_bytes,
             )
         if status not in (201, 202):
             raise self._error(
@@ -1054,6 +1268,78 @@ class RegistryClient:
             )
         return True
 
+    def put_manifest(
+        self, reference: str, manifest_data: bytes, media_type: str
+    ) -> Dict[str, str]:
+        """PUT a manifest and return the registry response headers."""
+        url = f"{self.base_url}/{self.repository}/manifests/{reference}"
+        headers = {"Content-Type": media_type}
+        status, body, response_headers = self._make_request(
+            "PUT", url, data=manifest_data, headers=headers,
+            max_response_bytes=MAX_ARTIFACT_CONTROL_RESPONSE_BYTES,
+        )
+        if status not in (200, 201):
+            raise self._error(
+                "Manifest push",
+                url,
+                status,
+                body,
+                response_headers,
+                blob_size=len(manifest_data),
+            )
+        return response_headers
+
+    def fetch_manifest_bytes(
+        self,
+        reference: str,
+        accept: str,
+        max_size: int,
+        expected_digest: Optional[str] = None,
+    ) -> Tuple[bytes, str, str]:
+        """GET exact manifest bytes with a size bound, returning digest and Content-Type."""
+        if expected_digest is not None:
+            digest_filename(expected_digest)
+        url = f"{self.base_url}/{self.repository}/manifests/{reference}"
+        status, body, response_headers = self._make_request(
+            "GET", url, headers={"Accept": accept}, max_response_bytes=max_size
+        )
+        if status != 200:
+            raise self._error("Manifest pull", url, status, body, response_headers)
+        normalized = {name.lower(): value for name, value in response_headers.items()}
+        content_length = normalized.get("content-length")
+        if content_length is not None and content_length.strip() != str(len(body)):
+            raise BlobIntegrityError(
+                f"Manifest Content-Length {content_length!r} does not match "
+                f"{len(body)} received bytes."
+            )
+        body_digest = f"sha256:{hashlib.sha256(body).hexdigest()}"
+        reported = normalized.get("docker-content-digest")
+        if reported and reported != body_digest:
+            raise BlobIntegrityError(
+                f"Registry reported manifest digest {reported}, but its body hashes "
+                f"to {body_digest}."
+            )
+        if expected_digest is not None and body_digest != expected_digest:
+            raise BlobIntegrityError(
+                f"Downloaded manifest hashes to {body_digest}, expected {expected_digest}."
+            )
+        content_type = (normalized.get("content-type") or "").split(";", 1)[0].strip().lower()
+        return body, body_digest, content_type
+
+    def get_referrers(
+        self, url: str, max_size: int
+    ) -> Tuple[int, bytes, Dict[str, str]]:
+        """GET one referrers page; the URL must belong to this registry."""
+        if not self._is_registry_url(url):
+            raise RegistryRequestError(
+                "Referrers pagination must stay on the configured registry."
+            )
+        return self._make_request(
+            "GET", url,
+            headers={"Accept": "application/vnd.oci.image.index.v1+json"},
+            max_response_bytes=max_size,
+        )
+
     def push_index(self, reference: str, index_data: bytes) -> bool:
         """Push OCI index."""
         url = f"{self.base_url}/{self.repository}/manifests/{reference}"
@@ -1079,6 +1365,132 @@ class RegistryClient:
         expected_size: Optional[int] = None,
     ) -> Tuple[Dict, str]:
         """Pull manifest, returning its decoded JSON and registry digest."""
+        manifest, digest, _ = self._pull_manifest(
+            reference, expected_digest, expected_size, strict_header=False
+        )
+        return manifest, digest
+
+    def pull_manifest_bytes(
+        self,
+        reference: str,
+        expected_digest: Optional[str] = None,
+        expected_size: Optional[int] = None,
+    ) -> Tuple[Dict, str, bytes]:
+        """Pull bounded, exact manifest bytes for a required-trust decision."""
+        return self._pull_manifest(
+            reference, expected_digest, expected_size, strict_header=True
+        )
+
+    def pull_optional_manifest_bytes(
+        self, reference: str, max_bytes: int
+    ) -> Optional[Tuple[Dict, str, bytes]]:
+        """Pull bounded, exact manifest bytes, or return None when absent (404)."""
+        return self._pull_manifest(
+            reference, None, None, strict_header=True,
+            missing_ok=True, max_bytes=max_bytes,
+        )
+
+    def pull_referrers(
+        self, digest: str, artifact_type: str, max_bytes: int
+    ) -> Optional[Tuple[Dict, bytes]]:
+        """Return all bounded referrers pages, or None for an initial 404."""
+        digest_filename(digest)
+        path = f"/v2/{self.repository}/referrers/{digest}"
+        query = urllib.parse.urlencode({"artifactType": artifact_type})
+        url = f"{self.base_url}/{self.repository}/referrers/{digest}?{query}"
+        seen_pages = set()
+        manifests = []
+        index = None
+        total_bytes = 0
+
+        def validate_target(current, target):
+            self._validated_referrer_page_url(current, target, path, artifact_type)
+
+        for page_number in range(MAX_REFERRER_PAGES):
+            page_key = _page_key(url)
+            if page_key in seen_pages:
+                raise RegistryRequestError("Registry referrers pagination repeated a page.")
+            seen_pages.add(page_key)
+            status, body, headers = self._make_request(
+                "GET", url,
+                headers={"Accept": "application/vnd.oci.image.index.v1+json"},
+                max_response_bytes=max_bytes - total_bytes,
+                validate_redirect=validate_target,
+            )
+            if status == 404 and page_number == 0:
+                return None
+            if status != 200:
+                raise self._error("Referrers query", url, status, body, headers)
+            total_bytes += len(body)
+            page = _referrer_json(body)
+            if (
+                not isinstance(page, dict)
+                or type(page.get("schemaVersion")) is not int
+                or page.get("schemaVersion") != 2
+                or page.get("mediaType") != "application/vnd.oci.image.index.v1+json"
+                or not isinstance(page.get("manifests"), list)
+            ):
+                raise RegistryRequestError("Registry returned an invalid referrers index.")
+            manifests.extend(page["manifests"])
+            if len(manifests) > MAX_REFERRER_DESCRIPTORS:
+                raise RegistryRequestError("Registry returned too many referrers.")
+            if index is None:
+                index = page
+            next_link = _referrer_next_link(_header(headers, "Link"))
+            if next_link is None:
+                if page_number == 0:
+                    return index, body
+                index["manifests"] = manifests
+                try:
+                    merged = json.dumps(
+                        index, separators=(",", ":"), ensure_ascii=False
+                    ).encode("utf-8")
+                except (TypeError, ValueError, UnicodeEncodeError) as error:
+                    raise RegistryRequestError(
+                        "Registry returned an invalid referrers index."
+                    ) from error
+                if len(merged) > max_bytes:
+                    raise RegistryRequestError("Registry referrers index exceeds size limit.")
+                return index, merged
+            url = self._validated_referrer_page_url(url, next_link, path, artifact_type)
+        raise RegistryRequestError(
+            f"Registry referrers pagination exceeded {MAX_REFERRER_PAGES} pages."
+        )
+
+    def _validated_referrer_page_url(
+        self, current: str, link: str, path: str, artifact_type: str
+    ) -> str:
+        try:
+            target = _join_url(current, link, self.insecure)
+            parsed = urllib.parse.urlsplit(target)
+            filters = [
+                value for key, value in urllib.parse.parse_qsl(
+                    parsed.query, keep_blank_values=True, errors="strict"
+                )
+                if key == "artifactType"
+            ]
+            if (
+                not self._is_registry_url(target)
+                or parsed.path != path
+                or urllib.parse.unquote(parsed.path) != path
+                or filters != [artifact_type]
+            ):
+                raise ValueError("Referrers endpoint or filter changed")
+        except (RegistryRequestError, UnicodeError, ValueError):
+            raise RegistryRequestError(
+                "Registry referrers pagination or redirect left its scoped endpoint."
+            ) from None
+        return target
+
+    def _pull_manifest(
+        self,
+        reference: str,
+        expected_digest: Optional[str],
+        expected_size: Optional[int],
+        strict_header: bool,
+        missing_ok: bool = False,
+        max_bytes: int = MAX_MANIFEST_BYTES,
+    ) -> Optional[Tuple[Dict, str, bytes]]:
         if expected_digest is not None:
             digest_filename(expected_digest)
         if expected_size is not None and (
@@ -1087,24 +1499,19 @@ class RegistryClient:
             raise ValueError("Expected manifest size must be a non-negative integer.")
 
         url = f"{self.base_url}/{self.repository}/manifests/{reference}"
-        headers = {
-            "Accept": (
-                "application/vnd.oci.image.manifest.v1+json,"
-                "application/vnd.docker.distribution.manifest.v2+json,"
-                "application/vnd.oci.image.index.v1+json,"
-                "application/vnd.docker.distribution.manifest.list.v2+json"
-            )
-        }
+        headers = {"Accept": MANIFEST_ACCEPT}
         status, body, response_headers = self._make_request(
             "GET",
             url,
             headers=headers,
             max_response_bytes=(
-                MAX_MANIFEST_BYTES
+                min(max_bytes, MAX_MANIFEST_BYTES)
                 if expected_size is None
-                else min(expected_size, MAX_MANIFEST_BYTES)
+                else min(expected_size, max_bytes, MAX_MANIFEST_BYTES)
             ),
         )
+        if status == 404 and missing_ok:
+            return None
         if status != 200:
             raise self._error("Manifest pull", url, status, body, response_headers)
         if not body:
@@ -1137,11 +1544,25 @@ class RegistryClient:
             raise RegistryRequestError(
                 f"Registry returned a non-object manifest for {reference}."
             )
+        if strict_header:
+            digest_headers = [
+                value for key, value in response_headers.items()
+                if key.lower() == "docker-content-digest"
+            ]
+            if len(digest_headers) > 1 or (
+                digest_headers and digest_headers[0] != body_digest
+            ):
+                raise BlobIntegrityError(
+                    "Registry manifest digest header is invalid or does not "
+                    f"match the body hash {body_digest}."
+                )
+            return manifest, body_digest, body
+
         digest = response_headers.get("Docker-Content-Digest") or response_headers.get(
             "docker-content-digest"
         )
         if not digest:
-            return manifest, body_digest
+            return manifest, body_digest, body
         if digest.startswith("sha512:"):
             expected_header = f"sha512:{hashlib.sha512(body).hexdigest()}"
         elif digest.startswith("sha256:"):
@@ -1149,13 +1570,13 @@ class RegistryClient:
         else:
             # Unsupported algorithms cannot be verified; return the header opaquely so
             # callers never treat it, or a sha256 alias, as a verified digest.
-            return manifest, digest
+            return manifest, digest, body
         if digest != expected_header:
             raise BlobIntegrityError(
                 f"Registry-reported manifest digest does not match its body "
                 f"digest {body_digest}."
             )
-        return manifest, digest
+        return manifest, digest, body
 
     def delete_manifest(self, digest: str) -> None:
         """Delete a manifest by digest exactly once; the request is never retried."""
@@ -1267,6 +1688,32 @@ class RegistryClient:
                 "tag list; refusing to follow it."
             )
         return target
+
+    def verify_manifest_descriptor(
+        self, reference: str, expected_digest: str, expected_size: int, expected_media_type: str
+    ) -> None:
+        """Verify the manifest descriptor a signer resolves through HEAD."""
+        digest_filename(expected_digest)
+        if type(expected_size) is not int or expected_size < 0:
+            raise ValueError("Expected manifest size must be a non-negative integer.")
+        url = f"{self.base_url}/{self.repository}/manifests/{reference}"
+        status, _, headers = self._make_request("HEAD", url, headers={"Accept": MANIFEST_ACCEPT})
+        if status != 200:
+            raise RegistryRequestError(f"Manifest descriptor HEAD failed with HTTP {status}.")
+        normalized = {name.lower(): value for name, value in headers.items()}
+        try:
+            size = int(normalized.get("content-length", ""))
+        except (TypeError, ValueError):
+            size = None
+        media_type = (normalized.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if (
+            normalized.get("docker-content-digest") != expected_digest
+            or size != expected_size
+            or media_type != expected_media_type.lower()
+        ):
+            raise BlobIntegrityError(
+                "Registry manifest HEAD descriptor does not match the built digest, size, or media type."
+            )
 
     def _get_blob_opener(self):
         with self._blob_opener_lock:

@@ -93,7 +93,9 @@ def evaluate_file_rules(
     """Return active (include, exclude) context globs for resolved inputs."""
     if not isinstance(rules, list):
         raise FileRuleError("file_rules must be a list of tables.")
-    if rules and isinstance(platform, str) and "," in platform:
+    if not rules:
+        return (), ()
+    if isinstance(platform, str) and "," in platform:
         raise FileRuleError(
             "file_rules require a single target platform; comma-separated targets "
             "are unsupported until rules and application layers are evaluated per target."

@@ -14,7 +14,7 @@ Build OCI container images from Python projects directly in Visual Studio Code â
 
 - Visual Studio Code 1.80.0 or higher
 - Python 3.11 or higher
-- pycontainer-build 0.3.x installed in the selected Python environment
+- pycontainer-build 0.3.x or 0.4.x installed in the selected Python environment
 
 ## Installation
 
@@ -125,10 +125,10 @@ dependency in `typescript-eslint`. Remove the split once `typescript-eslint`
 supports the chosen TypeScript 7 release.
 
 `npm test` includes a dry-run smoke test of the exact Python module and
-arguments generated for the extension. The core package is not yet available
-from PyPI; until its release, install it from this repository as shown above.
-The automatic-install prompt uses pip and therefore requires a published
-package. Automatic installation defaults off until the core is published.
+arguments generated for the extension. Install the released core with
+`python -m pip install pycontainer-build` in the selected Python interpreter,
+or use the source install above. The automatic-install prompt uses pip;
+automatic installation remains opt-in and defaults off.
 
 ## Commands
 
@@ -224,11 +224,12 @@ jobs:
 
 ### "pycontainer-build not installed"
 
-The extension can prompt to install it, but pip installation requires a
-published package. Until then, install the core from a repository checkout
-into the interpreter selected by `pycontainer.pythonPath`:
+Install the released core into the interpreter selected by
+`pycontainer.pythonPath`, or use a local source checkout:
 
 ```bash
+python -m pip install pycontainer-build
+# Source alternative
 python -m pip install /path/to/pycontainer-build
 ```
 

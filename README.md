@@ -32,8 +32,15 @@ This mirrors the elegant developer experience that .NET provides with its SDK's 
 
 ### Installation
 
-Requires Python 3.11 or newer. Until a package release is available, install
-from a repository checkout:
+Requires Python 3.11 or newer. Install a released version from PyPI:
+
+```bash
+pip install pycontainer-build
+# Or install as an isolated CLI tool
+uv tool install pycontainer-build
+```
+
+For source development or an immutable Git install:
 
 ```bash
 # From a repository checkout
@@ -42,9 +49,12 @@ python -m pip install --no-deps -e .
 # Using uv (faster)
 uv pip install --no-deps -e .
 
-# Or run directly from a verified commit with uvx
-uvx --from git+https://github.com/spboyer/pycontainer-build.git@d3ee7e0f5a1f342a42f9a43ad4efd335ec0497b7 pycontainer build --tag myapp:latest
+# Or run a pinned release with uvx (see docs/uv.md for all uv workflows)
+uvx --from git+https://github.com/spboyer/pycontainer-build@v0.4.0 pycontainer build --tag myapp:latest
 ```
+
+See [Run pycontainer-build with uv](docs/uv.md) for tool installs, project
+dev dependencies and CI.
 
 ### Build Your First Image
 
@@ -73,7 +83,12 @@ pycontainer build \
 # Build and push to registry
 pycontainer build --tag ghcr.io/user/myapp:v1 --push
 
-# Experimental opt-in vulnerability gate (requires Grype 0.119.0)
+# Opt in to Cosign keyless signing with an ambient OIDC identity
+pycontainer build --tag ghcr.io/user/myapp:v1 --push --sign --sign-provider cosign \
+  --sign-certificate-identity '<expected-identity>' \
+  --sign-certificate-oidc-issuer '<expected-issuer>'
+
+# Experimental opt-in vulnerability gate (requires Grype 0.122.1)
 pycontainer build --tag ghcr.io/user/myapp:v1 --scan --push
 
 # Build for different platform (e.g., amd64 from ARM Mac)
@@ -85,6 +100,19 @@ pycontainer build --tag test:latest --dry-run --verbose
 # Preview pruning old versions (dry run by default; --execute to delete)
 pycontainer registry prune ghcr.io/user/myapp --keep 5
 ```
+
+### Git-derived image tags
+
+Use an exact Git tag on the build context's HEAD as the primary image version:
+
+```bash
+pycontainer build --tag ghcr.io/me/app --tag-from-git --semver-tags --latest
+```
+
+Git is required only for this opt-in. Untagged commits fail unless
+`--git-fallback sha` is specified; dirty worktrees require `--allow-dirty`.
+See [multiple tags](docs/multiple-tags.md#git-derived-versions) for configuration
+and limitations.
 
 ### Output
 
@@ -160,7 +188,7 @@ docker run -p 8000:8000 ghcr.io/user/myapp:latest
 
 ### Optional vulnerability gate
 
-`--scan` uses an external **Grype 0.119.0** executable against the complete
+`--scan` uses an external **Grype 0.122.1** executable against the complete
 selected OCI image, not the Python-only SBOM. It defaults to failing on
 high/critical findings and unknown severity, and blocks registry publication
 before authentication or uploads. Multi-platform indexes cannot be scanned;
@@ -174,10 +202,12 @@ pycontainer build --scan --scan-threshold critical --scan-unknown ignore
 JSON/SARIF reports include image digest, scanner version, database content
 digest/build time, policy and coverage limits, and are retained on findings
 failures. Database freshness is enforced even offline. **The adapter is
-experimental: a real Grype 0.119.0 acceptance run passed on linux/amd64 with
-a pinned database (OS and staged Python findings, whiteouts, JSON and SARIF);
-native Windows is rejected because of an upstream `oci-dir:` cache-path
-failure, and macOS/arm64 scanner hosts are unvalidated.**
+experimental: `windows/amd64` scanner hosts are allowed for Linux image
+layouts, not Windows container images; other Windows hosts are rejected.
+Real Grype 0.122.1 acceptance on Linux/amd64 and Windows/amd64 with the same
+controlled database is required before merge. Historical 0.119.0 Linux
+acceptance and isolated 0.122.1 Windows research do not validate this revision;
+macOS/arm64 scanner hosts remain unvalidated.**
 See [Vulnerability scanning](docs/vulnerability-scanning.md) for prerequisites,
 offline preparation, error behavior and the opt-in acceptance test.
 
@@ -195,6 +225,14 @@ offline preparation, error behavior and the opt-in acceptance test.
 - ✅ **Command-line interface** — Simple `pycontainer build` workflow
 - ✅ **Programmatic API** — Use as a library in your tools
 - ✅ **Registry push support** — Push to GHCR, ACR, Docker Hub via Registry v2 API
+- **Experimental image signing** — Opt-in Cosign or Notation signing of a
+  registry-published digest; see [signing prerequisites and status](docs/image-signing.md)
+- **Experimental SLSA provenance** — Opt-in in-toto/SLSA v1 statement of
+  observed base and installed-wheel evidence, optionally attested with cosign;
+  unsigned statements are unauthenticated. See [provenance](docs/provenance.md)
+- **Experimental generic OCI artifacts** — Python API for non-runnable OCI 1.1
+  artifacts with an optional subject and referrers discovery; see
+  [the artifact contract](docs/oci-artifacts.md)
 - ✅ **Blob existence checks** — Skip uploading layers that already exist
 - ✅ **Progress reporting** — Visual feedback during push operations
 - ✅ **Registry cleanup** — `registry delete` by digest with confirmation and
@@ -295,9 +333,9 @@ Perfect for integration with:
 
 pycontainer-build integrates seamlessly with popular Python tools:
 
-The core package is not yet available from PyPI (release work is tracked in
-[#79](https://github.com/spboyer/pycontainer-build/issues/79)). Until then,
-follow each plugin's README for installing the core and plugin from source.
+The core is published on version tags via
+[PyPI Trusted Publishing](docs/github-actions.md#package-releases).
+Plugins are released separately; follow each plugin's README for source installs.
 
 ### Poetry Plugin
 
@@ -546,6 +584,10 @@ pycontainer build \
 - `--lockfile FILE` — Stage dependencies from `poetry.lock`, `Pipfile.lock`,
   `pdm.lock`, or `uv.lock` (`[build] lockfile`). `--no-lockfile`
   (`use-lockfile = false`) ignores auto-detected lockfiles.
+- `--extra NAME` — Also stage the project's `NAME` optional-dependency extra
+  from `uv.lock` (`[build] root-extras = ["NAME"]`). Repeat it to select
+  several extras; CLI values replace the TOML list, and `--no-extras` clears
+  it. Requires `--include-deps`. See [root extras](#uv-root-extras).
 - `--strip-type-stubs` — Opt in (`[build] strip-type-stubs = true`) to drop
   typing-only files from the dependency layer. Off by default; the default
   layer is unchanged. It deletes every staged `*.pyi` file and removes
@@ -575,6 +617,21 @@ pycontainer build \
   `--no-default-excludes`; a context inside a Conda prefix requires a source-only
   context instead. See the [export workaround](docs/local-development.md#conda-projects).
   Full Conda staging is deferred to [#187](https://github.com/spboyer/pycontainer-build/issues/187).
+
+**Image signing:** `--sign --sign-provider cosign|notation` requires `--push`
+and an independently configured signer. The registry must accept publication
+by digest. The image manifest, or the top-level multi-platform image index, is
+verified, signed, and its signature verified by the same provider and trust
+configuration (`--sign-verify-key`, or the keyless certificate identity and
+issuer, or a strict Notation trust policy) before tags are written. See the
+[signing guide](docs/image-signing.md) for keys, OIDC, verification, limitations
+and real-registry test prerequisites.
+
+**Provenance:** `--provenance` writes `dist/image/provenance.intoto.json`;
+`--provenance-require-complete` fails before tags are written if any evidence
+is unavailable; `--attest-provenance` (with cosign signing) attaches and
+verifies it before tags move. `pycontainer verify-provenance` checks it later.
+See the [provenance guide](docs/provenance.md) for the trust model.
 
 **Lockfiles**: With `--include-deps`, the dependency source is chosen in this
 order: `--lockfile`, then `--requirements`, then a single lockfile at the
@@ -606,18 +663,61 @@ rejected. Path checks do not protect against concurrent filesystem changes.
 `--dry-run` checks lockfile selection and locally verifiable freshness
 without pulling the base image. Target markers (including uv marker
 freshness), Python compatibility and wheel availability are checked during
-the build, not the dry run.
+the build, not the dry run. For history grouping, the dry run also checks
+Git evidence; target-specific group assignments are made during the build.
 
-Only the default/main dependencies are staged; dev groups and project extras
-are not. Supported formats: Poetry lock-version 2.1+, Pipenv pipfile-spec 6,
+Only the default/main dependencies are staged by default; dev groups and
+project extras are not. Supported formats: Poetry lock-version 2.1+, Pipenv pipfile-spec 6,
 PDM lock_version 4 with `inherit_metadata` (Python-only targets), and uv lock
 version 1 for a single project. Git, path, URL, and editable packages, uv
 workspaces, sources, overrides and constraints, and PDM `find_links` fail with
 an explicit error rather than falling back to an unconstrained install.
-PDM locks with the `static_urls` strategy or recorded package/file artifact
-URLs are rejected, including for inactive groups, until those origins can be
-installed faithfully (#59); relock without `static_urls`. The error never
-echoes the URL.
+PDM locks with the `static_urls` strategy install each selected package only
+from a target-compatible wheel at its recorded URL (#59, partial support).
+Every file entry must record exactly a `url` and `hash`; each URL must be
+plain HTTPS whose last path segment is the artifact filename, with no
+credentials, `${VARIABLE}` placeholders, query or fragment. The builder picks
+the most specific wheel for the target's tags, downloads it without following
+redirects or trying any other source, verifies the locked hash in host temp
+space and installs it by name and version from that private wheelhouse with
+`--isolated --no-deps --require-hashes --no-index`. `PIP_*` settings, pip
+config files and other indexes cannot substitute an artifact. HTTP(S) proxy
+environment variables are honored for the download because TLS and the
+hash still verify the bytes. Unsupported and rejected:
+authenticated or signed URLs, redirects, packages that record only sdists
+(source builds), package-level `url` (direct references), `url` entries without
+the `static_urls` strategy, and mixed locks that combine `url` and `file`
+entries. These checks also apply to inactive groups. Diagnostics never echo a
+URL. Static locks bypass the dependency-layer cache (see below). Only synthetic
+static locks have been tested; no real PDM-generated static fixture or
+container runtime evidence exists for this path yet.
+
+<a id="uv-root-extras"></a>
+**uv root extras**: `--extra NAME` (or `[build] root-extras`) adds the
+project's own `[project.optional-dependencies]` extras to a `uv.lock`
+selection. Names are canonicalized per PEP 685 (`Web_API` selects `web-api`),
+deduplicated and sorted. The selected extras' locked edges are followed for
+each target image, evaluating root and transitive markers (including
+`extra == ...` markers) for that target, and their manifest requirements are
+added to the post-install metadata verification roots. The dependency-cache
+key includes the selected extras; builds without extras keep their existing
+keys. The following fail explicitly instead of installing a broader or
+narrower set:
+
+- extras with Poetry, Pipenv or PDM locks, or with a requirements-file,
+  virtualenv or `requirements.txt` source (checked before the base image is
+  pulled, including in `--dry-run`);
+- an unknown extra (the error lists the declared extras), dynamic
+  `optional-dependencies`, or two declared extras that canonicalize to the
+  same name;
+- a stale lock, or a lock in which a selected extra's own root edges do not
+  lock a matching version (and the requested dependency extras) of each of
+  that extra's requirements for the target. A matching package reached only
+  through another dependency or another extra does not satisfy it.
+
+Extras of dependencies are taken from the lock as recorded. Dependency groups,
+`--all-extras`, build isolation ([#22](https://github.com/spboyer/pycontainer-build/issues/22))
+and native compilation are not part of this option.
 PDM and uv projects with dynamic dependencies are unsupported. Poetry dynamic
 dependencies must be declared in `tool.poetry.dependencies`.
 Poetry's Python and dependency ranges support PEP 440 constraints, exact
@@ -662,6 +762,62 @@ its host or path, which fix the source) over HTTPS, or netrc, never literal
 secrets; proxy and CA bundle variables such as
 `HTTPS_PROXY` and `SSL_CERT_FILE` still apply. Plain requirements files keep
 normal pip behavior, including your pip configuration.
+
+**Grouped dependency layers (experimental)**: The default remains one
+dependency layer. With `--include-deps`, select `explicit` or `history` to
+partition the target-selected `uv.lock` installation into stable and frequent
+layers, followed by the application layer:
+
+```bash
+pycontainer build --include-deps --dependency-layer-strategy explicit \
+  --stable-dependency numpy --frequent-dependency my-package
+```
+
+```toml
+[build]
+include-deps = true
+dependency-layer-strategy = "explicit"
+stable-dependencies = ["numpy"]
+frequent-dependencies = ["my-package"]
+```
+
+CLI assignments are repeatable and replace the corresponding TOML list.
+Names are Python distribution names, normalized for comparison. In `explicit`
+mode, unassigned packages, including shared transitive dependencies, belong to
+the frequent group. Each installed distribution belongs to exactly one group.
+Explicit assignments override history. A group with no packages produces no
+layer.
+
+The `history` strategy examines up to 20 first-parent commits that changed
+`uv.lock`; `--dependency-history-ref REF` selects a commit or ref instead of
+`HEAD`. It prints the resolved commit, evidence, and assignment reasons.
+For each historical snapshot, the uv lock graph is evaluated for the target
+environment, including markers and requested dependency extras. Packages with
+changed or missing target versions are frequent; consistently present,
+unchanged versions are stable. A snapshot that cannot identify a valid target
+graph fails explicitly. Git must be available, the lock must be tracked and
+unmodified without `assume-unchanged` or `skip-worktree` flags, the repository
+must not be shallow or partial, and at least two distinct lock snapshots must
+be available. Missing evidence is an error, not an inferred classification.
+
+Grouping currently supports only `uv.lock`: Poetry, Pipenv, PDM, plain
+requirements, and virtualenv sources are rejected rather than silently grouped.
+The single-layer mode still supports those sources as described above. Grouping
+installs the selected graph once, verifies distribution file ownership, and
+rejects collisions or unowned files. The application cannot overwrite the
+reserved `<workdir>/.python` directory. Namespace packages, console scripts,
+metadata and SBOM inventory remain part of the selected installation.
+
+A complete verified group-cache hit skips pip and package-index requests.
+The cache keys include the full manifest roots and extras, target environment,
+and type-stub setting; credentialed, query-bearing, and proxy sources remain
+explicit cache misses. When the lock changes, the full selection is staged and
+its wheel closure is verified again. An unchanged group may reuse its cached
+layer when the full roots are unchanged, and an unchanged layer digest can
+still reuse a registry blob. `--strip-type-stubs` applies before grouping, and
+`--squash` can flatten the grouped and application layers, at the cost of
+layer-level reuse. Grouping does not add build-time/dev dependency or
+project-extra selection ([#25](https://github.com/spboyer/pycontainer-build/issues/25)).
 
 ### Local base images
 
@@ -713,6 +869,22 @@ pycontainer build --tag app:v1 --base-image docker-archive:./python.tar:python:3
   in their image config,
   even if their name claims to be an official Python image. These settings are
   not required when dependency staging is disabled.
+
+### Base image trust
+
+Registry signature verification is **opt-in**. Configure
+`[build.base_image_trust]` to require Cosign or the supported strict Notation
+subset for one exact repository. Verification is bound to the resolved digest
+before base-image config or layer downloads; a required policy rejects local
+OCI and Docker archives. A dry run validates the policy's shape but does not
+verify an image. The Notation subset supports single-signer COSE_Sign1 and
+flattened JWS. Signature discovery uses pycontainer's registry credentials;
+verifiers receive only an isolated local layout and never registry
+credentials. Unsupported signature forms fail closed. No hosted private
+registry or registry-hosted post-expiry signature has been exercised.
+
+See [Base image trust](docs/base-image-trust.md) for configuration, verifier
+and trust-material setup, limitations, and opt-in real-provider checks.
 
 **Context Selection**:
 - `--include PATH` — Include a context-root-relative file or directory; repeat to select multiple paths instead of automatic discovery
@@ -775,10 +947,15 @@ error handling, and custom-directory inspection.
 - `--sbom [FORMAT]` — Generate an SBOM (defaults to `spdx`; accepts `spdx` or `cyclonedx`)
 - `--platform PLATFORM` — Target platform (`os/architecture[/variant]`, e.g.,
   `linux/arm64` or `linux/arm/v7`), or a comma-separated subset of
-  `linux/amd64,linux/arm64,linux/arm/v7` to build an OCI image index
+  `linux/amd64,linux/arm64,linux/arm/v7` to build an OCI image index.
+  Windows targets (any `windows/...` case or architecture) are rejected; see
+  [Current Limitations](README.md#-current-limitations)
 - `--stop-signal SIGNAL` — Image `StopSignal`, as a canonical Linux name such
   as `SIGTERM`, `SIGINT` or `SIGRTMIN+3`
 - `--volume PATH` — Declare an image volume (repeatable; absolute Linux path)
+- `--image-user USER[:GROUP]` — Image `User` (see [Process identity](#process-identity));
+  `--image-user ""` inherits the base value. `--user` remains an abbreviation
+  of the registry `--username` option
 - `--verbose` / `-v` — Detailed build progress
 - `--dry-run` — Preview build without creating artifacts
 - `--no-reproducible` — Disable deterministic builds
@@ -836,7 +1013,9 @@ The cache automatically:
 - Evicts old entries using LRU when size limit reached (default: 5GB)
 
 **Dependency layer reuse.** A whole staged dependency layer is reused only when
-its complete target closure is provably hash-pinned: a lockfile selection, or
+its complete target closure is provably hash-pinned: a lockfile selection
+(except PDM `static_urls` locks, which bypass cache reads and writes because
+the key does not yet record their artifact URLs), or
 requirements (including nested `-r`/`-c` files) where every requirement is
 `==`-pinned with `--hash`. A hit runs no pip install and makes no index requests,
 and yields the same layer digest, DiffID and SBOM inventory as a fresh build.
@@ -997,6 +1176,63 @@ volumes = ["/data", "/var/cache/app"]
   runtimes that read it, such as `docker stop`.
 - These are config fields, not OCI labels; `labels` are unaffected.
 
+#### Process identity
+
+`user` (`--image-user`) sets the OCI image config `User` field:
+
+```toml
+[build]
+user = "1000:1000"
+```
+
+- Accepted forms are the six OCI Linux forms: `user`, `uid`, `user:group`,
+  `uid:gid`, `uid:group` and `user:gid`. Empty components, more than one `:`,
+  surrounding whitespace and control or format characters are rejected before
+  any cache, pull or output side effect. Error messages describe the defect
+  without echoing the value.
+- When `user` is unset or `""`, the base image's `User` is inherited verbatim
+  (or omitted when the base has none). `--image-user` overrides the file value,
+  and `--image-user ""` clears it so the base value is inherited.
+- `--user` is still accepted as an abbreviation of the registry `--username`
+  option; use `--image-user` for the image identity.
+- Names are resolved by the container runtime inside the target image at run
+  time (for example from `/etc/passwd`); pycontainer does not check that they
+  exist. Specifying a group replaces the user's supplementary groups.
+- This is image metadata only: pycontainer does not change file ownership,
+  create users, enforce the identity or configure host/container UID or GID
+  mappings. OCI `uidMappings`/`gidMappings` remain out of scope (#162, #51).
+
+Opt-in runtime verification on Linux/WSL with Skopeo and a native
+`linux/amd64` Docker daemon:
+`PYTHONPATH=src timeout 600 python scripts/check_process_identity_runtime.py --evidence user-runtime.json`.
+This builds and starts all six forms plus unset/empty inheritance against the
+Debian Python base's `nobody`/`nogroup` accounts, checking actual process IDs
+without a `docker run --user` override. It is not part of default pytest or
+the release evidence gate; hermetic harness tests do not prove runtime behavior.
+Same-repository pull requests also run it on the native `linux/amd64` runner in
+`runtime-check.yml` and upload `process-identity-runtime-evidence`; `arm64` is
+not exercised.
+
+#### Health check (Docker metadata)
+
+An optional `[build.healthcheck]` table (`[tool.pycontainer.healthcheck]` in
+`pyproject.toml`) writes a Docker-compatible `Healthcheck` image-config object:
+
+```toml
+[build.healthcheck]
+mode = "exec"                      # or "none" to disable an inherited check
+command = ["/usr/local/bin/python", "/app/healthcheck.py"]
+interval-ms = 30000                # optional; also timeout-ms, start-period-ms
+retries = 3                        # optional
+```
+
+Without the table the base image's check is inherited unchanged; a configured
+table replaces the base object entirely. Unspecified timings are omitted so the
+runtime applies its defaults. The command runs without a shell and is not
+interpolated. Invalid settings fail before any pull or output. This is Docker
+Engine (Linux) metadata only; other runtimes and Kubernetes may ignore it. See
+[health-check metadata](docs/health-checks.md).
+
 `--config` also accepts a `pyproject.toml` whose settings live under
 `[tool.pycontainer]` (with `[tool.pycontainer.env]` and
 `[tool.pycontainer.labels]`), which is what `pycontainer import` generates.
@@ -1006,6 +1242,14 @@ one. A file passed explicitly that defines neither table (for example a
 misspelled `[biuld]`) is an error, not a silent fall-back to defaults. Poetry-only keys such as `push` are reported as unknown by
 `pycontainer build`; use `--push` instead. See
 [Dockerfile import](docs/dockerfile-import.md).
+
+```bash
+pycontainer import Dockerfile --format toml > imported.toml
+pycontainer import Dockerfile --strict --output pyproject.toml
+```
+
+TOML mode keeps the report on stderr. `--strict` rejects recorded warnings
+before writing `--output`; it does not prove complete Dockerfile equivalence.
 
 Optional `[build.security.kubernetes]` and `[build.security.oci]` tables
 (`[tool.pycontainer.security.*]` in `pyproject.toml`) write deployment
@@ -1046,8 +1290,21 @@ best-practice findings without a registry or container daemon. Use
 ```bash
 pycontainer validate image --output dist/image --format json
 pycontainer validate image --tag myapp:latest --platform linux/arm64
+pycontainer validate image --max-image-size-mb 500 --max-layer-size-mb 200
 pycontainer build --config pycontainer.toml --validate --push
 ```
+
+Each run reports the stored image size, largest layer and, during
+`build --validate`, base versus application/dependency contributions. These
+are stored blob sizes (base layers usually compressed, application layers
+uncompressed tar), not network transfer or cache reuse. Optional thresholds, set with
+the flags above or `max_image_size_mb` / `max_layer_size_mb` under
+`[build.validate]`, warn as PCB006 and PCB007 only when exceeded.
+CLI and TOML thresholds retain exact decimal precision; JSON reports them as
+decimal strings (or `null` when unset), not rounded floats. Excessive precision
+or magnitudes are rejected with exit 2; see the validation limits below.
+`BuildConfig` JSON snapshots retain decimal thresholds as exact strings too;
+an unoverridden TOML threshold must be a numeric literal, not a quoted string.
 
 Validation exits 0 below the requested severity threshold, 1 for findings at or
 above it, and 2 for usage, layout or integrity errors. Base-image provenance
@@ -1118,7 +1375,7 @@ in dry-run mode. Defaults are checked even when overridden.
 `output_dir`, `cache_dir`, `requirements_file`, `platform`, `stop_signal`,
 `volumes`, and the **values**
 of `env` and `labels`. Hyphenated setting aliases work too. Dictionary keys,
-SBOM formats, system-package declarations and other settings do not expand.
+SBOM formats, system-package declarations, `healthcheck` and other settings do not expand.
 `$$` escapes one literal dollar; bare `$NAME` stays literal. Inserted values
 are not rescanned, defaults do not reference other arguments, and no host
 environment lookup, expression evaluation or shell execution occurs.
@@ -1164,7 +1421,8 @@ exclude = "debug_tools/x86_only"
 pycontainer build --config pycontainer.toml --build-arg BUILD_MODE=dev --platform linux/arm64
 ```
 
-Use `[[tool.pycontainer.file-rules]]` in `pyproject.toml`. Each rule has
+Use `[[tool.pycontainer.file-rules]]` in `pyproject.toml`. File rules must be
+a list of tables; an empty list leaves selection unchanged. Each rule has
 exactly `when` plus one of `include` or `exclude` (a pattern or a non-empty
 list). A condition is one or more `NAME == "value"` or `NAME != "value"`
 comparisons joined by `and`; string values use double quotes and support only
@@ -1190,7 +1448,9 @@ rooted inside one fails unless that root is already excluded. Host
 Conda environments are never copied into the image. The selection is refreshed
 once per build and shared by framework detection, `--dry-run` (which reports the count and,
 with `-v`, each path), the app layer and the cache key; active rule sets are part
-of the cache identity. Selected file symlinks must use a relative target and
+of the cache identity. With grouped dependency layers, conditional includes
+cannot select files in the reserved `<workdir>/.python` tree.
+Selected file symlinks must use a relative target and
 resolve to another selected file inside the context; dangling, cyclic, absolute,
 escaping or unselected targets are rejected. Directory links and Windows
 junctions are never traversed; an include root through one is rejected unless
@@ -1292,6 +1552,15 @@ Known limitations and future enhancements:
 - **System packages** — Verification is advisory; installing apt/apk packages
   is not available. See [system packages](docs/system-packages.md).
 - **Registry access** — HTTPS by default; plain HTTP requires per-host opt-in. Docker `credsStore`/`credHelpers` are not read
+- **Windows images** — Not supported. Any build target whose OS is `windows`
+  (any case or architecture, alone or in a multi-platform list, from CLI,
+  TOML, build arguments, dev-loop commands or a mutated `BuildConfig`) fails
+  with `Windows image build targets are not supported` before cache, history,
+  base pulls, output writes or push. Linux images can still be built on
+  Windows hosts, and `pycontainer validate image` still inspects existing
+  Windows layouts. See [#247](https://github.com/spboyer/pycontainer-build/issues/247),
+  [#145](https://github.com/spboyer/pycontainer-build/issues/145) and
+  [#47](https://github.com/spboyer/pycontainer-build/issues/47).
 
 Multi-platform base images select an exact OS/architecture/variant match.
 If the platform omits a variant, the image must have one unambiguous match;
@@ -1365,6 +1634,15 @@ python -m pip install -e .
 
 ### Test a Build
 
+Repository CI keeps the Linux/Windows x Python 3.11/3.15 matrix and native
+amd64/arm64 runtime checks for code PRs and every main push. Documentation- or
+website-only PRs skip core jobs while retaining the separate website checks.
+Superseded same-PR/main tests runs are cancelled; manual and release-tag runs
+stay independent. An always-running CI gate checks selected job results, and
+main benchmarks skip documentation/website-only changes. See
+[current CI behavior](docs/TESTING.md#current-executable-checks) for exact paths,
+fork exceptions and runtime evidence requirements.
+
 ```bash
 # Create a test project
 mkdir test_app && cd test_app
@@ -1407,6 +1685,7 @@ This style is intentional for the experimental phase.
 - **[Azure Developer CLI Integration](docs/azd-integration.md)** — Deploy to Azure with azd
 - **[GitHub Actions Guide](docs/github-actions.md)** — Automate builds in CI/CD
 - **[Layer Analysis and Squashing](docs/layer-squashing.md)** — Opt-in layer report and builder-layer squashing trade-offs
+- **[SLSA Provenance](docs/provenance.md)** — Evidence, trust model and verification
 - **[Skaffold and Tilt](docs/skaffold-tilt.md)** — Custom-builder contracts for the Kubernetes inner loop
 - **[Registry Push Guide](docs/REGISTRY_PUSH.md)** — Pushing images, including [troubleshooting registry errors, rate limits and quotas](docs/REGISTRY_PUSH.md#registry-errors-rate-limits-and-quotas)
 - **[Registry Cleanup Guide](docs/REGISTRY_CLEANUP.md)** — Deleting images and pruning old versions, shared-digest hazards and registry garbage collection

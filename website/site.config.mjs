@@ -21,6 +21,7 @@ export const groups = [
       ['docs/pre-commit.md', 'docs/build/pre-commit', 'Pre-commit hook'],
       ['docs/dockerfile-import.md', 'docs/build/dockerfile-import', 'Dockerfile import'],
       ['docs/metadata.md', 'docs/build/metadata', 'Image metadata'],
+      ['docs/health-checks.md', 'docs/build/health-checks', 'Health-check metadata'],
       ['docs/multiple-tags.md', 'docs/build/multiple-tags', 'Multiple tags'],
       ['docs/layer-squashing.md', 'docs/build/layer-squashing', 'Layer squashing'],
       ['docs/build-history.md', 'docs/build/history', 'Build history'],
@@ -38,6 +39,7 @@ export const groups = [
     label: 'Integrations',
     pages: [
       ['docs/github-actions.md', 'docs/integrations/github-actions', 'GitHub Actions'],
+      ['docs/uv.md', 'docs/integrations/uv', 'uv'],
       ['docs/ci/gitlab.md', 'docs/integrations/gitlab', 'GitLab CI'],
       ['docs/ci/circleci.md', 'docs/integrations/circleci', 'CircleCI'],
       ['docs/ci/jenkins.md', 'docs/integrations/jenkins', 'Jenkins'],
@@ -51,6 +53,7 @@ export const groups = [
   {
     label: 'Security & reference',
     pages: [
+      ['docs/base-image-trust.md', 'docs/reference/base-image-trust', 'Base image trust'],
       ['docs/validation.md', 'docs/reference/validation', 'Validate OCI images'],
       ['docs/vulnerability-scanning.md', 'docs/reference/scanning', 'Vulnerability scanning'],
       ['docs/security-fragments.md', 'docs/reference/security', 'Runtime security fragments'],

@@ -1,6 +1,11 @@
+import io
 import json
 import math
+import os
+import subprocess
+import sys
 import tomllib
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +15,7 @@ from pycontainer.dockerfile_import import (
     merge_into_pyproject,
     parse_dockerfile,
     render_toml,
+    run_import,
 )
 
 SAMPLE = """\
@@ -217,12 +223,27 @@ def test_cli_refuses_overwrite_then_merges_with_force(tmp_path, monkeypatch, cap
         cli.main()
     assert exc.value.code == 1
     assert out.read_text() == '[project]\nname = "keep"\n'
-    assert "WARNING" in capsys.readouterr().out
+    report = (
+        f"Migration report for {dockerfile}\n\nImported settings: base_image, workdir\n\n"
+        "Warnings (1):\n  WARNING: Line 3: RUN unsupported: pycontainer does not "
+        "execute commands; install dependencies on the host and use include_deps = true / "
+        "requirements_file instead."
+    )
+    captured = capsys.readouterr()
+    assert captured.out == (
+        f"{report}\n\nRefusing to overwrite existing {out}; "
+        "use --force to merge, or copy this snippet:\n\n"
+        '[tool.pycontainer]\nbase_image = "python:3.12"\nworkdir = "/w"\n\n'
+    )
+    assert captured.err == ""
 
     monkeypatch.setattr("sys.argv", ["pycontainer", "import", str(dockerfile), "-o", str(out), "--force"])
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 0
+    captured = capsys.readouterr()
+    assert captured.out == f"{report}\n\nWrote {out}\n"
+    assert captured.err == ""
     data = tomllib.loads(out.read_text())
     assert data["project"]["name"] == "keep"
     assert data["tool"]["pycontainer"]["workdir"] == "/w"
@@ -243,6 +264,384 @@ def _run_cli(monkeypatch, argv):
     with pytest.raises(SystemExit) as exc:
         cli.main()
     return exc.value.code
+
+
+def test_default_import_report_remains_unchanged(tmp_path, monkeypatch, capsys):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(
+        'FROM python:3.12\nSHELL ["/bin/bash", "-c"]\nCMD echo $HOME\n',
+        encoding="utf-8",
+    )
+    expected = (
+        f"Migration report for {dockerfile}\n\n"
+        "Imported settings: base_image, cmd\n"
+        "  note: Line 3: CMD shell form converted to ['/bin/bash', '-c'] + command "
+        "(text kept verbatim; the shell must exist in the target image).\n"
+        "\nWarnings (1):\n"
+        "  WARNING: Line 2: SHELL ['/bin/bash', '-c'] applied only to later shell-form "
+        "CMD/ENTRYPOINT conversion; RUN is not executed, and the shell is not "
+        "recorded in the image config or inherited by images built from it.\n"
+        '\n[tool.pycontainer]\nbase_image = "python:3.12"\n'
+        'cmd = ["/bin/bash", "-c", "echo $$HOME"]\n\n'
+    )
+
+    message, code = run_import(dockerfile, None)
+    assert code == 0
+    assert message + "\n" == expected
+    for options in ([], ["--format", "text"]):
+        assert _run_cli(monkeypatch, ["import", str(dockerfile), *options]) == 0
+        captured = capsys.readouterr()
+        assert captured.out == expected
+        assert captured.err == ""
+
+
+def test_toml_stdout_is_utf8_and_reloads_when_redirected(tmp_path):
+    from pycontainer.config_loader import config_from_file
+
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(
+        'FROM python:3.12\nENV MESSAGE="caf\u00e9 \u96ea"\n'
+        'CMD ["sh", "-c", "echo $HOME"]\nRUN echo skipped\n',
+        encoding="utf-8",
+    )
+    output = tmp_path / "redirected.toml"
+    env = dict(os.environ, PYTHONIOENCODING="cp1252", PYTHONUTF8="0")
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    with output.open("wb") as stream:
+        completed = subprocess.run(
+            [sys.executable, "-m", "pycontainer.cli", "import", str(dockerfile), "--format", "toml"],
+            stdout=stream,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=45,
+        )
+
+    assert completed.returncode == 0, completed.stderr.decode("cp1252")
+    content = output.read_bytes()
+    assert content.endswith(b"\n") and not content.endswith(b"\n\n")
+    values = tomllib.loads(content.decode("utf-8"))["tool"]["pycontainer"]
+    assert values["env"] == {"MESSAGE": "caf\u00e9 \u96ea"}
+    assert values["cmd"] == ["sh", "-c", "echo $$HOME"]
+    assert config_from_file(output).cmd == ["sh", "-c", "echo $HOME"]
+    report = completed.stderr.decode("cp1252")
+    assert "Migration report" in report and "Line 4: RUN unsupported" in report
+    assert "[tool.pycontainer]" not in report
+
+
+@pytest.mark.parametrize("existing", [None, '[project]\nname = "keep"\n'])
+def test_toml_output_file_matches_text_mode(tmp_path, monkeypatch, capsys, existing):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM python:3.12\nRUN echo skipped\n", encoding="utf-8")
+    text_output = tmp_path / "text.toml"
+    toml_output = tmp_path / "toml.toml"
+    options = []
+    if existing is not None:
+        for path in (text_output, toml_output):
+            path.write_text(existing, encoding="utf-8")
+        options.append("--force")
+
+    assert _run_cli(monkeypatch, ["import", str(dockerfile), "-o", str(text_output), *options]) == 0
+    text_report = capsys.readouterr()
+    assert "Wrote " in text_report.out and text_report.err == ""
+    assert _run_cli(monkeypatch, [
+        "import", str(dockerfile), "-o", str(toml_output), "--format", "toml", *options
+    ]) == 0
+    toml_report = capsys.readouterr()
+    assert toml_report.out == ""
+    assert "Wrote " in toml_report.err and "RUN unsupported" in toml_report.err
+    assert toml_output.read_bytes() == text_output.read_bytes()
+    assert tomllib.loads(toml_output.read_text(encoding="utf-8"))["tool"]["pycontainer"]["base_image"] == "python:3.12"
+
+
+def test_toml_refusal_has_no_stdout_or_file_changes(tmp_path, monkeypatch, capsys):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM python:3.12\n", encoding="utf-8")
+    output = tmp_path / "pyproject.toml"
+    original = b'[project]\r\nname = "keep"\r\n'
+    output.write_bytes(original)
+
+    assert _run_cli(monkeypatch, [
+        "import", str(dockerfile), "-o", str(output), "--format", "toml"
+    ]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Refusing to overwrite" in captured.err
+    assert "[tool.pycontainer]" not in captured.err
+    assert output.read_bytes() == original
+
+
+def test_toml_output_supports_text_only_stdout(tmp_path, monkeypatch):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM python:3.12\n", encoding="utf-8")
+    stdout, stderr = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    assert _run_cli(monkeypatch, ["import", str(dockerfile), "--format", "toml"]) == 0
+    assert tomllib.loads(stdout.getvalue())["tool"]["pycontainer"]["base_image"] == "python:3.12"
+    assert "Migration report" in stderr.getvalue()
+
+
+@pytest.mark.parametrize("output_format", ["text", "toml"])
+@pytest.mark.parametrize(
+    ("text", "warning"),
+    [
+        ("FROM python:3.12\nRUN echo skipped\n", "RUN unsupported"),
+        ("FROM python:3.12\nCOPY . /app\n", "COPY unsupported"),
+        ("FROM python:3.12 AS build\nFROM build\n", "Multi-stage build"),
+        ("FROM python:3.12\nENV MODE=$MISSING\n", "undefined variable MISSING"),
+        ("ARG VERSION\nFROM python:3.12\n", "ARG VERSION has no default"),
+        ("ARG VERSION=$MISSING\nFROM python:3.12\n", "ARG VERSION references undefined variable MISSING"),
+        ("FROM python:3.12\nARG VERSION=$MISSING\n", "ARG VERSION references undefined variable MISSING"),
+        ("FROM --platform=$MISSING python:3.12\n", "FROM --platform could not resolve ARG MISSING"),
+        ("FROM --platform=$TARGETPLATFORM python:3.12\n", "FROM --platform could not resolve ARG TARGETPLATFORM"),
+        ("FROM --platform=$BUILDPLATFORM python:3.12\n", "FROM --platform could not resolve ARG BUILDPLATFORM"),
+        (
+            "ARG VERSION=3.12\nFROM python:3.12\nARG VERSION\nENV VERSION=$VERSION\n",
+            "ARG VERSION has no explicit default",
+        ),
+        (
+            "ARG MAJOR=3\nARG VERSION=${MAJOR}.12\nFROM python:${VERSION}\n",
+            "ARG VERSION default expansion is not verified",
+        ),
+        ('FROM python:3.12\nSHELL ["/bin/bash", "-c"]\nCMD echo hi\n', "SHELL"),
+        ("FROM python:3.12\nSHELL []\n", "SHELL must be"),
+        ("FROM gcr.io/distroless/python3\nCMD python app.py\n", "distroless"),
+        ("FROM python:3.12\nEXPOSE 53/udp\n", "UDP"),
+    ],
+)
+def test_strict_rejects_warnings_without_creating_output(
+    tmp_path, monkeypatch, capsys, output_format, text, warning
+):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(text, encoding="utf-8")
+    output = tmp_path / "pyproject.toml"
+
+    assert _run_cli(monkeypatch, [
+        "import", str(dockerfile), "-o", str(output), "--format", output_format, "--strict"
+    ]) == 3
+    captured = capsys.readouterr()
+    report = captured.out if output_format == "text" else captured.err
+    assert warning in report and "Strict mode" in report
+    assert "[tool.pycontainer]" not in captured.out
+    if output_format == "toml":
+        assert captured.out == ""
+    else:
+        assert captured.err == ""
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("original", "force"),
+    [
+        (b'[project]\r\nname = "keep"\r\n', False),
+        (b'[project]\r\nname = "keep"\r\n', True),
+        (b'[build]\r\nbase_image = "old"\r\n', True),
+        (b"not valid TOML\n", True),
+    ],
+)
+def test_strict_warning_precedes_overwrite_and_merge_checks(
+    tmp_path, monkeypatch, capsys, original, force
+):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM python:3.12\nRUN echo skipped\n", encoding="utf-8")
+    output = tmp_path / "pyproject.toml"
+    output.write_bytes(original)
+    options = ["--force"] if force else []
+
+    assert _run_cli(monkeypatch, [
+        "import", str(dockerfile), "-o", str(output), "--format", "toml", "--strict", *options
+    ]) == 3
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "RUN unsupported" in captured.err and "Strict mode" in captured.err
+    assert output.read_bytes() == original
+
+
+def test_strict_warning_does_not_inspect_destination(tmp_path, monkeypatch, capsys):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM python:3.12\nRUN echo skipped\n", encoding="utf-8")
+    output = tmp_path / "pyproject.toml"
+    output.write_bytes(b"existing")
+    original_exists = Path.exists
+
+    def checked_exists(path):
+        if path == output:
+            raise AssertionError("strict rejection must not inspect the destination")
+        return original_exists(path)
+
+    monkeypatch.setattr(Path, "exists", checked_exists)
+    assert _run_cli(monkeypatch, [
+        "import", str(dockerfile), "-o", str(output), "--format", "toml", "--strict", "--force"
+    ]) == 3
+    assert "RUN unsupported" in capsys.readouterr().err
+    assert output.read_bytes() == b"existing"
+
+
+@pytest.mark.parametrize("output_format", ["text", "toml"])
+def test_strict_warning_without_output_does_not_emit_config(tmp_path, monkeypatch, capsys, output_format):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM python:3.12\nRUN echo skipped\n", encoding="utf-8")
+
+    assert _run_cli(monkeypatch, [
+        "import", str(dockerfile), "--format", output_format, "--strict"
+    ]) == 3
+    captured = capsys.readouterr()
+    assert "[tool.pycontainer]" not in captured.out
+    assert "RUN unsupported" in (captured.err if output_format == "toml" else captured.out)
+
+
+@pytest.mark.parametrize("write_file", [False, True])
+def test_strict_allows_notes_and_shell_override(tmp_path, monkeypatch, capsys, write_file):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM python:3.12\nCMD echo hello\n", encoding="utf-8")
+    output = tmp_path / "pyproject.toml"
+    options = ["-o", str(output)] if write_file else []
+
+    assert _run_cli(monkeypatch, [
+        "import", str(dockerfile), "--format", "toml", "--strict",
+        "--shell", '["/bin/bash", "-c"]', *options,
+    ]) == 0
+    captured = capsys.readouterr()
+    assert "note:" in captured.err and "No warnings." in captured.err
+    content = output.read_text(encoding="utf-8") if write_file else captured.out
+    assert tomllib.loads(content)["tool"]["pycontainer"]["cmd"] == ["/bin/bash", "-c", "echo hello"]
+    if write_file:
+        assert captured.out == ""
+
+
+@pytest.mark.parametrize("declaration", ["ARG VERSION", "ARG VERSION=$MISSING"])
+def test_strict_accepts_explicit_build_arg(tmp_path, monkeypatch, capsys, declaration):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(
+        f"{declaration}\nFROM python:${{VERSION}}\n{declaration}\nENV VERSION=$VERSION\n",
+        encoding="utf-8",
+    )
+
+    assert _run_cli(monkeypatch, [
+        "import", str(dockerfile), "--format", "toml", "--strict", "--build-arg", "VERSION=3.12"
+    ]) == 0
+    captured = capsys.readouterr()
+    values = tomllib.loads(captured.out)["tool"]["pycontainer"]
+    assert values["base_image"] == "python:3.12"
+    assert values["env"] == {"VERSION": "3.12"}
+    assert "No warnings." in captured.err
+
+
+@pytest.mark.parametrize("value", ["VERSION", "=3.12", "INVALID-KEY=3.12"])
+def test_strict_rejects_malformed_build_arg_before_writing(
+    tmp_path, monkeypatch, capsys, value
+):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("ARG VERSION\nFROM python:${VERSION}\n", encoding="utf-8")
+    output = tmp_path / "pyproject.toml"
+    original = b'[project]\nname = "keep"\n'
+    output.write_bytes(original)
+
+    assert _run_cli(monkeypatch, [
+        "import", str(dockerfile), "--format", "toml", "--strict",
+        "--build-arg", value, "--output", str(output), "--force",
+    ]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and "--build-arg requires KEY=VALUE" in captured.err
+    assert output.read_bytes() == original
+
+
+def test_strict_accepts_explicit_empty_build_arg(tmp_path, monkeypatch, capsys):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("ARG VERSION\nFROM python:3.12\nENV VERSION=$VERSION\n", encoding="utf-8")
+
+    assert _run_cli(monkeypatch, [
+        "import", str(dockerfile), "--format", "toml", "--strict", "--build-arg", "VERSION="
+    ]) == 0
+    captured = capsys.readouterr()
+    assert tomllib.loads(captured.out)["tool"]["pycontainer"]["env"] == {"VERSION": ""}
+    assert "No warnings." in captured.err
+
+
+@pytest.mark.parametrize(
+    ("prefix", "declaration"),
+    [
+        ("", r"ARG VERSION=\$BASE"),
+        ("# escape=`\n", "ARG VERSION=`$BASE"),
+    ],
+)
+@pytest.mark.parametrize("scope", ["global", "stage"])
+def test_strict_rejects_unverified_escaped_arg_defaults(
+    tmp_path, monkeypatch, capsys, prefix, declaration, scope
+):
+    dockerfile = tmp_path / "Dockerfile"
+    arguments = f"ARG BASE=wrong\n{declaration}\n"
+    text = (
+        f"{prefix}{arguments}FROM python:3.12\nENV VERSION=$VERSION\n"
+        if scope == "global"
+        else f"{prefix}FROM python:3.12\n{arguments}ENV VERSION=$VERSION\n"
+    )
+    dockerfile.write_text(text, encoding="utf-8")
+
+    assert _run_cli(monkeypatch, [
+        "import", str(dockerfile), "--format", "toml", "--strict"
+    ]) == 3
+    captured = capsys.readouterr()
+    assert captured.out == "" and "ARG VERSION has an escaped dollar" in captured.err
+
+    assert _run_cli(monkeypatch, [
+        "import", str(dockerfile), "--format", "toml", "--strict",
+        "--build-arg", "VERSION=explicit",
+    ]) == 0
+    captured = capsys.readouterr()
+    assert tomllib.loads(captured.out)["tool"]["pycontainer"]["env"] == {"VERSION": "explicit"}
+
+
+@pytest.mark.parametrize("options", [[], ["--build-arg", "VERSION"]])
+def test_non_strict_bare_arg_report_remains_unchanged(tmp_path, monkeypatch, capsys, options):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("ARG VERSION\nFROM python:${VERSION}\n", encoding="utf-8")
+
+    assert _run_cli(monkeypatch, ["import", str(dockerfile), *options]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == (
+        f"Migration report for {dockerfile}\n\nImported settings: base_image\n\nNo warnings.\n\n"
+        '[tool.pycontainer]\nbase_image = "python:"\n\n'
+    )
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize(
+    ("original", "options", "expected_code", "error"),
+    [
+        (b'[project]\nname = "keep"\n', [], 1, "Refusing to overwrite"),
+        (b'[build]\nbase_image = "old"\n', ["--force"], 2, "already defines [build]"),
+    ],
+)
+def test_strict_without_warnings_keeps_output_safeguards(
+    tmp_path, monkeypatch, capsys, original, options, expected_code, error
+):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM python:3.12\n", encoding="utf-8")
+    output = tmp_path / "pyproject.toml"
+    output.write_bytes(original)
+
+    assert _run_cli(monkeypatch, [
+        "import", str(dockerfile), "-o", str(output), "--format", "toml", "--strict", *options
+    ]) == expected_code
+    captured = capsys.readouterr()
+    assert captured.out == "" and error in captured.err
+    assert output.read_bytes() == original
+
+
+def test_strict_parse_error_still_exits_two(tmp_path, monkeypatch, capsys):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("RUN echo missing-from\n", encoding="utf-8")
+    output = tmp_path / "pyproject.toml"
+
+    assert _run_cli(monkeypatch, [
+        "import", str(dockerfile), "-o", str(output), "--format", "toml", "--strict"
+    ]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "FROM" in captured.err
+    assert not output.exists()
 
 
 def test_imported_config_is_consumed_by_build_cli(tmp_path, monkeypatch):

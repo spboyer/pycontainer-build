@@ -516,12 +516,14 @@ def test_locked_cache_reuses_only_matching_multi_platform_closures(
     ] == cold_images
 
 
-def test_locked_arm_v7_rejects_incompatible_platform_wheel(tmp_path, monkeypatch):
+def test_locked_arm_v7_rejects_incompatible_platform_wheel(tmp_path, monkeypatch, request):
     from test_dependency_staging import _write_named_wheel
-    from test_lockfiles import _write_target_marker_uv_project
+    from test_lockfiles import _SimpleIndex, _write_target_marker_uv_project
 
     ctx = tmp_path / "ctx"
-    _write_target_marker_uv_project(ctx)
+    index = _SimpleIndex()
+    request.addfinalizer(index.close)
+    _write_target_marker_uv_project(ctx, registry=index.url)
     wheelhouse = ctx / "wheelhouse"
     arm_wheel = wheelhouse / "marker_root_armv7-1.0-py3-none-manylinux2014_armv7l.whl"
     _write_named_wheel(wheelhouse, "marker-root-armv7", tag="py3-none-manylinux2014_x86_64")
@@ -537,8 +539,10 @@ def test_locked_arm_v7_rejects_incompatible_platform_wheel(tmp_path, monkeypatch
         encoding="utf-8",
     )
     arm_wheel.unlink()
-    monkeypatch.setenv("PIP_NO_INDEX", "1")
-    monkeypatch.setenv("PIP_FIND_LINKS", str(wheelhouse))
+    for wheel in wheelhouse.glob("*.whl"):
+        index.add(wheel)
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
     builder = _builder(
         tmp_path, monkeypatch, FakeBaseRegistry(platforms=("arm/v7",)),
         ctx=ctx, include_deps=True, platform="linux/arm/v7",
@@ -546,6 +550,8 @@ def test_locked_arm_v7_rejects_incompatible_platform_wheel(tmp_path, monkeypatch
 
     with pytest.raises(RuntimeError, match="linux/arm/v7"):
         builder.build()
+    assert "/simple/marker-root-armv7/" in index.requests
+    assert not any(path.startswith("/files/marker_root_armv7-") for path in index.requests)
     assert not (tmp_path / "out" / "index.json").exists()
 
 
@@ -680,6 +686,91 @@ def test_builds_verified_index_with_pinned_base(tmp_path, monkeypatch):
     # one resolved, without another top-level manifest request.
     top_level = [call for call in registry.manifest_calls if call[0] in ("3.11-slim", registry.index_digest)]
     assert top_level == [("3.11-slim", {"expected_digest": None})]
+
+
+@pytest.mark.parametrize("reject_second", [False, True])
+@pytest.mark.parametrize("squash", [False, True])
+def test_required_trust_pins_verified_index_for_every_platform(
+    tmp_path, monkeypatch, reject_second, squash
+):
+    registry = FakeBaseRegistry()
+    events = []
+    root = registry.manifests[registry.index_digest]
+    children = json.loads(root)["manifests"]
+    policy = {
+        "provider": "cosign",
+        "repository": "registry.example/library/python",
+        "identity": "builder@example.com",
+        "issuer": "https://issuer.example",
+    }
+
+    class Client:
+        registry = "registry.example"
+        repository = "library/python"
+
+        def pull_manifest_bytes(self, reference, expected_digest=None, expected_size=None):
+            events.append(("manifest", reference))
+            body = registry.manifests[reference]
+            digest = _digest(body)
+            if expected_digest is not None and digest != expected_digest:
+                raise RegistryRequestError("manifest digest mismatch")
+            if expected_size is not None and len(body) != expected_size:
+                raise RegistryRequestError("manifest size mismatch")
+            return json.loads(body), digest, body
+
+        def pull_blob(self, digest, path, expected_size):
+            events.append(("blob", digest))
+            content = registry.blobs[digest]
+            assert len(content) == expected_size
+            path.write_bytes(content)
+
+    client = Client()
+    _install_fake_deps(monkeypatch)
+    ctx = _context(tmp_path, requirements=True)
+    builder = _builder(
+        tmp_path, monkeypatch, registry, base_image_trust=policy,
+        ctx=ctx, include_deps=True, squash=squash,
+    )
+
+    def create_client(*args, **kwargs):
+        assert kwargs["strict_auth"] is True
+        return client
+
+    def verify(policy, repository, digest, manifest, manifest_bytes, source):
+        assert source is client
+        assert repository == "registry.example/library/python"
+        assert digest == registry.index_digest
+        assert manifest_bytes == root
+        events.append(("verify", digest))
+        registry.manifests["3.11-slim"] = b'{"retargeted":true}'
+        if reject_second and sum(event[0] == "verify" for event in events) == 2:
+            raise RuntimeError("signature rejected")
+
+    monkeypatch.setattr(builder_module, "RegistryClient", create_client)
+    monkeypatch.setattr(builder_module, "verify_base_image", verify)
+    if reject_second:
+        with pytest.raises(RuntimeError, match="signature rejected"):
+            builder.build()
+        assert not (tmp_path / "out" / "index.json").exists()
+    else:
+        builder.build()
+        for image, child in zip(builder.platform_images, children):
+            base = json.loads(registry.manifests[child["digest"]])
+            assert image.layers[0].digest == base["layers"][0]["digest"]
+            assert image.app_layer_count == (1 if squash else 2)
+
+    assert [event for event in events if event[0] == "verify"] == [
+        ("verify", registry.index_digest), ("verify", registry.index_digest)
+    ]
+    assert [event for event in events if event[0] == "manifest"] == (
+        [("manifest", "3.11-slim"), ("manifest", children[0]["digest"])]
+        + ([] if reject_second else [("manifest", children[1]["digest"])])
+    )
+    second_verify = max(i for i, event in enumerate(events) if event[0] == "verify")
+    if reject_second:
+        assert second_verify == len(events) - 1
+    else:
+        assert events[second_verify + 1] == ("manifest", children[1]["digest"])
 
 
 def test_multi_platform_annotations_preserve_refs_digests_and_runtime(

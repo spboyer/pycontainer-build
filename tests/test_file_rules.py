@@ -53,6 +53,20 @@ def _selected(config):
 DEV_TOOLS = {"when": 'BUILD_MODE == "dev"', "include": "debug_tools/**"}
 
 
+@pytest.mark.parametrize("module", ["pycontainer.config", "pycontainer.file_rules", "pycontainer.oci"])
+def test_conditional_rules_and_oci_import_in_any_order(module):
+    code = (
+        f"import {module}; "
+        "from pycontainer.config import BuildConfig; "
+        "config = BuildConfig(build_args={'MODE': 'dev'}, "
+        "file_rules=[{'when': 'MODE == \"dev\"', 'include': 'debug/**'}], "
+        "healthcheck={'mode': 'none'}); "
+        "assert config._conditional_includes == ('debug/**',)"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize(
     ("expression", "expected"),
     [
@@ -112,6 +126,17 @@ def test_malformed_or_unknown_conditions_fail(expression, message):
 def test_invalid_rules_fail_even_when_inactive(rule, message):
     with pytest.raises(ValueError, match=message):
         evaluate_file_rules([rule], {"M": "other"}, "linux/amd64")
+
+
+@pytest.mark.parametrize("rules", [None, {}, "", 0, False])
+def test_build_config_rejects_empty_non_list_rules(rules):
+    with pytest.raises(ValueError, match="file_rules must be a list of tables"):
+        BuildConfig(file_rules=rules)
+
+
+def test_empty_rules_allow_multi_platform():
+    config = BuildConfig(platform="linux/amd64,linux/arm64", file_rules=[])
+    assert config.target_platforms() == ["linux/amd64", "linux/arm64"]
 
 
 def test_ambient_environment_is_never_read(tmp_path, monkeypatch):

@@ -66,6 +66,53 @@ generate-sbom = true
     assert logging_levels == [logging.DEBUG]
 
 
+def test_cli_preserves_required_base_image_trust(tmp_path, monkeypatch):
+    config_path = tmp_path / "pycontainer.toml"
+    config_path.write_text(
+        '[build]\nbase_image = "registry.example/team/base:v1"\n'
+        '[build.base_image_trust]\nprovider = "cosign"\n'
+        'repository = "registry.example/team/base"\n'
+        'identity = "builder@example.com"\nissuer = "https://issuer.example"\n'
+    )
+
+    config = _capture_config(monkeypatch, ["build", "--config", str(config_path)])
+
+    assert config.base_image_trust == {
+        "provider": "cosign",
+        "repository": "registry.example/team/base",
+        "identity": "builder@example.com",
+        "issuer": "https://issuer.example",
+    }
+
+
+def test_cli_accepts_base_image_trust_with_other_build_options(tmp_path, monkeypatch):
+    config_path = tmp_path / "pycontainer.toml"
+    config_path.write_text(
+        '[build]\nbase_image = "registry.example/team/base:v1"\n'
+        'record_history = true\nhistory_dir = "history"\n'
+        'scan = true\nscan_threshold = "critical"\n'
+        '[build.base_image_trust]\nprovider = "cosign"\n'
+        'repository = "registry.example/team/base"\n'
+        'identity = "builder@example.com"\nissuer = "https://issuer.example"\n'
+        '[build.security.kubernetes]\nread-only-root-filesystem = true\n'
+        '[build.manifest_annotations]\nsource = "manifest"\n'
+        '[build.index_annotations]\nsource = "index"\n'
+    )
+
+    config = _capture_config(monkeypatch, ["build", "--config", str(config_path)])
+
+    assert config.base_image_trust["repository"] == "registry.example/team/base"
+    assert config.record_history is True
+    assert config.history_dir == "history"
+    assert config.scan is True
+    assert config.scan_threshold == "critical"
+    assert config.manifest_annotations == {"source": "manifest"}
+    assert config.index_annotations == {"source": "index"}
+    assert render_security_fragments(config.security, str(tmp_path)) == {
+        KUBERNETES_FRAGMENT: {"readOnlyRootFilesystem": True}
+    }
+
+
 def test_scan_config_preserved_and_cli_policy_override(tmp_path, monkeypatch):
     path = tmp_path / "scan.toml"
     path.write_text("""
@@ -198,6 +245,24 @@ def test_cli_platform_override_is_used_for_security_validation(tmp_path, monkeyp
     assert "Linux targets only" in capsys.readouterr().err
 
 
+def test_cli_preserves_or_overrides_provenance_with_security_config(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        "[build]\nprovenance = true\n"
+        "[build.security.kubernetes]\nread-only-root-filesystem = true\n"
+    )
+    config = _capture_config(monkeypatch, ["build", "--config", str(config_path)])
+    assert config.provenance is True
+    assert render_security_fragments(config.security, str(tmp_path)) == {
+        KUBERNETES_FRAGMENT: {"readOnlyRootFilesystem": True}
+    }
+
+    config = _capture_config(
+        monkeypatch, ["build", "--config", str(config_path), "--no-provenance"]
+    )
+    assert config.provenance is False
+
+
 def test_cli_build_config_ignores_unrelated_scalar_tool_key(tmp_path, monkeypatch):
     config_path = tmp_path / "config.toml"
     config_path.write_text('tool = "standalone"\n[build]\nbase_image = "python:3.12"\n')
@@ -237,6 +302,47 @@ exclude-defaults = true
     assert config.include_paths == ["app.py", "pyproject.toml"]
     assert config.exclude_paths == ["artifacts/**"]
     assert config.exclude_defaults is False
+
+
+def test_cli_dependency_group_options_preserve_and_override_config(tmp_path, monkeypatch):
+    config_path = tmp_path / "pycontainer.toml"
+    config_path.write_text(
+        """
+[build]
+include-deps = true
+dependency-layer-strategy = "explicit"
+stable-dependencies = ["stable-from-file"]
+frequent-dependencies = ["frequent-from-file"]
+"""
+    )
+
+    config = _capture_config(monkeypatch, ["build", "--config", str(config_path)])
+    assert config.dependency_layer_strategy == "explicit"
+    assert config.stable_dependencies == ["stable-from-file"]
+    assert config.frequent_dependencies == ["frequent-from-file"]
+
+    config = _capture_config(
+        monkeypatch,
+        [
+            "build",
+            "--config",
+            str(config_path),
+            "--dependency-layer-strategy",
+            "history",
+            "--dependency-history-ref",
+            "release-tag",
+            "--stable-dependency",
+            "stable-a",
+            "--stable-dependency",
+            "stable-b",
+            "--frequent-dependency",
+            "frequent-cli",
+        ],
+    )
+    assert config.dependency_layer_strategy == "history"
+    assert config.dependency_history_ref == "release-tag"
+    assert config.stable_dependencies == ["stable-a", "stable-b"]
+    assert config.frequent_dependencies == ["frequent-cli"]
 
 
 def test_cli_uses_build_config_defaults_without_a_config_file(monkeypatch):
@@ -419,3 +525,57 @@ def test_cli_status_output_survives_legacy_redirected_encoding(monkeypatch):
 
     stdout.flush()
     assert b"? Dependency layer created" in stdout.buffer.getvalue()
+
+
+def test_cli_signing_settings_use_toml_and_explicit_overrides(tmp_path, monkeypatch):
+    config_path = tmp_path / "pycontainer.toml"
+    config_path.write_text(
+        '[build]\nsign = true\nsign-provider = "notation"\nsign-key = "release"\n'
+    )
+    configs = []
+
+    class FakeImageBuilder:
+        def __init__(self, config):
+            configs.append(config)
+
+        def build(self):
+            return "layout"
+
+        def push(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(cli, "ImageBuilder", FakeImageBuilder)
+    _run_cli(
+        monkeypatch,
+        [
+            "build", "--config", str(config_path), "--push",
+            "--sign-timestamp-url", "https://tsa.example",
+            "--sign-timestamp-root-cert", "root.pem",
+            "--sign-signature-format", "cose",
+            "--squash", "--analyze-layers",
+        ],
+    )
+    assert configs[-1].sign is True
+    assert configs[-1].sign_provider == "notation"
+    assert configs[-1].sign_key == "release"
+    assert configs[-1].sign_timestamp_url == "https://tsa.example"
+    assert configs[-1].sign_timestamp_root_cert == "root.pem"
+    assert configs[-1].sign_signature_format == "cose"
+    assert configs[-1].squash is True
+    assert configs[-1].analyze_layers is True
+
+    _run_cli(monkeypatch, ["build", "--config", str(config_path), "--no-sign"])
+    assert configs[-1].sign is False
+
+
+@pytest.mark.parametrize("extra", [[], ["--push", "--dry-run"]])
+def test_cli_rejects_local_only_or_dry_run_signing(monkeypatch, capsys, extra):
+    class FakeImageBuilder:
+        def __init__(self, config):
+            pytest.fail("invalid signing request must fail before building")
+
+    monkeypatch.setattr(cli, "ImageBuilder", FakeImageBuilder)
+    with pytest.raises(SystemExit) as error:
+        _run_cli(monkeypatch, ["build", "--sign", "--sign-provider", "cosign", *extra])
+    assert error.value.code == 2
+    assert "sign" in capsys.readouterr().err.lower()
