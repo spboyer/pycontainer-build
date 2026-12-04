@@ -285,6 +285,35 @@ DEFAULT_REQUIREMENTS_FILE = "requirements.txt"
 
 logger=logging.getLogger(__name__)
 
+def write_app_files(tar, files, workdir: str, reproducible: bool, opener=None) -> List[Tuple[Path, Path]]:
+    """Write application files to ``tar`` exactly as the application layer stores them.
+
+    ``opener`` replaces ``open(path, "rb")`` so callers can observe the content as it is written.
+    Returns the written files in member order, for ``emitted_hardlinks``.
+    """
+    opener = opener or (lambda path, _info: open(path, "rb"))
+    written = []
+    for abs_path, rel in ordered_app_files(files, reproducible):
+        info = tar.gettarinfo(abs_path, arcname=app_layer_arcname(workdir, rel))
+        if info is None:
+            raise ValueError(f"Selected application file {rel.as_posix()!r} has an unsupported type.")
+        written.append((abs_path, rel))
+        if info.issym():
+            info.linkname = info.linkname.replace(os.sep, "/")
+        if reproducible:
+            info.mtime = 0
+            info.uid = 0
+            info.gid = 0
+            info.uname = "root"
+            info.gname = "root"
+        if info.isreg():
+            with opener(abs_path, info) as source:
+                tar.addfile(info, source)
+        else:
+            tar.addfile(info)
+    return written
+
+
 UNCOMPRESSED_LAYER_MEDIA_TYPE = "application/vnd.oci.image.layer.v1.tar"
 SQUASH_HISTORY_CREATOR = "pycontainer-build --squash"
 
@@ -2839,27 +2868,11 @@ class ImageBuilder:
 
     def _write_app_layer(self, layers_dir, files, identity, include_paths):
         tmp=_create_temporary_file(layers_dir,"app-layer")
-        files_sorted=ordered_app_files(files, self.config.reproducible)
         uses_remote_cache=self.remote_cache_from or self.remote_cache_to
         try:
             with tarfile.open(tmp,'w') as tar:
-                for abs_path, rel in files_sorted:
-                    arc=app_layer_arcname(self.config.workdir, rel)
-                    tarinfo=tar.gettarinfo(abs_path, arcname=arc)
-                    if tarinfo.issym():
-                        tarinfo.linkname=tarinfo.linkname.replace(os.sep, "/")
-                    if self.config.reproducible:
-                        tarinfo.mtime=0
-                        tarinfo.uid=0
-                        tarinfo.gid=0
-                        tarinfo.uname="root"
-                        tarinfo.gname="root"
-                    if tarinfo.isfile():
-                        with open(abs_path, 'rb') as f:
-                            tar.addfile(tarinfo, f)
-                    else:
-                        tar.addfile(tarinfo)
-                hardlinks=emitted_hardlinks(files_sorted, tar.getmembers())
+                written=write_app_files(tar, files, self.config.workdir, self.config.reproducible)
+                hardlinks=emitted_hardlinks(written, tar.getmembers())
             if uses_remote_cache:
                 self._verify_app_identity(
                     files, identity, include_paths, hardlinks=hardlinks

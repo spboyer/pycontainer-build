@@ -30,7 +30,9 @@ from pycontainer.auth import (
 from pycontainer.blob_store import BlobIntegrityError
 from pycontainer.builder import ImageBuilder
 from pycontainer.config import BuildConfig
+from pycontainer.fs_utils import select_context_files
 from pycontainer.history import BuildHistory
+from pycontainer.preview import plan_app_layer
 from pycontainer.registry_client import (
     RegistryAuthenticationError,
     RegistryClient,
@@ -304,6 +306,32 @@ def test_cold_export_then_warm_import_skips_rebuild(tmp_path, registry, monkeypa
     local = _app_layer(reader, tmp_path, "reader-local")
     assert local.digest == cold.digest
     assert registry.requests == []
+
+
+@pytest.mark.parametrize("hardlinked", [False, True])
+def test_preview_matches_exported_and_imported_app_layer(tmp_path, registry, monkeypatch, hardlinked):
+    writer = _builder(tmp_path, "writer", cache_to=CACHE_SPEC, include_paths=["app.py", "copy.py"])
+    context = Path(writer.config.context_dir)
+    source, copy = context / "app.py", context / "copy.py"
+    if hardlinked:
+        try:
+            os.link(source, copy)
+        except OSError as error:
+            pytest.skip(f"Hard links are unavailable: {error}")
+    else:
+        copy.write_bytes(source.read_bytes())
+
+    exported = _app_layer(writer, tmp_path, "writer")
+    files = select_context_files(context, writer.context_include_paths, writer.context_excludes)
+    planned_digest, _ = plan_app_layer(files, writer.config.workdir, writer.config.reproducible)
+    assert planned_digest == exported.digest
+    with tarfile.open(exported.tar_path) as archive:
+        assert archive.getmember("app/copy.py").islnk() == hardlinked
+
+    reader = _builder(tmp_path, "reader", cache_from=CACHE_SPEC, include_paths=["app.py", "copy.py"])
+    _forbid_tar_build(monkeypatch)
+    imported = _app_layer(reader, tmp_path, "reader")
+    assert imported.digest == planned_digest
 
 
 def test_remote_cache_preserves_build_argument_namespace_and_private_paths(
