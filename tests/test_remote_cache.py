@@ -1837,8 +1837,9 @@ def test_cache_registry_credentials_are_scoped_to_the_actual_host(
     monkeypatch.setattr(
         auth_module,
         "get_default_auth_provider",
-        lambda **options: ChainAuthProvider([
-            EnvironmentAuthProvider(**options), AzureCLIAuthProvider()
+        lambda *, include_generic_environment=True, log_redact=None: ChainAuthProvider([
+            EnvironmentAuthProvider(include_generic_environment=include_generic_environment),
+            AzureCLIAuthProvider(log_redact=log_redact),
         ]),
     )
     azure_requests = []
