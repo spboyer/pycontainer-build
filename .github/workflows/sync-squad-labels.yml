@@ -5,6 +5,7 @@ on:
     paths:
       - '.squad/team.md'
       - '.ai-team/team.md'
+      - '.github/workflows/sync-squad-labels.yml'
   workflow_dispatch:
 
 concurrency:
@@ -146,6 +147,11 @@ jobs:
               { name: 'feedback', color: '00E5FF', description: 'User feedback — high signal, needs attention' }
             ];
 
+            // Repeated review comments become deterministic checks (.squad/routing.md).
+            const PROCESS_LABELS = [
+              { name: 'review-to-check', color: '5319E7', description: 'Repeated review comment to enforce as lint, type or test (Njord)' }
+            ];
+
             const PRIORITY_LABELS = [
               { name: 'priority:p0', color: 'B60205', description: 'Blocking release' },
               { name: 'priority:p1', color: 'D93F0B', description: 'This sprint' },
@@ -193,6 +199,7 @@ jobs:
             labels.push(...RELEASE_LABELS);
             labels.push(...TYPE_LABELS);
             labels.push(...PRIORITY_LABELS);
+            labels.push(...PROCESS_LABELS);
             labels.push(...SIGNAL_LABELS);
 
             // Sync labels (create or update)

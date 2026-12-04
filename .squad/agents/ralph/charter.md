@@ -40,6 +40,28 @@ yourself. One-off failures and retries of the same run are evidence only; the
 shared worker's deterministic gate owns threshold, deduplication, cooldown, and
 pending-request recovery.
 
+## Weekly Gardening Report
+
+Once a week, run `python scripts/gardening_report.py --json` from the repository
+root and compare with last week's saved output using `--previous <file>`. Report
+the counts it prints — `noqa`, type suppressions, skip/xfail markers, `#`
+comment lines, Ruff per-file exceptions and the Pyright baseline size — with the
+trend. A rising count is a finding: route it to the owning member with the
+script output as evidence. Never edit counts by hand.
+
+## Standup Metrics
+
+Include two rates in the standup, each with its command and window:
+
+- **Revert rate** — reverts ÷ merged PRs over 30 days, from the `revert_rate`
+  section of `scripts/gardening_report.py` (subjects starting `Revert` on the
+  first-parent history of `origin/main`; needs a full, fetched clone).
+- **CI flake rate** — main-branch `tests.yml` runs that succeeded only on a
+  rerun ÷ completed runs over 30 days, from
+  `gh run list --workflow tests.yml --branch main --created ">=YYYY-MM-DD" --limit 200 --json attempt,conclusion`.
+
+Report a rate as unknown when its command fails; do not estimate.
+
 ## Board Status Format
 
 ```

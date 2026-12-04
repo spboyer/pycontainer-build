@@ -49,6 +49,18 @@ Adding debt needs issue-backed review; never refresh a baseline just to turn CI
 green. Static checks do not prove container startup or user-facing runtime
 behavior. See issues #274-#278 for the initial gardening work.
 
+To track that debt over time, print deterministic counts (suppressions,
+skip/xfail markers, comment lines, per-file lint exceptions, type-baseline
+size) and the 30-day revert rate, optionally with the delta from a saved report:
+
+```shell
+python scripts/gardening_report.py --json > gardening.json
+python scripts/gardening_report.py --previous gardening.json
+```
+
+`tests/test_feature_map.py` checks that every row of `docs/features.md` links
+an existing guide and test file.
+
 ### Documentation and runtime contracts
 
 The instruction-source check in `tests/test_repository_docs.py` compares the

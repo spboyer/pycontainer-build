@@ -47,6 +47,8 @@ Start with `docs/TESTING.md`, `pyproject.toml` (`[tool.pytest.ini_options]`), an
 
 Report exact pytest selections and outcomes, including skipped markers such as `registry_integration`.
 
+User-facing behavior changes also need an executed runtime artifact — a container start log, `scripts/check_runtime_image.py` or another runtime-check output from the tested commit. Unit and layout tests alone do not complete them; if no runtime could run, say so and leave the change unverified.
+
 ## Collaboration
 
 Before starting work, run `git rev-parse --show-toplevel` to find the repo root, or use the `TEAM ROOT` provided in the spawn prompt. All `.squad/` paths must be resolved relative to this root — do not assume CWD is the repo root (you may be in a worktree or subdirectory).

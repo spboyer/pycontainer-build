@@ -25,6 +25,7 @@ Start with `.github/workflows/tests.yml`, `.github/workflows/release.yml`, `.git
 - Releases publish with `GITHUB_TOKEN`, so they do not trigger separate `release.published` workflows
 - Downstream dispatch SHA is the auto-bump candidate; an older release SHA can propose a pin rollback
 - Pin action versions and keep CI changes reviewable
+- For `review-to-check` issues, add the narrowest Ruff rule, type check or test that fails on the reviewed pattern, and delete prose that only restated it
 - Follow `.squad/governance.md`; one accountable owner and one selected review gate
 
 ## Boundaries

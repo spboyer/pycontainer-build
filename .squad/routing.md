@@ -25,6 +25,7 @@ How to decide who handles what in pycontainer-build.
 |-------|--------|-----|
 | `squad` | Triage: analyze issue, assign `squad:{member}` label | Mimir |
 | `squad:{name}` | Pick up issue and complete the work | Named member |
+| `review-to-check` | Turn a repeated review comment into a lint rule, type or test; remove the prose rule it replaces | Njord |
 
 ### How Issue Assignment Works
 
@@ -53,6 +54,7 @@ Reviews follow `.squad/model-policy.md` (`mai-code-2`) and `.squad/governance.md
 | Plugin behavior | `plugins/*/README.md`, `docs/pre-commit.md` |
 | Published docs page set | `website/site.config.mjs` allowlist |
 | Test commands | `docs/TESTING.md` |
+| User-visible feature added or changed | `docs/features.md` row linking its guide and test |
 
 Saga decides whether a change needs documentation; Bragi writes it.
 
