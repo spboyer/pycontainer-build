@@ -136,6 +136,24 @@ def test_workdir_change_reports_moved_files(built, tmp_path):
                                               "before": "/app", "after": "/srv"}
 
 
+def test_root_workdir_reports_application_changes(tmp_path):
+    ctx = context(tmp_path / "ctx")
+    cfg = config(tmp_path, workdir="/")
+    baseline = build(cfg)
+    (ctx / "src" / "app.py").write_text("print('changed')\n")
+    (ctx / "src" / "util.py").unlink()
+    (ctx / "src" / "new.py").write_text("NEW = 1\n")
+
+    result = preview_image(cfg, baseline)
+    assert result["provenance"]["level"] == "positional"
+    assert result["components"]["application"]["status"] == "changed"
+    assert {path: change["change"] for path, change in changes(result).items()} == {
+        "/src/app.py": "modified",
+        "/src/new.py": "added",
+        "/src/util.py": "deleted",
+    }
+
+
 @pytest.mark.parametrize("use_cache", [False, True])
 def test_non_reproducible_build_is_unknown_not_unchanged(tmp_path, use_cache):
     context(tmp_path / "ctx")
@@ -194,7 +212,10 @@ def test_unidentifiable_application_layer_is_unknown(tmp_path):
     assert "Application files: unknown" in render_text(result)
 
 
-@pytest.mark.parametrize("layer", [tar(("app/../../etc/passwd", b"x")), tar(("/abs/path", b"x"))])
+@pytest.mark.parametrize(
+    "layer", [tar(("app/../../etc/passwd", b"x")), tar(("/abs/path", b"x"))],
+    ids=["traversal", "absolute"],
+)
 def test_unsafe_layer_paths_are_rejected(tmp_path, layer):
     Image(tmp_path / "img").image([layer])
     context(tmp_path / "ctx")

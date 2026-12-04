@@ -68,7 +68,8 @@ File-level changes depend on identifying the baseline's application layer:
 | `none` | No application layer could be identified. | Files and application `unknown`. |
 
 Files are compared by type, content digest, size, mode, owner, and link target.
-A `WorkingDir` change appears as deleted plus added paths.
+A `WorkingDir` change appears as deleted plus added paths. The root working
+directory (`/`) is supported.
 
 ## Settings
 

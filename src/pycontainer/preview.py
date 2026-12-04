@@ -234,7 +234,9 @@ def _app_shape(records, workdir) -> Optional[Dict[str, Entry]]:
     """Return the layer's entries when it looks like a pycontainer application layer under ``workdir``."""
     if not isinstance(workdir, str) or not workdir.startswith("/"):
         return None
-    prefix = workdir.strip("/") + "/"
+    prefix = workdir.strip("/")
+    if prefix:
+        prefix += "/"
     entries = {}
     for path, entry, whiteout in records:
         if whiteout or entry is None or entry.kind not in APP_LAYER_KINDS or not path.startswith(prefix):
