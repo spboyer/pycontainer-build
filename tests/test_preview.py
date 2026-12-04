@@ -86,6 +86,46 @@ def test_planned_layer_matches_builder_bytes(built):
     assert all(item["status"] == "identical" for item in result["settings"])
 
 
+def test_preview_rejects_python_matrices_before_reading_the_baseline(tmp_path, monkeypatch):
+    cfg = BuildConfig(
+        context_dir=str(tmp_path), base_image="python:3.11-slim",
+        python_versions=["3.11", "3.12"],
+    )
+    monkeypatch.setattr(
+        preview, "_parse_baseline",
+        lambda *_: pytest.fail("matrix preview must not read the baseline"),
+    )
+
+    with pytest.raises(preview.PreviewError, match="Python version matrices"):
+        preview_image(cfg, "oci:unused")
+    output, code = run_preview(cfg, "oci:unused")
+    assert code == 1
+    assert "Python version matrices" in output
+
+
+def test_cli_preview_rejects_matrix_config(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "pycontainer.toml"
+    path.write_text(
+        '[build]\nbase_image = "python:3.11-slim"\n'
+        'python_versions = ["3.11", "3.12"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        preview, "_parse_baseline",
+        lambda *_: pytest.fail("matrix preview must not read the baseline"),
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "pycontainer", "preview", "--baseline", "oci:unused", "--config", str(path),
+    ])
+
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 1
+    captured = capsys.readouterr()
+    assert "Python version matrices" in captured.err
+    assert not captured.out
+
+
 def test_unsupported_selected_file_is_not_silently_skipped(built, tmp_path, monkeypatch):
     cfg, baseline = built
     app = tmp_path / "ctx" / "src" / "app.py"

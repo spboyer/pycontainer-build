@@ -827,6 +827,14 @@ class ImageBuilder:
                     if self.config.dependency_layer_strategy != "single":
                         self._grouped_dependency_source()
                 if self.dry_run:
+                    if self.config.python_versions:
+                        from .python_matrix import PythonMatrixBuilder
+
+                        self._python_matrix=PythonMatrixBuilder(
+                            self.config, history_timer=self._history_timer,
+                            release_notes_snapshot=self.release_notes_labels,
+                        )
+                        return self._python_matrix.build()
                     logger.info("DRY RUN: Would build image %s", self.config.redact(self.config.tag))
                     self._show_build_plan()
                     return self.config.tag
@@ -834,24 +842,33 @@ class ImageBuilder:
                     self._history.validate_location(
                         self.config.context_dir, self.config.output_dir
                     )
-                with output_directory_lock(self.config.output_dir):
-                    security_fragments=render_security_fragments(
-                        self.config.security, self.config.context_dir
-                    )
-                    result = self._build_image()
-                    if self.config.scan:
-                        from .scanning import scanned_image
+                if self.config.python_versions:
+                    from .python_matrix import PythonMatrixBuilder
 
-                        with scanned_image(
-                            Path(self.config.output_dir), self.manifest_digest, self.config
+                    self._python_matrix=PythonMatrixBuilder(
+                        self.config, history_timer=self._history_timer,
+                        release_notes_snapshot=self.release_notes_labels,
+                    )
+                    result=self._python_matrix.build()
+                else:
+                    with output_directory_lock(self.config.output_dir):
+                        security_fragments=render_security_fragments(
+                            self.config.security, self.config.context_dir
+                        )
+                        result = self._build_image()
+                        if self.config.scan:
+                            from .scanning import scanned_image
+
+                            with scanned_image(
+                                Path(self.config.output_dir), self.manifest_digest, self.config
+                            ):
+                                logger.info(self.config.redact(
+                                    f"Vulnerability gate passed for {self.manifest_digest}"
+                                ))
+                        for fragment_path in write_security_fragments(
+                            Path(self.config.output_dir), security_fragments
                         ):
-                            logger.info(self.config.redact(
-                                f"Vulnerability gate passed for {self.manifest_digest}"
-                            ))
-                    for fragment_path in write_security_fragments(
-                        Path(self.config.output_dir), security_fragments
-                    ):
-                        logger.info(self.config.redact(f"✓ Security fragment saved to {fragment_path} (not enforced by the image)"))
+                            logger.info(self.config.redact(f"✓ Security fragment saved to {fragment_path} (not enforced by the image)"))
             except BaseException:
                 if timing:
                     self._record_failed_history(timing, self.config)
@@ -1137,6 +1154,12 @@ class ImageBuilder:
             validate_target_platform(os_name, arch, parse_platform_variant(platform))
         with self._time_history_phase("base_image"):
             base_layers, base_config = self._pull_base_image(layers_dir, os_name, arch)
+        if hasattr(self, "expected_python_version"):
+            from .python_matrix import verify_python_version
+
+            verify_python_version(
+                self.config.base_image, base_config, self.expected_python_version, platform
+            )
         base_exposed = ((base_config or {}).get("config") or {}).get("ExposedPorts")
         base_exposed_ports = list(base_exposed) if isinstance(base_exposed, dict) else []
         variant = (
@@ -1658,6 +1681,10 @@ class ImageBuilder:
     def push(self, registry_url: Optional[str]=None, auth_token: Optional[str]=None, username: Optional[str]=None, password: Optional[str]=None, show_progress: bool=True, *, _output_locked: bool=False):
         """Push built image to registry."""
         self.config.validate_build_platforms()
+        if hasattr(self, "_python_matrix"):
+            return self._python_matrix.push(
+                registry_url, auth_token, username, password, show_progress
+            )
         if not hasattr(self, 'manifest_digest'):
             raise RuntimeError("Must call build() before push()")
         self.pushed_refs=[]

@@ -426,6 +426,53 @@ def test_remote_cache_keeps_empty_argument_build_paths_out_of_local_indexes(
         assert all(entry["source_files"] == [] for entry in json.loads(metadata).values())
 
 
+@pytest.mark.parametrize("platform", ["linux/amd64", "linux/amd64,linux/arm64"])
+def test_python_matrix_reuses_remote_app_cache_with_retained_redactions(
+    tmp_path, registry, monkeypatch, caplog, capsys, platform
+):
+    def pull_base(builder, _layers_dir, os_name, architecture):
+        config = {
+            **BASE_CONFIG,
+            "os": os_name,
+            "architecture": architecture,
+            "config": {
+                **BASE_CONFIG["config"],
+                "Env": [f"PYTHON_VERSION={builder.expected_python_version}.9"],
+            },
+        }
+        return [], config
+
+    monkeypatch.setattr(ImageBuilder, "_pull_base_image", pull_base)
+    options = {
+        "python_versions": ["3.11", "3.12"],
+        "platform": platform,
+        "build_args": {"REGISTRY": CACHE_HOST},
+    }
+    writer = _builder(tmp_path, "matrix-writer", cache_to=CACHE_SPEC, **options)
+    with caplog.at_level(logging.INFO):
+        writer.build()
+        assert len(registry.manifests) == 2
+        registry.requests.clear()
+
+        reader = _builder(tmp_path, "matrix-reader", cache_from=CACHE_SPEC, **options)
+        reader.config.build_args.clear()
+        _forbid_tar_build(monkeypatch)
+        reader.build()
+
+    for version in options["python_versions"]:
+        original = writer._python_matrix.children[version]
+        restored = reader._python_matrix.children[version]
+        assert restored._app_layer.digest == original._app_layer.digest
+        metadata = restored.cache.index_file.read_text(encoding="utf-8")
+        assert all(not entry["source_files"] for entry in json.loads(metadata).values())
+    assert len([
+        request for request in registry.requests
+        if request[1] == "GET" and "/manifests/" in request[2]
+    ]) == 2
+    assert CACHE_HOST not in caplog.text
+    assert CACHE_HOST not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("option", ["cache_from", "cache_to"])
 def test_remote_cache_redacts_build_arguments_in_diagnostics(
     tmp_path, registry, monkeypatch, caplog, option
