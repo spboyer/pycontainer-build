@@ -16,14 +16,15 @@ A Poetry plugin that integrates [pycontainer-build](https://github.com/spboyer/p
 `poetry-pycontainer` depends on `pycontainer-build`, so the core is installed
 into the same Poetry environment that loads the plugin.
 
-After both packages are published:
+After the separately released plugin is published:
 
 ```bash
 poetry self add poetry-pycontainer
 ```
 
-Until the core package is published to PyPI, install both packages from a
-repository checkout into Poetry's own environment:
+For source development or before plugin publication, install both packages from
+a repository checkout into Poetry's own environment. The plugin accepts core
+0.3.1 through 0.4.x:
 
 ```bash
 poetry self add /path/to/pycontainer-build
@@ -95,7 +96,9 @@ Build an OCI container image from your Poetry project.
 - `--verbose, -v` - Verbose output
 - `--dry-run` - Show what would be built without building
 - `--no-cache` - Disable layer caching
-
+- `--image-user USER[:GROUP]` - Image `User` (overrides `[tool.pycontainer]`
+  `user`; an empty value inherits the base image's user). Metadata only: no
+  UID/GID mapping or ownership change
 **Examples:**
 
 ```bash
@@ -335,7 +338,7 @@ MIT License - See LICENSE file for details
 
 ## Contributing
 
-Contributions welcome! Please see [CONTRIBUTING.md](../../CONTRIBUTING.md) for guidelines.
+Contributions welcome! Please see [contributor guidance](../../AGENTS.md) for guidelines.
 
 ## Related Projects
 

@@ -160,6 +160,101 @@ def test_hash_pinned_requirements_hit_reuses_identical_layer_without_pip(
     assert Path(second.layers[0].tar_path).read_bytes() == Path(first.layers[0].tar_path).read_bytes()
 
 
+def test_dependency_cache_hit_keeps_size_attribution(tmp_path, monkeypatch, capsys):
+    from pycontainer import image_validation
+
+    base_data = b"base-layer-bytes" * 64
+
+    def pull(self, layers_dir, os_name, arch):
+        digest = "sha256:" + hashlib.sha256(base_data).hexdigest()
+        path = Path(layers_dir) / digest.split(":", 1)[1]
+        path.write_bytes(base_data)
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config.setdefault("rootfs", {"type": "layers"})["diff_ids"] = ["sha256:" + "1" * 64]
+        layer = builder_module.OCILayer(
+            "application/vnd.oci.image.layer.v1.tar+gzip", digest, len(base_data), str(path)
+        )
+        return [layer], config
+
+    def size_report(name):
+        built = _builder(tmp_path, monkeypatch, context, name, generate_sbom=False)
+        monkeypatch.setattr(ImageBuilder, "_pull_base_image", pull)
+        built.build()
+        image = built.platform_images[0]
+        return image_validation.validate_image(
+            tmp_path / name, expected_digest=built.manifest_digest,
+            base_layer_count=len(image.layers) - image.app_layer_count,
+        )["size"]
+
+    context = _project(tmp_path)
+    miss = size_report("miss")
+    assert "Dependency layer cache miss" in capsys.readouterr().out
+    _forbid_install(monkeypatch)
+    hit = size_report("hit")
+    assert "Dependency layer cache hit" in capsys.readouterr().out
+
+    assert hit == miss
+    assert [layer["role"] for layer in hit["layers"]] == ["base", "application", "application"]
+    assert hit["contributions"] == {
+        "status": "determined",
+        "base_bytes": len(base_data),
+        "application_bytes": sum(layer["bytes"] for layer in hit["layers"][1:]),
+    }
+
+
+@pytest.mark.parametrize("platform", ["linux/amd64", "linux/amd64,linux/arm64"])
+def test_signed_push_uses_cached_dependency_layers(tmp_path, monkeypatch, capsys, platform):
+    from test_signing import COSIGN_KEYLESS, FakeRegistry, _use_registry
+
+    context = _project(tmp_path)
+    options = dict(
+        tag="registry.example/team/app:v1",
+        tags=["stable"],
+        platform=platform,
+        generate_sbom=False,
+        sign=True,
+        sign_provider="cosign",
+        **COSIGN_KEYLESS,
+    )
+
+    def build(name):
+        image = _builder(tmp_path, monkeypatch, context, name, **options)
+        monkeypatch.setattr(
+            ImageBuilder, "_pull_base_image",
+            lambda self, layers_dir, os_name, arch: (
+                [], {**BASE_CONFIG, "architecture": arch},
+            ),
+        )
+        image.build()
+        return image
+
+    cold = build("cold")
+    target_count = len(cold.platform_images)
+    assert capsys.readouterr().out.count("Dependency layer cache miss: no verified entry") == target_count
+
+    _forbid_install(monkeypatch)
+    cached = build("cached")
+    assert capsys.readouterr().out.count("Dependency layer cache hit") == target_count
+    assert cached.manifest_digest == cold.manifest_digest
+    assert [
+        image.layers[0].digest for image in cached.platform_images
+    ] == [image.layers[0].digest for image in cold.platform_images]
+
+    registry = FakeRegistry()
+    _use_registry(monkeypatch, registry)
+    cached.push(show_progress=False)
+
+    digest = cached.index_digest or cached.manifest_digest
+    subject = f"registry.example/team/app@{digest}"
+    kind = "index" if cached.index_digest else "manifest"
+    assert registry.events.index((kind, digest)) < registry.events.index(("sign", subject))
+    assert registry.events.index(("sign", subject)) < registry.events.index(("verify", subject))
+    for tag in ("v1", "stable"):
+        assert registry.events.index(("verify", subject)) < registry.events.index((kind, tag))
+    for image in cached.platform_images:
+        assert ("blob", image.layers[0].digest) in registry.events
+
+
 @pytest.mark.parametrize("initial_strip", [False, True])
 def test_cache_separates_type_stub_stripping(tmp_path, monkeypatch, capsys, initial_strip):
     context = _project(tmp_path)
@@ -1115,7 +1210,8 @@ def test_relocated_context_keeps_the_key(tmp_path):
 
 
 def _lock_key(
-    url, text="fixture-dep==1.0 --hash=sha256:" + "a" * 64, lock_verifier="pip-vendored"
+    url, text="fixture-dep==1.0 --hash=sha256:" + "a" * 64, lock_verifier="pip-vendored",
+    lock_extras=(),
 ):
     return dependency_cache_key(
         **{**KEY_DEFAULTS, "source_kind": "lock"},
@@ -1125,7 +1221,20 @@ def _lock_key(
         lock_kind="uv",
         lock_roots=(),
         lock_verifier=lock_verifier,
+        lock_extras=lock_extras,
     ).layer
+
+
+def test_locked_cache_identity_includes_root_extras():
+    plain = _lock_key("https://pypi.org/simple")
+    assert _lock_key("https://pypi.org/simple", lock_extras=()) == plain
+    assert _lock_key("https://pypi.org/simple", lock_extras=("cli",)) != plain
+    assert _lock_key("https://pypi.org/simple", lock_extras=("cli", "web")) == _lock_key(
+        "https://pypi.org/simple", lock_extras=("web", "cli")
+    )
+    assert _lock_key("https://pypi.org/simple", lock_extras=("cli",)) != _lock_key(
+        "https://pypi.org/simple", lock_extras=("web",)
+    )
 
 
 @pytest.mark.parametrize("name", ["PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE"])

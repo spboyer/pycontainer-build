@@ -21,6 +21,9 @@ daemon without discussing the trade-off first.
 - `project.py`, `framework.py`, `fs_utils.py`: discovery and file selection.
 - `builder.py`: base pull, dependency/app tar layers, layout assembly, push.
 - `oci.py`: image configuration, descriptors, manifest and index serialization.
+- `healthcheck.py`: optional Docker `Healthcheck` metadata (`exec`/`none`);
+  replaces the base object wholesale, never interpolated; opt-in runtime check
+  `scripts/check_healthcheck_runtime.py`, see `docs/health-checks.md`.
 - `cache.py`: optional local application- and dependency-layer cache.
 - `dependency_cache.py`: dependency-layer cache key, eligibility and inventory.
 - `auth.py`, `registry_client.py`: credential providers and Registry v2 I/O.
@@ -29,6 +32,9 @@ daemon without discussing the trade-off first.
   digest shared with a retained tag, and never retry `DELETE`. Tests use the
   in-process fake registry in `tests/test_registry_cleanup.py`, never a real one.
 - `sbom.py`: Python package inventory and SPDX/CycloneDX generation.
+- `artifact.py`: non-runnable OCI 1.1 artifacts (empty config, one typed
+  payload, optional subject), layout/registry round trips and referrers
+  discovery; see `docs/oci-artifacts.md`.
 - `squash.py`, `layer_analysis.py`: opt-in builder-layer squashing with OCI
   whiteout/opaque semantics, and the `layer-analysis.json` report.
 - `scanning.py`: opt-in, fail-closed Grype gate and JSON/SARIF reports.
@@ -49,8 +55,11 @@ daemon without discussing the trade-off first.
 The layout is `dist/image/oci-layout`, `index.json`, `blobs/sha256/<digest>`,
 and `refs/tags/<tag>`, not a top-level `manifest.json`.
 `BuildConfig` accepts `context_dir`, not `context_path`.
-The working module invocation is `python -m pycontainer.cli`; the package
-currently has no `__main__.py`.
+Console scripts `pycontainer` and `pycontainer-build` (the uv-friendly alias)
+both call `pycontainer.cli:main`; `python -m pycontainer` and the Aspire-pinned
+`python -m pycontainer.cli` both work. uv usage is in `docs/uv.md` and
+`examples/uv-app`; `tests/test_uv_workflow.py` requires documented Git installs
+to pin a release tag or full commit SHA and PyPI pins to be exact `==X.Y.Z`.
 
 ## Cache behavior
 
@@ -135,29 +144,56 @@ uv run --locked --group test --group build --group hatch-plugin python -m pytest
 uv run --locked --group test --group build python -m pycontainer.cli build --dry-run --tag audit:local --context examples\fastapi-app
 ```
 
-Registry-pulling tests are explicitly marked `registry_integration` and are
+Real-registry tests are explicitly marked `registry_integration` and are
 excluded by default. Run them deliberately with
 `uv run --locked --group test python -m pytest tests -q -o addopts= -m registry_integration`;
-they make real base-image pulls and must have a bounded timeout. The lockfile
-pins development tools only; the core package continues to declare no runtime
+they require a bounded timeout and may pull base images or publish signing
+fixtures. Signing tests require explicit disposable-registry credentials and
+provider configuration; see `docs/image-signing.md`. The lockfile pins
+development tools only; the core package continues to declare no runtime
 dependencies. The excluded tests are:
 
 - `tests/test_base_image.py::test_dependency_layer_creation`
 - `tests/test_build_push.py::test_build_and_push_workflow`
 - `tests/test_oci_layout.py::test_oci_layout_structure`
 - `tests/test_oci_layout.py::test_tag_extraction`
+- `tests/test_signing_integration.py::test_real_provider_signs_and_independently_verifies` (eight provider/platform combinations)
+- `tests/test_provenance_integration.py::test_real_cosign_attests_and_independently_verifies_provenance` (manifest and index subjects)
+- `tests/test_signing_integration.py::test_real_provider_wrong_trust_fails_before_tags` (four Cosign mode/platform combinations)
+- `tests/test_artifact_integration.py::test_real_registry_artifact_round_trip_and_referrers` (set `PYCONTAINER_ARTIFACT_TEST_REPOSITORY`; optional ORAS check)
+
+The opt-in `keyless-signing` dispatch job in `.github/workflows/tests.yml` runs
+the Cosign keyless subset with the workflow's GitHub OIDC identity; it is gated
+to a manual owner dispatch of the reviewed branch and expected SHA. See
+`docs/image-signing.md`.
 
 Real scanner checks are separately marked `scanner_integration` and excluded
 by default. They require an explicitly selected Grype executable and controlled
 database digest; see [vulnerability scanning](docs/vulnerability-scanning.md)
 for the opt-in command and coverage limits. Fake-executable tests do not prove
-real Grype compatibility or OS/Python whiteout handling. A real Grype 0.119.0
-`linux/amd64` acceptance run passed on 2026-11-22; native Windows is rejected
-and macOS/arm64 scanner hosts remain unvalidated.
+real Grype compatibility or OS/Python whiteout handling. The adapter pins
+Grype 0.122.1 and allows `windows/amd64` scanner hosts for Linux image layouts;
+other Windows hosts are rejected. Paired real 0.122.1 acceptance on
+Linux/amd64 and Windows/amd64 with the same controlled database is required
+before merge; historical runs do not validate this revision.
+macOS/arm64 scanner hosts remain unvalidated.
 
-The pull-request workflow runs hermetic tests on Linux and Windows with Python
-3.11 and 3.15. Distribution smoke checks build and install wheel/sdist artifacts
-in isolated virtual environments. `python benchmarks/run_build_benchmarks.py`
+Code pull requests and every main push run hermetic tests on Linux and Windows
+with Python 3.11 and 3.15. `scripts/ci_changes.py` skips core jobs only for PRs
+limited to `website/**`, root `README.md`/`AGENTS.md`, and `docs/**/*.md`;
+unknown paths and workflow changes run everything. The always-running `CI gate`
+requires selected checks to succeed, preserving non-gating cache portability
+and the fork-PR runtime exception. Main always runs full gates, even when a
+documentation push supersedes a code push. Same-PR and same-main-ref tests runs
+cancel older runs (including called runtime jobs); manual and release/tag runs
+remain independent. Main benchmarks skip documentation/website-only changes.
+The separate website workflow is unchanged. See `docs/TESTING.md`.
+The test-job timeout is 10 minutes on Linux and 20 minutes on
+Windows, including setup and pre-commit tests. Distribution smoke checks build
+and install wheel/sdist artifacts in isolated virtual environments, check both
+console scripts, and run `uv tool install` on the wheel when `uv` is on `PATH`
+(otherwise they print a SKIP line).
+`python benchmarks/run_build_benchmarks.py`
 records repeatable synthetic app-only and local full-build trends; its synthetic
 base excludes registry pull/push and container startup. Benchmark timing is not
 a pass/fail gate. A passing layout assertion is not evidence that an image
@@ -181,7 +217,7 @@ These modes are not part of default pytest.
 
 `.github/workflows/runtime-check.yml` runs the full check natively on
 `linux/amd64` (`ubuntu-24.04`) and `linux/arm64` (`ubuntu-24.04-arm`) for
-same-repository PRs, pushes to main and release tags. Each target first runs
+selected same-repository code PRs, every main push and release tags. Each target first runs
 `tests/test_skopeo_tag_refs.py`, which requires Skopeo to select every
 configured tag through its `index.json` descriptor reference.
 `scripts/verify_runtime_evidence.py` then requires exactly one passing full
@@ -291,12 +327,14 @@ from real end-to-end builds. Do not promise speedups from synthetic results.
 
 ## Current limitations and work plan
 
+The core is published on version tags via PyPI Trusted Publishing in
+`release.yml` (environment `pypi`), after tests, exact-distribution smoke checks,
+native runtime evidence and GitHub release creation. See
+`docs/github-actions.md#package-releases` for approval and recovery rules.
+Plugins are published separately.
+
 These are known gaps, **not fixed behavior**:
 
-- PyPI installation of this project returned HTTP 404 during the 2026-11-19
-  audit; publication remains pending in #79. The plugins now declare the core
-  package dependency, so source installs must place the core and plugin in the
-  same host environment until publication.
 - The registry client does not read Docker `credsStore`, `credHelpers` or
   `DOCKER_CONFIG`. Skaffold/Tilt local-daemon handoff (`PUSH_IMAGE=false`,
   `custom_build(tag=...)`) and multi-platform dev-loop requests are rejected,
@@ -409,8 +447,15 @@ markers for the target (never the host) and installs the selection through
 index (`--isolated --no-deps --require-hashes`, `PIP_*` and pip config
 ignored), merged only when files are byte-identical. A format that cannot
 establish a package's index fails closed (PDM allows one effective index).
-PDM `static_urls` locks and any package/file `url` rows (active or inactive)
-fail with `LockfileError` before selection, cache lookup or staging (#59, open).
+PDM `static_urls` locks (#59, partial) install through `locked_artifacts.py`:
+the most specific target-compatible wheel per package is fetched from its
+recorded plain-HTTPS URL (no credentials, placeholders, query, fragment or
+redirects; no other source), hash-verified in host temp space and installed
+by name with `--isolated --no-deps --require-hashes --no-index --find-links`.
+Package-level `url`, file `url` without `static_urls`, mixed `url`/`file` rows,
+sdist-only packages and unsafe URLs fail with `LockfileError` before staging
+(active or inactive); diagnostics never echo URLs. Static locks bypass
+dependency-cache reads and writes until the key records their artifact URLs.
 For `linux/arm/v7`, lock selection and staged-wheel closure use the
 `platform_machine=armv7l` marker and the same variant-specific wheel tags as
 ordinary requirements.
@@ -434,6 +479,14 @@ mutually exclusive. Non-registry sources fail; never add an
 unconstrained fallback. Real lock fixtures live in `tests/fixtures/lockfiles`
 and are validated with `poetry check --lock`, `pipenv verify`,
 `pdm lock --check` and `uv lock --check`.
+Selected project extras (`root_extras`, `--extra`/`--no-extras`) are
+PEP 685-canonical and supported only for `uv.lock` (#25); the builder rejects
+other sources before pulling the base image. `_load_uv` seeds traversal with
+the selected extras' root edges and the verification roots include their
+manifest requirements; each applicable extra requirement must match one of
+that extra's own resolved root edges (a package reached elsewhere does not
+count). An empty selection must keep no-extra behavior and
+cache keys unchanged (the key adds `extras` only when nonempty).
 
 Read [the evidence and design](docs/plans/2026-11-19-performance-maintenance-design.md)
 and [the dependency-ordered plan](docs/plans/2026-11-19-maintenance-plan.md).

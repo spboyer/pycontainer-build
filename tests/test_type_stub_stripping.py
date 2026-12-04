@@ -557,6 +557,58 @@ def test_builder_keeps_non_pathlike_stub_error_metadata_when_redacting(
     assert error.__cause__ is None and error.__context__ is None
 
 
+@pytest.mark.parametrize(
+    "numeric_field,value",
+    [
+        ("errno", str(errno.EACCES)),
+        ("characters_written", "7"),
+        pytest.param(
+            "winerror", "5",
+            marks=pytest.mark.skipif(sys.platform != "win32", reason="Windows error field"),
+        ),
+        pytest.param(
+            "errno_with_winerror", str(errno.EACCES),
+            marks=pytest.mark.skipif(sys.platform != "win32", reason="Windows error field"),
+        ),
+    ],
+)
+def test_builder_redacts_numeric_stub_error_metadata(
+    tmp_path, monkeypatch, numeric_field, value
+):
+    context = tmp_path / "context"
+    _site_packages(context / ".venv" / "Lib" / "site-packages")
+    (context / "app.py").write_text("print('app')\n")
+    builder = _stub_builder(tmp_path, monkeypatch, context, value, False)
+    if numeric_field == "characters_written":
+        original = BlockingIOError(errno.EAGAIN, "partial write", 7)
+    elif numeric_field in ("winerror", "errno_with_winerror"):
+        original = PermissionError(errno.EACCES, "access denied", "safe", 5, "safe2")
+    else:
+        original = PermissionError(errno.EACCES, "access denied", "safe")
+
+    def fail_strip(*args, **kwargs):
+        raise original
+
+    monkeypatch.setattr("pycontainer.builder.strip_type_stubs", fail_strip)
+    with pytest.raises(OSError) as caught:
+        builder.build()
+
+    error = caught.value
+    fields = (
+        error.args, error.errno, error.strerror, error.filename, error.filename2,
+        getattr(error, "winerror", None), getattr(error, "characters_written", None),
+    )
+    assert value not in str(error)
+    assert value not in repr(fields)
+    assert error.__cause__ is None and error.__context__ is None
+    if numeric_field == "characters_written":
+        assert error.errno == errno.EAGAIN
+    if numeric_field in ("winerror", "errno_with_winerror"):
+        assert (error.filename, error.filename2) == ("safe", "safe2")
+    if numeric_field == "errno_with_winerror":
+        assert error.winerror == 5
+
+
 def test_builder_does_not_chain_unredacted_stub_error_if_reconstruction_fails(
     tmp_path, monkeypatch
 ):
