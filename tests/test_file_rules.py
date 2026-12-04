@@ -202,6 +202,49 @@ def test_multi_target_rules_are_rejected_even_when_inactive(when):
         )
 
 
+@pytest.mark.parametrize("after_init", [False, True])
+def test_multi_target_mutation_with_rules_is_rejected_before_build(tmp_path, after_init):
+    config = _config(
+        _context(tmp_path), tmp_path, [DEV_TOOLS],
+        build_args={"BUILD_MODE": "dev"}, dry_run=True,
+    )
+    builder = ImageBuilder(config) if after_init else None
+    config.platform = "linux/amd64,linux/arm64"
+
+    with pytest.raises(ValueError, match="single target platform"):
+        (builder or ImageBuilder(config)).build()
+
+
+@pytest.mark.parametrize("after_init", [False, True])
+def test_target_mutation_cannot_reuse_stale_file_selection(tmp_path, after_init):
+    config = _config(
+        _context(tmp_path), tmp_path,
+        [{"when": 'target.arch == "amd64"', "include": "native/amd64.so"}],
+        dry_run=True,
+    )
+    builder = ImageBuilder(config) if after_init else None
+    config.platform = "linux/arm64"
+
+    with pytest.raises(ValueError, match="file_rules inputs changed"):
+        (builder or ImageBuilder(config)).build()
+
+
+def test_invalid_rule_mutation_is_redacted_before_build(tmp_path):
+    config = _config(
+        _context(tmp_path), tmp_path, [DEV_TOOLS],
+        build_args={"BUILD_MODE": "synthetic-secret"}, dry_run=True,
+    )
+    builder = ImageBuilder(config)
+    config.file_rules = [
+        {"when": 'BUILD_MODE == "synthetic-secret"', "include": "../synthetic-secret"},
+    ]
+
+    with pytest.raises(ValueError, match="<redacted>") as caught:
+        builder.build()
+    assert "synthetic-secret" not in str(caught.value)
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
 @pytest.mark.parametrize("platform", ["linux/amd64/", "linux/amd64/v8/extra", " linux/amd64"])
 def test_rules_reject_invalid_target_platform(platform):
     with pytest.raises(ValueError, match="Invalid platform format"):

@@ -13,7 +13,9 @@ Use `pycontainer preview --help` for the supported planning flags. Configuration
 files and declared `--build-arg` overrides are resolved the same way as `build`.
 Conditional file rules and entrypoint discovery use the same selected files as
 the build, including all exclusions.
-Preview does not compare manifest or index annotations.
+Preview does not compare manifest or index annotations. Python-version matrix
+configurations are not supported; use a single-version configuration for each
+image.
 
 ## Selecting a baseline
 

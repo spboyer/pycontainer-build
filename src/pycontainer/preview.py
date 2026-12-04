@@ -381,6 +381,10 @@ def _planned_builder(cfg: BuildConfig) -> ImageBuilder:
 
 def preview_image(cfg: BuildConfig, baseline: str) -> Dict:
     """Compare the image ``cfg`` would build with ``baseline`` and return a JSON-serializable report."""
+    if cfg.python_versions:
+        raise PreviewError(
+            "Preview does not support Python version matrices; use a single-version configuration."
+        )
     platforms = cfg.target_platforms()
     if len(platforms) != 1:
         raise PreviewError("Preview requires a single target platform; select one with --platform.")

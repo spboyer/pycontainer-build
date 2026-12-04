@@ -919,6 +919,8 @@ pycontainer preview --baseline docker://ghcr.io/me/app:v1 --base-image python:3.
 It accepts planning flags from `build`, including `--config`, `--build-arg`,
 `--base-image`, `--context`, `--include`, `--exclude`, `--include-deps`,
 `--squash`, and a single `--platform`; see `pycontainer preview --help`.
+Python-version matrix configurations require a separate single-version
+configuration for previewing each image.
 The report compares the base, dependency and application components, files,
 and image settings. Anything the evidence cannot establish is `unknown`,
 never unchanged, and environment values are redacted. Squashed dependency
@@ -1318,6 +1320,64 @@ how to apply them.
 Concurrent builds targeting the same output directory are rejected; use a
 separate output directory or retry after the current build finishes.
 
+### Python version matrix
+
+`python -m pycontainer.cli build --python-version 3.11,3.12 --tag myapp:v1.2.3`
+builds **separate images**, not an OCI index combining Python versions. Layouts
+are written to `dist/image/py3.11` and `dist/image/py3.12`; `--output` changes
+their parent directory. Each version can independently contain an architecture
+index with `--platform linux/amd64,linux/arm64`.
+
+Every explicit tag gets a `-pyX.Y` suffix. Unsuffixed explicit tags and aliases
+from `--latest`/`--semver-tags` belong only to the first requested version, or
+the version selected by `--default-python-version`. For example, the command
+above gives both `v1.2.3-py3.11` and `v1.2.3-py3.12`, with `v1.2.3` on 3.11.
+Version order is explicit; versions are not sorted or silently dropped.
+
+Unpinned official `python:<minor>` bases are rewritten while preserving their
+tag suffix (`python:3.11-slim` becomes `python:3.12-slim`). Custom, local,
+digest-pinned and non-minor official bases require explicit mappings:
+
+```toml
+[build]
+tag = "ghcr.io/myorg/myapp:v1.2.3"
+python_versions = ["3.11", "3.12"]
+default_python_version = "3.12"
+platform = "linux/amd64,linux/arm64"
+output_dir = "dist/image"
+latest_tag = true
+semver_tags = true
+
+[build.python_matrix]
+"3.11" = "ghcr.io/myorg/python-base:eleven"
+"3.12" = "ghcr.io/myorg/python-base:twelve"
+```
+
+Each pulled base must provide the requested minor in `PYTHON_VERSION`; custom
+bases must also declare `PYTHON_IMPLEMENTATION=CPython`. This is checked for
+every architecture even without dependencies. Application environment
+overrides and unverified tag names are not proof of the base's Python version.
+Dependency staging retains the existing wheel-only/virtualenv compatibility
+checks; a missing wheel fails that version rather than dropping it. Lockfile
+markers and hashed wheels are selected independently for each Python version
+and platform, using the base's full `PYTHON_VERSION`.
+
+Matrix builds reject signing, provenance attestation and `build --validate`;
+unsigned provenance (with single dependency layers) and separate `validate
+image` checks work per layout.
+
+With `--push`, **all versions build and pass integrity verification before any registry
+publication**. Blobs and manifests/indexes publish by digest first, then all
+version-specific tags, then default-version aliases. Generic registries cannot
+atomically update multiple tags. A later failure may leave earlier tags moved
+or uploaded untagged content behind; the command exits nonzero and reports
+each operation as `confirmed`, `failed`, `unknown` or `unattempted`. A timeout
+or ambiguous server outcome is not reported as success or unchanged. No tags
+are deleted, rolled back, restored or automatically retry-overwritten, since
+another writer may have changed them. Completed local version layouts may
+remain after another version fails. Local output locks protect builds and
+publication from other cooperating builders; remote tags are not locked.
+
 ### Validating configuration offline
 
 `pycontainer validate config` resolves the effective build configuration the
@@ -1501,12 +1561,16 @@ comparisons joined by `and`; string values use double quotes and support only
 environment is never read and nothing is evaluated as code.
 File rules currently require a single target platform; comma-separated target
 lists are rejected until per-target selection and application layers are supported.
+A Python-version matrix can use file rules with one target platform; the same
+resolved rules apply to every Python version.
 Unknown names, unknown keys, malformed expressions, and absolute, drive-qualified or `..`
 patterns fail before building, even for inactive rules. Patterns are literal
 (not `${}`-expanded), relative to the context, case-sensitive, and use `/` or
 `\` interchangeably; a pattern matching a directory matches everything below it.
 `validate config` checks these rules against the same resolved arguments and
 platform as `build`, but does not select files or verify symlink targets.
+When changing a `BuildConfig` platform or rules would change the active
+patterns, create a new `BuildConfig`; builds reject a stale selection.
 
 Active includes add to `include-paths`; **every exclusion wins** over every
 include. That covers active exclude rules, `exclude-paths`, the default
