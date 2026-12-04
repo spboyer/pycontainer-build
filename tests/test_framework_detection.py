@@ -246,6 +246,34 @@ def test_conditional_notebook_exclusion_precedes_symlink_validation(tmp_path):
     assert config.entrypoint[:2] == ["jupyter", "lab"]
 
 
+@pytest.mark.parametrize(
+    ("dependency_file", "content", "requirements_file"),
+    [
+        ("requirements.txt", "jupyterlab\n", None),
+        ("requirements/custom.txt", "jupyterlab\n", "requirements/custom.txt"),
+        ("pyproject.toml", "[project]\ndependencies = ['jupyterlab']\n", None),
+    ],
+)
+def test_conditional_exclusion_of_jupyter_metadata_skips_notebook_discovery(
+    tmp_path, dependency_file, content, requirements_file
+):
+    context = tmp_path / "context"
+    write_file(context, "app.py", "print('hello')\n")
+    write_file(context, dependency_file, content)
+    write_file(context, "notebooks/research.ipynb", "{}")
+    config = BuildConfig(
+        context_dir=str(context), output_dir=str(tmp_path / "output"), use_cache=False,
+        requirements_file=requirements_file,
+        build_args={"MODE": "dev"},
+        file_rules=[{"when": 'MODE == "dev"', "exclude": dependency_file}],
+    )
+
+    builder = ImageBuilder(config)
+
+    assert [rel.as_posix() for _, rel in builder.context_files] == ["app.py"]
+    assert config.entrypoint is None
+
+
 def test_jupyter_respects_explicit_includes_and_exclusions(tmp_path):
     write_file(tmp_path, "requirements.txt", "jupyterlab\n")
     write_file(tmp_path, "app.py", "print('not a notebook')\n")

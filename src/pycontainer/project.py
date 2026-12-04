@@ -421,8 +421,9 @@ def default_include_paths(
             c.append(f)
     if not c:
         c.append(".")
+    notebook_excludes = [*excludes, *notebook_exclude_paths]
     dependencies = declared_dependency_names(
-        ctx, requirements_file, exclude_paths=excludes, exclude_defaults=False,
+        ctx, requirements_file, exclude_paths=notebook_excludes, exclude_defaults=False,
         log_redact=log_redact,
     )
     include_notebooks = bool({"jupyterlab", "notebook"} & dependencies)
@@ -445,7 +446,7 @@ def default_include_paths(
             return False
 
         for path, relative in iter_files(
-            ctx, ["."], exclude_paths=[*excludes, *notebook_exclude_paths], exclude_defaults=False,
+            ctx, ["."], exclude_paths=notebook_excludes, exclude_defaults=False,
             file_filter=select_notebook,
         ):
             if c != ["."]:

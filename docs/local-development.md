@@ -907,7 +907,7 @@ tree dist/image
 - **Deploy to Azure**: See [Azure Developer CLI Guide](azd-integration.md)
 - **Set up CI/CD**: See [GitHub Actions Guide](github-actions.md)
 - **Explore Plugins**: Check [plugins/](../plugins/)
-- **Read Architecture**: See [historical architecture notes](ARCHITECTURE.md)
+- **Read Architecture**: See [images and dependencies](images-and-dependencies.md)
 
 ---
 
@@ -929,7 +929,7 @@ tree dist/image
 - **GitHub Issues**: [spboyer/pycontainer-build](https://github.com/spboyer/pycontainer-build/issues)
 - **Documentation**: See other files in [docs/](.)
 - **Examples**: Check [examples/](../examples/)
-- **Architecture**: Read [historical architecture notes](ARCHITECTURE.md)
+- **Architecture**: Read [images and dependencies](images-and-dependencies.md)
 
 ---
 

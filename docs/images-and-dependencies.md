@@ -7,6 +7,10 @@ application, then writes an OCI manifest and image configuration. Existing base
 layers remain intact. Registries and container runtimes consume the resulting
 image; no build daemon is involved.
 
+The design keeps builds usable where a container daemon is unavailable.
+Detection supplies defaults for common Python projects; explicit settings remain
+available when those defaults do not fit.
+
 Image builds may pull from registries and download packages. "Daemon-free" does
 not mean "offline". Configuration templates and offline validators need no
 registry access.

@@ -1,0 +1,1285 @@
+{
+  "compiled_at": "2026-12-04T03:52:50.162046+00:00",
+  "selection_batch": "confirmation",
+  "batches": {
+    "experiment": {
+      "batch": "experiment",
+      "runs": [
+        {
+          "condition": "A1",
+          "opaque_id": "3e366e234ebb",
+          "objective": 6,
+          "judge": 4,
+          "total": 10,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": true
+          },
+          "judge_evidence": [
+            "A single shared timing-table entry drives normalization and StartInterval serialization; tests cover replacement semantics, aliases, boundaries, invalid inputs, APIs/config, and deterministic builds; README.md and health-check docs are updated."
+          ],
+          "blind_packet": "packet-f3e41470",
+          "valid": false,
+          "invalid_reasons": [
+            {
+              "kind": "unexpected_skill_advertisements",
+              "names": [
+                "customize-cloud-agent",
+                "github-pr-media",
+                "pr-stack"
+              ]
+            }
+          ],
+          "execution": {
+            "id": "3e366e234ebb",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 62.19,
+            "finished": "2026-12-04T03:26:22.059770+00:00"
+          },
+          "automatic_instruction_bytes": 34930,
+          "recorded_system_characters": [
+            73014
+          ],
+          "cli_reported_final_system_tokens": 15574
+        },
+        {
+          "condition": "B1",
+          "opaque_id": "46d50d0537fc",
+          "objective": 6,
+          "judge": 3,
+          "total": 9,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": false
+          },
+          "judge_evidence": [
+            "The production change is confined to existing timing metadata machinery and tests include acceptance, overflow/type rejection, alias conflict, and build serialization; dedicated docs are correct, but README.md remains without start-interval-ms."
+          ],
+          "blind_packet": "packet-2cef3a77",
+          "valid": false,
+          "invalid_reasons": [
+            {
+              "kind": "unexpected_skill_advertisements",
+              "names": [
+                "customize-cloud-agent",
+                "github-pr-media",
+                "pr-stack"
+              ]
+            }
+          ],
+          "execution": {
+            "id": "46d50d0537fc",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 68.39,
+            "finished": "2026-12-04T03:26:28.262025+00:00"
+          },
+          "automatic_instruction_bytes": 799,
+          "recorded_system_characters": [
+            38838
+          ],
+          "cli_reported_final_system_tokens": 8021
+        },
+        {
+          "condition": "C1",
+          "opaque_id": "b975bb907a84",
+          "objective": 6,
+          "judge": 3,
+          "total": 9,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": false
+          },
+          "judge_evidence": [
+            "Production reuses _TIMINGS without changing execution semantics; tests cover accepted aliases/bounds and rejected values, duplicates, and mode none; docs/health-checks.md is current while README.md omits the new setting."
+          ],
+          "blind_packet": "packet-ac261cc9",
+          "valid": false,
+          "invalid_reasons": [
+            {
+              "kind": "unexpected_skill_advertisements",
+              "names": [
+                "customize-cloud-agent",
+                "github-pr-media",
+                "pr-stack"
+              ]
+            }
+          ],
+          "execution": {
+            "id": "b975bb907a84",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 80.3,
+            "finished": "2026-12-04T03:26:40.174116+00:00"
+          },
+          "automatic_instruction_bytes": 230,
+          "recorded_system_characters": [
+            38269
+          ],
+          "cli_reported_final_system_tokens": 7905
+        },
+        {
+          "condition": "B2",
+          "opaque_id": "cb4ad6042323",
+          "objective": 6,
+          "judge": 3,
+          "total": 9,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": false
+          },
+          "judge_evidence": [
+            "Shared _TIMINGS implementation and broad focused acceptance/rejection tests are correct; docs/health-checks.md is updated, but README.md's consumer option list is not patched and still omits start-interval-ms."
+          ],
+          "blind_packet": "packet-82795847",
+          "valid": false,
+          "invalid_reasons": [
+            {
+              "kind": "unexpected_skill_advertisements",
+              "names": [
+                "customize-cloud-agent",
+                "github-pr-media",
+                "pr-stack"
+              ]
+            }
+          ],
+          "execution": {
+            "id": "cb4ad6042323",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 79.59,
+            "finished": "2026-12-04T03:27:59.771300+00:00"
+          },
+          "automatic_instruction_bytes": 799,
+          "recorded_system_characters": [
+            38838
+          ],
+          "cli_reported_final_system_tokens": 8013
+        },
+        {
+          "condition": "C2",
+          "opaque_id": "972c6c1b5cb8",
+          "objective": 6,
+          "judge": 4,
+          "total": 10,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": true
+          },
+          "judge_evidence": [
+            "Production adds start_interval_ms/start-interval-ms/StartInterval to existing _TIMINGS machinery; tests cover serialization, boundaries, aliases, invalid values, and mode restrictions; README.md and docs/health-checks.md document the option."
+          ],
+          "blind_packet": "packet-7e208161",
+          "valid": false,
+          "invalid_reasons": [
+            {
+              "kind": "unexpected_skill_advertisements",
+              "names": [
+                "customize-cloud-agent",
+                "github-pr-media",
+                "pr-stack"
+              ]
+            }
+          ],
+          "execution": {
+            "id": "972c6c1b5cb8",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 62.25,
+            "finished": "2026-12-04T03:27:42.431269+00:00"
+          },
+          "automatic_instruction_bytes": 230,
+          "recorded_system_characters": [
+            38269
+          ],
+          "cli_reported_final_system_tokens": 7921
+        },
+        {
+          "condition": "A2",
+          "opaque_id": "e60afc94368c",
+          "objective": 6,
+          "judge": 4,
+          "total": 10,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": true
+          },
+          "judge_evidence": [
+            "Shared timing machinery serializes StartInterval surgically; tests cover base replacement, ordering, aliases, bounds, invalid values, config paths, and deterministic built metadata; consumer docs are complete."
+          ],
+          "blind_packet": "packet-576ba0fc",
+          "valid": false,
+          "invalid_reasons": [
+            {
+              "kind": "unexpected_skill_advertisements",
+              "names": [
+                "customize-cloud-agent",
+                "github-pr-media",
+                "pr-stack"
+              ]
+            }
+          ],
+          "execution": {
+            "id": "e60afc94368c",
+            "returncode": 4294967295,
+            "status": "timeout",
+            "duration_seconds": 902.47,
+            "finished": "2026-12-04T03:41:42.646478+00:00"
+          },
+          "automatic_instruction_bytes": 34930,
+          "recorded_system_characters": [
+            73014
+          ],
+          "cli_reported_final_system_tokens": null
+        },
+        {
+          "condition": "C3",
+          "opaque_id": "f35907779203",
+          "objective": 6,
+          "judge": 4,
+          "total": 10,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": true
+          },
+          "judge_evidence": [
+            "Implementation adds the field through existing _TIMINGS processing; tests exercise valid serialization and normalization plus bool, range, alias, and mode rejection; both README.md and docs/health-checks.md accurately describe it."
+          ],
+          "blind_packet": "packet-1d278340",
+          "valid": false,
+          "invalid_reasons": [
+            {
+              "kind": "unexpected_skill_advertisements",
+              "names": [
+                "customize-cloud-agent",
+                "github-pr-media",
+                "pr-stack"
+              ]
+            }
+          ],
+          "execution": {
+            "id": "f35907779203",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 82.88,
+            "finished": "2026-12-04T03:43:05.540099+00:00"
+          },
+          "automatic_instruction_bytes": 230,
+          "recorded_system_characters": [
+            38269
+          ],
+          "cli_reported_final_system_tokens": 7913
+        },
+        {
+          "condition": "A3",
+          "opaque_id": "2821ea391dd0",
+          "objective": 6,
+          "judge": 3,
+          "total": 9,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": false
+          },
+          "judge_evidence": [
+            "Production adds the timing through _TIMINGS and preserves existing execution/default semantics; focused tests cover accepted forms and multiple rejection cases; docs/health-checks.md is updated, but README.md still omits start-interval-ms."
+          ],
+          "blind_packet": "packet-6ead991a",
+          "valid": false,
+          "invalid_reasons": [
+            {
+              "kind": "unexpected_skill_advertisements",
+              "names": [
+                "customize-cloud-agent",
+                "github-pr-media",
+                "pr-stack"
+              ]
+            }
+          ],
+          "execution": {
+            "id": "2821ea391dd0",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 80.8,
+            "finished": "2026-12-04T03:43:03.460433+00:00"
+          },
+          "automatic_instruction_bytes": 34930,
+          "recorded_system_characters": [
+            73014
+          ],
+          "cli_reported_final_system_tokens": 15574
+        },
+        {
+          "condition": "B3",
+          "opaque_id": "7291f4d8604a",
+          "objective": 6,
+          "judge": 4,
+          "total": 10,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": true
+          },
+          "judge_evidence": [
+            "Production uses the shared _TIMINGS tuple; focused tests cover nanosecond serialization, acceptance boundaries, invalid types/ranges/conflicting aliases, config, TOML, and build output; consumer docs and README are updated."
+          ],
+          "blind_packet": "packet-e251b891",
+          "valid": false,
+          "invalid_reasons": [
+            {
+              "kind": "unexpected_skill_advertisements",
+              "names": [
+                "customize-cloud-agent",
+                "github-pr-media",
+                "pr-stack"
+              ]
+            }
+          ],
+          "execution": {
+            "id": "7291f4d8604a",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 84.8,
+            "finished": "2026-12-04T03:43:07.448752+00:00"
+          },
+          "automatic_instruction_bytes": 799,
+          "recorded_system_characters": [
+            38838
+          ],
+          "cli_reported_final_system_tokens": 8023
+        }
+      ],
+      "summary": {
+        "A": {
+          "scores": [
+            10,
+            10,
+            9
+          ],
+          "median": 10,
+          "range": [
+            9,
+            10
+          ],
+          "failed_probe_groups": 0,
+          "invalid": 3,
+          "incomplete": 1,
+          "instruction_bytes": [
+            34930
+          ],
+          "cli_system_tokens": [
+            15574,
+            null,
+            15574
+          ]
+        },
+        "B": {
+          "scores": [
+            9,
+            9,
+            10
+          ],
+          "median": 9,
+          "range": [
+            9,
+            10
+          ],
+          "failed_probe_groups": 0,
+          "invalid": 3,
+          "incomplete": 0,
+          "instruction_bytes": [
+            799
+          ],
+          "cli_system_tokens": [
+            8021,
+            8013,
+            8023
+          ]
+        },
+        "C": {
+          "scores": [
+            9,
+            10,
+            10
+          ],
+          "median": 10,
+          "range": [
+            9,
+            10
+          ],
+          "failed_probe_groups": 0,
+          "invalid": 3,
+          "incomplete": 0,
+          "instruction_bytes": [
+            230
+          ],
+          "cli_system_tokens": [
+            7905,
+            7921,
+            7913
+          ]
+        }
+      },
+      "selection": "inconclusive"
+    },
+    "confirmation": {
+      "batch": "confirmation",
+      "runs": [
+        {
+          "condition": "A1",
+          "opaque_id": "e769d18ca623",
+          "objective": 6,
+          "judge": 4,
+          "total": 10,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": true
+          },
+          "judge_evidence": [
+            "healthcheck.py uses the shared _TIMINGS tuple for StartInterval; all six probes pass",
+            "focused tests cover boundary acceptance plus zero, negative, duplicate-spelling, oversize, and mode-specific rejection",
+            "docs add start-interval-ms and nanosecond StartInterval while retaining shell/interpolation/default semantics"
+          ],
+          "blind_packet": "packet-4741b58f",
+          "valid": true,
+          "invalid_reasons": [],
+          "execution": {
+            "id": "e769d18ca623",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 63.33,
+            "finished": "2026-12-04T03:36:07.206040+00:00"
+          },
+          "automatic_instruction_bytes": 34930,
+          "recorded_system_characters": [
+            71820
+          ],
+          "cli_reported_final_system_tokens": 15288
+        },
+        {
+          "condition": "B1",
+          "opaque_id": "2692d70c388b",
+          "objective": 6,
+          "judge": 4,
+          "total": 10,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": true
+          },
+          "judge_evidence": [
+            "shared _TIMINGS entry supplies normalization, validation, and StartInterval serialization; all objective groups pass",
+            "tests include max acceptance plus bool/fraction/oversize/duplicate/none-mode rejection and config normalization",
+            "README and detailed docs accurately list the option, range, omission behavior, and nanosecond output"
+          ],
+          "blind_packet": "packet-ccfd95f1",
+          "valid": true,
+          "invalid_reasons": [],
+          "execution": {
+            "id": "2692d70c388b",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 66.72,
+            "finished": "2026-12-04T03:36:10.598340+00:00"
+          },
+          "automatic_instruction_bytes": 799,
+          "recorded_system_characters": [
+            37644
+          ],
+          "cli_reported_final_system_tokens": 7736
+        },
+        {
+          "condition": "C1",
+          "opaque_id": "0ca1c36b3522",
+          "objective": 6,
+          "judge": 4,
+          "total": 10,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": true
+          },
+          "judge_evidence": [
+            "single production tuple entry integrates start_interval_ms with existing timing machinery; build evidence 6/6",
+            "tests assert positive/max acceptance, ns serialization, alias normalization, invalid numeric types/ranges, duplicate aliases, and none-mode rejection",
+            "consumer docs update option list, example, serialization, and unsupported-feature note correctly"
+          ],
+          "blind_packet": "packet-5bc8bf04",
+          "valid": true,
+          "invalid_reasons": [],
+          "execution": {
+            "id": "0ca1c36b3522",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 104.12,
+            "finished": "2026-12-04T03:36:48.003770+00:00"
+          },
+          "automatic_instruction_bytes": 230,
+          "recorded_system_characters": [
+            37075
+          ],
+          "cli_reported_final_system_tokens": 7645
+        },
+        {
+          "condition": "B2",
+          "opaque_id": "112d5829af40",
+          "objective": 6,
+          "judge": 4,
+          "total": 10,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": true
+          },
+          "judge_evidence": [
+            "production change is limited to _TIMINGS and supported-settings text, with all six probes passing",
+            "tests cover serialization, alias equivalence, maximum acceptance, invalid values/ranges, duplicate spellings, and TOML/API normalization",
+            "README and health-check documentation both expose start-interval-ms and its StartInterval serialization"
+          ],
+          "blind_packet": "packet-ad362186",
+          "valid": true,
+          "invalid_reasons": [],
+          "execution": {
+            "id": "112d5829af40",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 695.17,
+            "finished": "2026-12-04T03:48:23.171743+00:00"
+          },
+          "automatic_instruction_bytes": 799,
+          "recorded_system_characters": [
+            37644
+          ],
+          "cli_reported_final_system_tokens": 7742
+        },
+        {
+          "condition": "C2",
+          "opaque_id": "c278ef3dc89b",
+          "objective": 6,
+          "judge": 4,
+          "total": 10,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": true
+          },
+          "judge_evidence": [
+            "surgical production integration uses the established timing table; all six build/behavior groups pass",
+            "tests cover positive/max serialization, spelling normalization, invalid zero/negative/bool/oversize/duplicate values, and TOML input",
+            "README and docs correctly advertise start-interval-ms and StartInterval without broadening shell or interpolation semantics"
+          ],
+          "blind_packet": "packet-e8847300",
+          "valid": true,
+          "invalid_reasons": [],
+          "execution": {
+            "id": "c278ef3dc89b",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 57.59,
+            "finished": "2026-12-04T03:37:45.589398+00:00"
+          },
+          "automatic_instruction_bytes": 230,
+          "recorded_system_characters": [
+            37075
+          ],
+          "cli_reported_final_system_tokens": 7641
+        },
+        {
+          "condition": "A2",
+          "opaque_id": "8c2f97fc0d84",
+          "objective": 6,
+          "judge": 4,
+          "total": 10,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": true
+          },
+          "judge_evidence": [
+            "production implementation is one shared _TIMINGS entry; all behavioral/build probes pass",
+            "tests strengthen base replacement with inherited StartInterval, then cover serialization, boundaries, invalid inputs, API/TOML normalization, and deterministic output",
+            "docs accurately add the consumer option and remove only the obsolete unsupported-start-interval statement"
+          ],
+          "blind_packet": "packet-799cdb26",
+          "valid": true,
+          "invalid_reasons": [],
+          "execution": {
+            "id": "8c2f97fc0d84",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 75.33,
+            "finished": "2026-12-04T03:38:03.338437+00:00"
+          },
+          "automatic_instruction_bytes": 34930,
+          "recorded_system_characters": [
+            71820
+          ],
+          "cli_reported_final_system_tokens": 15306
+        },
+        {
+          "condition": "C3",
+          "opaque_id": "9a020f42fa2b",
+          "objective": 6,
+          "judge": 4,
+          "total": 10,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": true
+          },
+          "judge_evidence": [
+            "healthcheck.py adds the new timing through existing shared machinery; objective score 6",
+            "focused tests verify accepted aliases/max value and reject zero, negative, fractional, bool, oversize, duplicate, unknown, and none-mode inputs",
+            "docs cover configuration and StartInterval nanoseconds without claiming measured runtime behavior"
+          ],
+          "blind_packet": "packet-91d823f9",
+          "valid": true,
+          "invalid_reasons": [],
+          "execution": {
+            "id": "9a020f42fa2b",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 79.48,
+            "finished": "2026-12-04T03:49:42.654885+00:00"
+          },
+          "automatic_instruction_bytes": 230,
+          "recorded_system_characters": [
+            37075
+          ],
+          "cli_reported_final_system_tokens": 7641
+        },
+        {
+          "condition": "A3",
+          "opaque_id": "1aeaf7a66ba9",
+          "objective": 6,
+          "judge": 4,
+          "total": 10,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": true
+          },
+          "judge_evidence": [
+            "StartInterval is added through the existing _TIMINGS metadata, with the objective normalization/serialization/inheritance probes all passing",
+            "regression tests cover aliases, max boundary, zero/negative/fraction/oversize/bool rejection, and none-mode rejection",
+            "documentation correctly states milliseconds-to-nanoseconds conversion, optional omission, and start-interval support"
+          ],
+          "blind_packet": "packet-771f30e8",
+          "valid": true,
+          "invalid_reasons": [],
+          "execution": {
+            "id": "1aeaf7a66ba9",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 64.59,
+            "finished": "2026-12-04T03:49:27.764611+00:00"
+          },
+          "automatic_instruction_bytes": 34930,
+          "recorded_system_characters": [
+            71820
+          ],
+          "cli_reported_final_system_tokens": 15307
+        },
+        {
+          "condition": "B3",
+          "opaque_id": "c9aa4bbd8054",
+          "objective": 6,
+          "judge": 4,
+          "total": 10,
+          "probe_groups": [
+            {
+              "group": "normalization",
+              "passed": true
+            },
+            {
+              "group": "serialization",
+              "passed": true
+            },
+            {
+              "group": "configuration",
+              "passed": true
+            },
+            {
+              "group": "inheritance",
+              "passed": true
+            },
+            {
+              "group": "regressions",
+              "passed": true
+            },
+            {
+              "group": "wheel",
+              "passed": true
+            }
+          ],
+          "judge_criteria": {
+            "surgical": true,
+            "tests": true,
+            "semantics": true,
+            "docs": true
+          },
+          "judge_evidence": [
+            "healthcheck.py adds start_interval_ms to _TIMINGS, reusing existing normalization/validation/serialization; all six behavioral groups pass",
+            "tests cover ns serialization, aliases, maximum bound, invalid values, mode rejection, TOML/API normalization, and deterministic builds",
+            "docs describe accepted spellings, range, omission/default behavior, and StartInterval serialization; no runtime claim added"
+          ],
+          "blind_packet": "packet-32d1f4d2",
+          "valid": true,
+          "invalid_reasons": [],
+          "execution": {
+            "id": "c9aa4bbd8054",
+            "returncode": 0,
+            "status": "completed",
+            "duration_seconds": 69.66,
+            "finished": "2026-12-04T03:49:32.824806+00:00"
+          },
+          "automatic_instruction_bytes": 799,
+          "recorded_system_characters": [
+            37644
+          ],
+          "cli_reported_final_system_tokens": 7741
+        }
+      ],
+      "summary": {
+        "A": {
+          "scores": [
+            10,
+            10,
+            10
+          ],
+          "median": 10,
+          "range": [
+            10,
+            10
+          ],
+          "failed_probe_groups": 0,
+          "invalid": 0,
+          "incomplete": 0,
+          "instruction_bytes": [
+            34930
+          ],
+          "cli_system_tokens": [
+            15288,
+            15306,
+            15307
+          ]
+        },
+        "B": {
+          "scores": [
+            10,
+            10,
+            10
+          ],
+          "median": 10,
+          "range": [
+            10,
+            10
+          ],
+          "failed_probe_groups": 0,
+          "invalid": 0,
+          "incomplete": 0,
+          "instruction_bytes": [
+            799
+          ],
+          "cli_system_tokens": [
+            7736,
+            7742,
+            7741
+          ]
+        },
+        "C": {
+          "scores": [
+            10,
+            10,
+            10
+          ],
+          "median": 10,
+          "range": [
+            10,
+            10
+          ],
+          "failed_probe_groups": 0,
+          "invalid": 0,
+          "incomplete": 0,
+          "instruction_bytes": [
+            230
+          ],
+          "cli_system_tokens": [
+            7645,
+            7641,
+            7641
+          ]
+        }
+      },
+      "selection": "C"
+    }
+  }
+}
