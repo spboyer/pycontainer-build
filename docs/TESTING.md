@@ -10,6 +10,12 @@ excluded by default:
 The SBOM schema regressions require the test-only `jsonschema` package. SPDX
 2.3 and CycloneDX 1.4 schemas are checked-in fixtures; validation is offline.
 
+`tests/test_core_boundaries.py` imports every core module and exercises both
+module CLI entrypoints with isolated Python (`-I -S`), without site packages.
+An audit hook rejects network connections and external processes during these
+operations. This checks the dependency-free, offline import/help boundary;
+dependency installation and runtime image startup are separate checks.
+
 ```shell
 uv sync --locked --group test --group build
 uv run --locked --group test python -m pytest --collect-only -q
