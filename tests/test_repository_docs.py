@@ -8,6 +8,8 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# Squad SDK upgrade source; `squad upgrade` mirrors it into the live team files.
+SQUAD_TEMPLATES = ".squad/templates/"
 
 
 def _tracked_paths():
@@ -16,7 +18,7 @@ def _tracked_paths():
         cwd=ROOT, check=True, capture_output=True, timeout=10,
     )
     return [name for name in tracked.stdout.decode("utf-8").split("\0")
-            if name and (ROOT / name).is_file()]
+            if name and not name.startswith(SQUAD_TEMPLATES) and (ROOT / name).is_file()]
 
 
 def test_markdown_documents_are_not_byte_identical_copies():
@@ -46,7 +48,11 @@ def test_agent_instruction_text_matches_evaluated_sources():
             continue
         text = (ROOT / name).read_text(encoding="utf-8")
         actual[name] = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    assert actual == evidence["sources"], (
+    squad = evidence.get("squad_sources", {})
+    squad_patterns = (".github/agents/squad.agent.md", ".github/skills/*/SKILL.md")
+    unexpected = [name for name in squad if not any(fnmatch(name, pattern) for pattern in squad_patterns)]
+    assert not unexpected, f"Only Squad-owned files may be pinned outside the evaluated sources: {unexpected}"
+    assert actual == {**evidence["sources"], **squad}, (
         "Agent text differs from the evaluated sources. Re-evaluate the changed "
         "instruction set and update tests/fixtures/agent-context.json with the evidence."
     )

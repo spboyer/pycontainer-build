@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "clients": [
+    "copilot"
+  ],
+  "defaultModel": "hydrafusion",
+  "agentModelOverrides": {
+    "mimir": "hydrafusion-max",
+    "heimdall": "hydrafusion-max",
+    "hermod": "hydrafusion-max",
+    "brokkr": "hydrafusion",
+    "sindri": "hydrafusion",
+    "verdandi": "hydrafusion",
+    "bragi": "hydrafusion",
+    "saga": "hydrafusion",
+    "ullr": "hydrafusion",
+    "njord": "hydrafusion",
+    "huginn": "hydrafusion",
+    "scribe": "mai-code-2-flash",
+    "ralph": "mai-code-2-flash",
+    "rai": "mai-code-2",
+    "fact-checker": "mai-code-2"
+  }
+}

@@ -1,0 +1,129 @@
+{
+  "assignment_cast_snapshots": {
+    "cli-cast-r2-2026-12-04T16:01:36.762Z": {
+      "created_at": "2026-12-04T16:01:36.762Z",
+      "agents": [
+        "mimir"
+      ],
+      "universe": "cli-cast"
+    },
+    "cli-cast-r3-2026-12-04T16:01:42.150Z": {
+      "created_at": "2026-12-04T16:01:42.150Z",
+      "agents": [
+        "brokkr"
+      ],
+      "universe": "cli-cast"
+    },
+    "cli-cast-r4-2026-12-04T16:01:48.110Z": {
+      "created_at": "2026-12-04T16:01:48.110Z",
+      "agents": [
+        "sindri"
+      ],
+      "universe": "cli-cast"
+    },
+    "cli-cast-r5-2026-12-04T16:01:55.638Z": {
+      "created_at": "2026-12-04T16:01:55.638Z",
+      "agents": [
+        "heimdall"
+      ],
+      "universe": "cli-cast"
+    },
+    "cli-cast-r6-2026-12-04T16:02:01.998Z": {
+      "created_at": "2026-12-04T16:02:01.998Z",
+      "agents": [
+        "hermod"
+      ],
+      "universe": "cli-cast"
+    },
+    "cli-cast-r7-2026-12-04T16:02:07.480Z": {
+      "created_at": "2026-12-04T16:02:07.480Z",
+      "agents": [
+        "verdandi"
+      ],
+      "universe": "cli-cast"
+    },
+    "cli-cast-r8-2026-12-04T16:02:14.119Z": {
+      "created_at": "2026-12-04T16:02:14.119Z",
+      "agents": [
+        "bragi"
+      ],
+      "universe": "cli-cast"
+    },
+    "cli-cast-r9-2026-12-04T16:02:19.366Z": {
+      "created_at": "2026-12-04T16:02:19.366Z",
+      "agents": [
+        "saga"
+      ],
+      "universe": "cli-cast"
+    },
+    "cli-cast-r10-2026-12-04T16:02:24.952Z": {
+      "created_at": "2026-12-04T16:02:24.952Z",
+      "agents": [
+        "ullr"
+      ],
+      "universe": "cli-cast"
+    },
+    "cli-cast-r11-2026-12-04T16:02:29.546Z": {
+      "created_at": "2026-12-04T16:02:29.546Z",
+      "agents": [
+        "njord"
+      ],
+      "universe": "cli-cast"
+    },
+    "cli-cast-r12-2026-12-04T16:02:34.094Z": {
+      "created_at": "2026-12-04T16:02:34.094Z",
+      "agents": [
+        "huginn"
+      ],
+      "universe": "cli-cast"
+    }
+  },
+  "universe_usage_history": [
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-04T16:01:36.762Z"
+    },
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-04T16:01:42.150Z"
+    },
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-04T16:01:48.110Z"
+    },
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-04T16:01:55.638Z"
+    },
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-04T16:02:01.998Z"
+    },
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-04T16:02:07.480Z"
+    },
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-04T16:02:14.119Z"
+    },
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-04T16:02:19.366Z"
+    },
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-04T16:02:24.952Z"
+    },
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-04T16:02:29.546Z"
+    },
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-04T16:02:34.094Z"
+    }
+  ],
+  "transaction_id": "28251a43-2449-46d5-b7c9-19759d41d8e9",
+  "registry_revision": 12
+}

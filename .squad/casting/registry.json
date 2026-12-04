@@ -1,0 +1,108 @@
+{
+  "schema": "squad-agent-provenance/v1",
+  "schema_version": 1,
+  "revision": 12,
+  "generated_at": "2026-12-04T16:02:34.094Z",
+  "agents": {
+    "mimir": {
+      "display_name": "Mimir",
+      "persistent_name": "Mimir",
+      "role": "Lead / Architect",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-04T16:01:36.762Z",
+      "updated_at": "2026-12-04T16:01:36.762Z"
+    },
+    "brokkr": {
+      "display_name": "Brokkr",
+      "persistent_name": "Brokkr",
+      "role": "Image Build & OCI Core",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-04T16:01:42.150Z",
+      "updated_at": "2026-12-04T16:01:42.150Z"
+    },
+    "sindri": {
+      "display_name": "Sindri",
+      "persistent_name": "Sindri",
+      "role": "Python Dependencies & Packaging",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-04T16:01:48.110Z",
+      "updated_at": "2026-12-04T16:01:48.110Z"
+    },
+    "heimdall": {
+      "display_name": "Heimdall",
+      "persistent_name": "Heimdall",
+      "role": "Registry, Auth & Supply-Chain Security",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-04T16:01:55.638Z",
+      "updated_at": "2026-12-04T16:01:55.638Z"
+    },
+    "hermod": {
+      "display_name": "Hermod",
+      "persistent_name": "Hermod",
+      "role": "Performance, Caching & Dev Loop",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-04T16:02:01.998Z",
+      "updated_at": "2026-12-04T16:02:01.998Z"
+    },
+    "verdandi": {
+      "display_name": "Verdandi",
+      "persistent_name": "Verdandi",
+      "role": "Test & Runtime Verification",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-04T16:02:07.480Z",
+      "updated_at": "2026-12-04T16:02:07.480Z"
+    },
+    "bragi": {
+      "display_name": "Bragi",
+      "persistent_name": "Bragi",
+      "role": "Technical Documentation & Examples",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-04T16:02:14.119Z",
+      "updated_at": "2026-12-04T16:02:14.119Z"
+    },
+    "saga": {
+      "display_name": "Saga",
+      "persistent_name": "Saga",
+      "role": "Documentation Lead & Website",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-04T16:02:19.366Z",
+      "updated_at": "2026-12-04T16:02:19.366Z"
+    },
+    "ullr": {
+      "display_name": "Ullr",
+      "persistent_name": "Ullr",
+      "role": "Plugins & Deployment Integrations",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-04T16:02:24.952Z",
+      "updated_at": "2026-12-04T16:02:24.952Z"
+    },
+    "njord": {
+      "display_name": "Njord",
+      "persistent_name": "Njord",
+      "role": "Release & Developer Infrastructure",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-04T16:02:29.546Z",
+      "updated_at": "2026-12-04T16:02:29.546Z"
+    },
+    "huginn": {
+      "display_name": "Huginn",
+      "persistent_name": "Huginn",
+      "role": "Developer Relations & Socialization",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-04T16:02:34.094Z",
+      "updated_at": "2026-12-04T16:02:34.094Z"
+    }
+  },
+  "transaction_id": "28251a43-2449-46d5-b7c9-19759d41d8e9"
+}
