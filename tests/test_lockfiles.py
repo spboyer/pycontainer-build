@@ -80,6 +80,52 @@ def _selected(selection):
 
 
 @pytest.mark.parametrize("kind", sorted(FORMATS))
+def test_lock_selection_keeps_its_manifest_roots(tmp_path, kind):
+    context = _copy(tmp_path, kind)
+    lock_name, manifest_name = FORMATS[kind]
+    selection = load_lockfile(context, Path(lock_name), PY311)
+    roots, source = lockfile_module._locked_verification_roots(selection, context, PY311)
+    assert roots
+
+    replacement = "[packages]\n" if kind == "pipenv" else '[project]\nname = "replacement"\n'
+    (context / manifest_name).write_text(replacement, encoding="utf-8")
+    retained, retained_source = lockfile_module._locked_verification_roots(selection, context, PY311)
+
+    assert tuple(map(str, retained)) == tuple(map(str, roots))
+    assert retained_source == source
+    with pytest.raises(LockfileError, match="roots changed after dependency selection"):
+        verify_locked_installation(
+            selection, context, tmp_path / "site", PY311, verification_roots=([], source)
+        )
+    incomplete = LockSelection(selection.kind, selection.path, selection.packages)
+    with pytest.raises(LockfileError, match="missing its manifest-root snapshot"):
+        verify_locked_installation(incomplete, context, tmp_path / "site", PY311)
+
+
+@pytest.mark.parametrize("kind", sorted(FORMATS))
+def test_lock_reader_uses_the_manifest_captured_for_roots(tmp_path, monkeypatch, kind):
+    context = _copy(tmp_path, kind)
+    lock_name, manifest_name = FORMATS[kind]
+    manifest_path = context / manifest_name
+    original_manifest = manifest_path.read_text(encoding="utf-8")
+    reader = getattr(lockfile_module, f"_load_{kind}")
+
+    def read_after_manifest_change(path, environment, context_dir, manifest=None):
+        manifest_path.write_text("[packages]\n", encoding="utf-8")
+        try:
+            return reader(path, environment, context_dir, manifest)
+        finally:
+            manifest_path.write_text(original_manifest, encoding="utf-8")
+
+    monkeypatch.setattr(lockfile_module, f"_load_{kind}", read_after_manifest_change)
+    selection = load_lockfile(context, Path(lock_name), PY311)
+
+    assert _selected(selection) == EXPECTED_311
+    roots, _ = lockfile_module._locked_verification_roots(selection, context, PY311)
+    assert roots
+
+
+@pytest.mark.parametrize("kind", sorted(FORMATS))
 @pytest.mark.parametrize("target_kind", ["outside", "dangling"])
 @pytest.mark.parametrize("operation", ["preflight", "load", "verify"])
 def test_lock_manifest_link_cannot_leave_context_or_dangle(tmp_path, kind, target_kind, operation):
@@ -742,6 +788,152 @@ def test_pdm_multiple_indexes_fail_closed_including_preflight(tmp_path, prefligh
             preflight_lockfile(context, Path("pdm.lock"))
         else:
             load_lockfile(context, Path("pdm.lock"), PY311)
+
+
+PDM_ARTIFACT_URL = "https://one.example.invalid/secret-tenant/packages"
+
+
+def _pdm_with_recorded_urls(tmp_path, *, static_urls=True, package="anyio", package_url=False):
+    context = _copy(tmp_path, "pdm")
+    lock_path = context / "pdm.lock"
+    text = lock_path.read_text(encoding="utf-8")
+    if static_urls:
+        text = text.replace('strategy = ["inherit_metadata"]', 'strategy = ["inherit_metadata", "static_urls"]')
+    if package_url:
+        text = text.replace(
+            f'name = "{package}"\n', f'name = "{package}"\nurl = "{PDM_ARTIFACT_URL}/{package}.whl"\n', 1
+        )
+    else:
+        block = text.index(f'name = "{package}"\n')
+        start = text.index("{file = ", block)
+        end = text.index('", hash', start)
+        filename = text[start + len('{file = "'):end]
+        text = text[:start] + f'{{url = "{PDM_ARTIFACT_URL}/{filename}' + text[end:]
+    lock_path.write_text(text, encoding="utf-8")
+    return context
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"static_urls": False},
+        {"static_urls": False, "package": "pluggy"},
+        {"static_urls": False, "package": "pluggy", "package_url": True},
+    ],
+    ids=["generated", "url-without-strategy", "inactive-file-url", "inactive-package-url"],
+)
+@pytest.mark.parametrize("preflight", [False, True])
+def test_pdm_recorded_artifact_urls_fail_closed_without_echoing_them(tmp_path, options, preflight):
+    context = _pdm_with_recorded_urls(tmp_path, **options)
+
+    with pytest.raises(LockfileError, match="artifact URLs") as error:
+        if preflight:
+            preflight_lockfile(context, Path("pdm.lock"))
+        else:
+            load_lockfile(context, Path("pdm.lock"), PY311)
+    assert "example.invalid" not in str(error.value)
+    assert "secret-tenant" not in str(error.value)
+
+
+def test_pdm_static_urls_strategy_alone_fails_closed(tmp_path):
+    context = _copy(tmp_path, "pdm")
+    lock_path = context / "pdm.lock"
+    lock_path.write_text(
+        lock_path.read_text(encoding="utf-8").replace(
+            'strategy = ["inherit_metadata"]', 'strategy = ["inherit_metadata", "static_urls"]'
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(LockfileError, match="static_urls strategy"):
+        preflight_lockfile(context, Path("pdm.lock"))
+
+
+@pytest.mark.parametrize("name", [
+    "https://user:synthetic-secret@example.invalid/private",
+    "injected\nlog-line",
+    "injected\tlog-field",
+])
+@pytest.mark.parametrize("diagnostic", ["package-url", "file-url", "invalid-files"])
+@pytest.mark.parametrize("preflight", [False, True])
+def test_pdm_url_guard_diagnostics_do_not_echo_package_names(tmp_path, name, diagnostic, preflight):
+    context = _pdm_with_recorded_urls(
+        tmp_path, static_urls=False, package="pluggy", package_url=diagnostic == "package-url",
+    )
+    lock_path = context / "pdm.lock"
+    text = lock_path.read_text(encoding="utf-8").replace('name = "pluggy"', f"name = {json.dumps(name)}")
+    if diagnostic == "invalid-files":
+        start = text.index("files = [\n", text.index(f"name = {json.dumps(name)}"))
+        text = text[:start] + 'files = [\n    "invalid",\n' + text[start + len("files = [\n"):]
+    lock_path.write_text(text, encoding="utf-8")
+
+    with pytest.raises(LockfileError) as error:
+        if preflight:
+            preflight_lockfile(context, Path("pdm.lock"))
+        else:
+            load_lockfile(context, Path("pdm.lock"), PY311)
+    message = str(error.value)
+    assert name not in message
+    assert "synthetic-secret" not in message
+    assert "\n" not in message
+    assert "\t" not in message
+
+
+@pytest.mark.parametrize("malformed", ["strategy", "packages", "files"])
+def test_pdm_malformed_strategy_or_files_fail_closed(tmp_path, malformed):
+    context = _copy(tmp_path, "pdm")
+    lock_path = context / "pdm.lock"
+    text = lock_path.read_text(encoding="utf-8")
+    if malformed == "strategy":
+        text = text.replace('strategy = ["inherit_metadata"]', 'strategy = "inherit_metadata"', 1)
+    elif malformed == "packages":
+        text = 'package = ["invalid"]\n' + text[:text.index("[[package]]")]
+    else:
+        files = text.index("files = [\n", text.index('name = "pluggy"'))
+        text = text[:files] + 'files = [\n    "invalid",\n' + text[files + len("files = [\n"):]
+    lock_path.write_text(text, encoding="utf-8")
+
+    with pytest.raises(LockfileError, match="invalid"):
+        preflight_lockfile(context, Path("pdm.lock"))
+
+
+def test_pdm_filename_only_locks_are_unaffected(tmp_path):
+    context = _copy(tmp_path, "pdm")
+
+    preflight_lockfile(context, Path("pdm.lock"))
+    assert _selected(load_lockfile(context, Path("pdm.lock"), PY311)) == EXPECTED_311
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_pdm_recorded_artifact_urls_block_build_install_and_cache(tmp_path, monkeypatch, dry_run):
+    context = _pdm_with_recorded_urls(tmp_path)
+    (context / "app.py").write_text("print('ok')\n")
+    monkeypatch.setattr(
+        "pycontainer.builder.install_locked_requirements",
+        lambda *args, **kwargs: pytest.fail("wrong-origin dependency install ran"),
+    )
+    monkeypatch.setattr(
+        "pycontainer.builder.install_requirements",
+        lambda *args, **kwargs: pytest.fail("dependency install ran"),
+    )
+    monkeypatch.setattr(
+        ImageBuilder, "_cached_dependency_layer",
+        lambda *args, **kwargs: pytest.fail("dependency cache was consulted"),
+    )
+    monkeypatch.setattr(
+        ImageBuilder, "_pull_base_image",
+        lambda self, layers_dir, os_name, arch: ([], BASE_CONFIG),
+    )
+    builder = ImageBuilder(BuildConfig(
+        context_dir=str(context), output_dir=str(tmp_path / "output"),
+        cache_dir=str(tmp_path / "cache"), base_image="python:3.11-slim-bookworm",
+        include_deps=True, dry_run=dry_run, include_paths=["app.py"], cmd=["python", "app.py"],
+    ))
+    assert (builder.cache is None) is dry_run
+
+    with pytest.raises(LockfileError, match="artifact URLs"):
+        builder.build()
 
 
 def test_pdm_toml_index_settings_are_rejected(tmp_path):
@@ -2231,10 +2423,12 @@ def test_each_locked_index_install_evaluates_markers_for_the_target(tmp_path, mo
     site_packages = tmp_path / "stage" / "site-packages"
     site_packages.parent.mkdir()
     commands = []
+    environments = []
     popen = subprocess.Popen
 
     def record_pip(command, *args, **kwargs):
         commands.append(command)
+        environments.append(kwargs["env"])
         return popen(command, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "Popen", record_pip)
@@ -2248,6 +2442,15 @@ def test_each_locked_index_install_evaluates_markers_for_the_target(tmp_path, mo
     bootstrap = _PIP_TARGET_SCRIPT.read_text(encoding="utf-8")
     assert len(commands) == 2
     assert all(command[1:5] == ["-E", "-P", "-c", bootstrap] for command in commands)
+    assert all(
+        {"--isolated", "--no-deps", "--require-hashes"} <= set(command)
+        for command in commands
+    )
+    assert all(
+        {key.upper(): value for key, value in env.items() if key.upper().startswith("PIP_")}
+        == {"PIP_CONFIG_FILE": os.devnull}
+        for env in environments
+    )
     assert {path.name for path in site_packages.iterdir()} >= {"marker_first", "marker_second"}
     assert any("marker-first" in path for path in index_a.requests)
     assert any("marker-second" in path for path in index_b.requests)
@@ -2464,7 +2667,7 @@ def _bypass_locked_pip_isolation(monkeypatch, key):
     monkeypatch.setattr(
         dependencies,
         "_locked_pip_environment",
-        lambda temporary_dir: {
+        lambda temporary_dir, _source_environment=None: {
             **os.environ,
             **{name: str(temporary_dir) for name in ("TMP", "TEMP", "TMPDIR")},
         },
@@ -2791,6 +2994,284 @@ def test_cli_and_toml_select_lockfile_options(tmp_path, monkeypatch):
     config_path = tmp_path / "pycontainer.toml"
     config_path.write_text('[build]\nlockfile = "uv.lock"\n')
     assert _capture_config(monkeypatch, ["build", "--config", str(config_path)]).lockfile == "uv.lock"
+
+
+_EXTRA_PACKAGES = ("base-dep", "proxy-dep", "shared-dep", "socks-dep", "web-dep", "win-dep")
+
+
+def _write_uv_extras_project(context, *, registry="https://pypi.org/simple", digests=None):
+    """Synthetic uv project whose root declares extras with markers and a transitive extra."""
+    digests = digests or {}
+    context.mkdir(parents=True, exist_ok=True)
+    (context / "app.py").write_text("print('app')\n")
+    (context / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10"\n'
+        'dependencies = ["base-dep==1.0"]\n\n'
+        "[project.optional-dependencies]\n"
+        'Web_API = ["web-dep==1.0", "shared-dep==1.0"]\n'
+        "cli = [\"shared-dep==1.0\", \"win-dep==1.0; sys_platform == 'win32'\"]\n"
+        'socks = ["proxy-dep[socks]==1.0"]\n'
+        "empty = []\n"
+        f'\n[[tool.uv.index]]\nurl = "{registry}"\n',
+        encoding="utf-8",
+    )
+    blocks = []
+    for name in _EXTRA_PACKAGES:
+        module = name.replace("-", "_")
+        digest = digests.get(name, "0" * 64)
+        block = (
+            f'[[package]]\nname = "{name}"\nversion = "1.0"\nsource = {{ registry = "{registry}" }}\n'
+            f'wheels = [{{ url = "https://example.invalid/{module}-1.0-py3-none-any.whl", '
+            f'hash = "sha256:{digest}" }}]\n'
+        )
+        if name == "proxy-dep":
+            block += '\n[package.optional-dependencies]\nsocks = [{ name = "socks-dep" }]\n'
+        blocks.append(block)
+    blocks.append(
+        """[[package]]
+name = "demo"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [{ name = "base-dep" }]
+
+[package.optional-dependencies]
+cli = [
+    { name = "shared-dep" },
+    { name = "win-dep", marker = "sys_platform == 'win32'" },
+]
+socks = [{ name = "proxy-dep", extra = ["socks"] }]
+web-api = [
+    { name = "shared-dep" },
+    { name = "web-dep" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "base-dep", specifier = "==1.0" },
+    { name = "proxy-dep", extras = ["socks"], marker = "extra == 'socks'", specifier = "==1.0" },
+    { name = "shared-dep", marker = "extra == 'cli'", specifier = "==1.0" },
+    { name = "shared-dep", marker = "extra == 'web-api'", specifier = "==1.0" },
+    { name = "web-dep", marker = "extra == 'web-api'", specifier = "==1.0" },
+    { name = "win-dep", marker = "sys_platform == 'win32' and extra == 'cli'", specifier = "==1.0" },
+]
+provides-extras = ["web-api", "cli", "socks", "empty"]
+"""
+    )
+    (context / "uv.lock").write_text(
+        'version = 1\nrevision = 3\nrequires-python = ">=3.10"\n\n' + "\n".join(blocks),
+        encoding="utf-8",
+    )
+    return context
+
+
+@pytest.mark.parametrize(
+    ("extras", "canonical", "expected"),
+    [
+        ((), (), {"base-dep"}),
+        (("Web_API",), ("web-api",), {"base-dep", "shared-dep", "web-dep"}),
+        (("cli",), ("cli",), {"base-dep", "shared-dep"}),
+        (("cli", "Web.API", "web-api"), ("cli", "web-api"), {"base-dep", "shared-dep", "web-dep"}),
+        (("socks",), ("socks",), {"base-dep", "proxy-dep", "socks-dep"}),
+        (("empty",), ("empty",), {"base-dep"}),
+    ],
+)
+def test_uv_root_extras_select_target_closure(tmp_path, extras, canonical, expected):
+    context = _write_uv_extras_project(tmp_path / "ctx")
+
+    selection = load_lockfile(context, Path("uv.lock"), PY311, root_extras=extras)
+
+    assert set(_selected(selection)) == expected
+    assert selection.root_extras == canonical
+    preflight_lockfile(context, Path("uv.lock"), root_extras=extras)
+
+
+def test_uv_root_extras_evaluate_target_markers_and_verification_roots(tmp_path):
+    context = _write_uv_extras_project(tmp_path / "ctx")
+
+    plain = load_lockfile(context, Path("uv.lock"), PY311)
+    linux = load_lockfile(context, Path("uv.lock"), PY311, root_extras=("cli", "socks"))
+    windows = load_lockfile(
+        context, Path("uv.lock"), {**PY311, "sys_platform": "win32"}, root_extras=("cli",)
+    )
+
+    assert plain.verification_roots == (("base-dep==1.0",), "pyproject.toml")
+    assert sorted(linux.verification_roots[0]) == [
+        "base-dep==1.0", "proxy-dep[socks]==1.0", "shared-dep==1.0",
+    ]
+    assert "win-dep" in _selected(windows)
+    assert "win-dep==1.0" in windows.verification_roots[0]
+
+
+@pytest.mark.parametrize(
+    ("edit", "extras", "message"),
+    [
+        (None, ("missing",), r"Unknown root extra\(s\) missing; pyproject.toml declares: cli, empty, socks, web-api"),
+        (("empty = []\n", 'empty = []\n"web-api" = []\n'), ("cli",), "normalize to the same name 'web-api'"),
+        (('requires-python = ">=3.10"\n', 'requires-python = ">=3.10"\ndynamic = ["optional-dependencies"]\n'),
+         ("cli",), "dynamic optional dependencies are unsupported"),
+        (('Web_API = ["web-dep==1.0", ', 'Web_API = ["web-dep==1.0", "new-dep==1.0", '), ("cli",), "out of date"),
+    ],
+)
+def test_uv_root_extras_reject_unsupported_manifests(tmp_path, edit, extras, message):
+    context = _write_uv_extras_project(tmp_path / "ctx")
+    if edit:
+        manifest = context / "pyproject.toml"
+        manifest.write_text(manifest.read_text(encoding="utf-8").replace(*edit), encoding="utf-8")
+
+    with pytest.raises(LockfileError, match=message):
+        load_lockfile(context, Path("uv.lock"), PY311, root_extras=extras)
+    with pytest.raises(LockfileError, match=message):
+        preflight_lockfile(context, Path("uv.lock"), root_extras=extras)
+
+
+def test_uv_root_extras_require_locked_root_edges(tmp_path):
+    context = _write_uv_extras_project(tmp_path / "ctx")
+    lock = context / "uv.lock"
+    text = lock.read_text(encoding="utf-8")
+    lock.write_text(text.replace('    { name = "shared-dep" },\n    { name = "web-dep" },\n', '    { name = "shared-dep" },\n'), encoding="utf-8")
+
+    assert set(_selected(load_lockfile(context, Path("uv.lock"), PY311))) == {"base-dep"}
+    with pytest.raises(LockfileError, match="does not lock web-dep"):
+        load_lockfile(context, Path("uv.lock"), PY311, root_extras=("web-api",))
+
+
+def test_uv_root_extras_require_own_edge_when_reached_elsewhere(tmp_path):
+    context = _write_uv_extras_project(tmp_path / "ctx")
+    lock = context / "uv.lock"
+    text = lock.read_text(encoding="utf-8")
+    lock.write_text(text.replace('    { name = "shared-dep" },\n    { name = "web-dep" },\n', '    { name = "web-dep" },\n'), encoding="utf-8")
+
+    assert set(_selected(load_lockfile(context, Path("uv.lock"), PY311, root_extras=("cli",)))) == {
+        "base-dep", "shared-dep",
+    }
+    with pytest.raises(LockfileError, match=r"does not lock shared-dep==1.0 for root extra 'web-api'"):
+        load_lockfile(context, Path("uv.lock"), PY311, root_extras=("cli", "web-api"))
+
+
+def test_uv_root_extras_require_own_edge_extras(tmp_path):
+    context = _write_uv_extras_project(tmp_path / "ctx")
+    pyproject = context / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace('"shared-dep==1.0"]\ncli', '"shared-dep==1.0", "proxy-dep==1.0"]\ncli'),
+        encoding="utf-8",
+    )
+    lock = context / "uv.lock"
+    text = lock.read_text(encoding="utf-8")
+    text = text.replace(
+        'web-api = [\n    { name = "shared-dep" },',
+        'web-api = [\n    { name = "proxy-dep" },\n    { name = "shared-dep" },',
+    ).replace(
+        '    { name = "shared-dep", marker = "extra == \'web-api\'", specifier = "==1.0" },\n',
+        '    { name = "proxy-dep", marker = "extra == \'web-api\'", specifier = "==1.0" },\n'
+        '    { name = "shared-dep", marker = "extra == \'web-api\'", specifier = "==1.0" },\n',
+    )
+    lock.write_text(text, encoding="utf-8")
+    load_lockfile(context, Path("uv.lock"), PY311, root_extras=("socks", "web-api"))
+
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace('"proxy-dep==1.0"]\ncli', '"proxy-dep[socks]==1.0"]\ncli'),
+        encoding="utf-8",
+    )
+    lock.write_text(text.replace(
+        '{ name = "proxy-dep", marker = "extra == \'web-api\'", specifier = "==1.0" }',
+        '{ name = "proxy-dep", extras = ["socks"], marker = "extra == \'web-api\'", specifier = "==1.0" }',
+    ), encoding="utf-8")
+    with pytest.raises(LockfileError, match=r"does not lock proxy-dep\[socks\]==1.0 for root extra 'web-api'"):
+        load_lockfile(context, Path("uv.lock"), PY311, root_extras=("socks", "web-api"))
+
+
+@pytest.mark.parametrize("kind", ["pdm", "poetry", "pipenv"])
+def test_root_extras_are_rejected_for_non_uv_locks(tmp_path, kind):
+    context = _copy(tmp_path, kind)
+
+    with pytest.raises(LockfileError, match="supported only with uv.lock"):
+        load_lockfile(context, Path(FORMATS[kind][0]), PY311, root_extras=("socks",))
+    with pytest.raises(LockfileError, match="supported only with uv.lock"):
+        preflight_lockfile(context, Path(FORMATS[kind][0]), root_extras=("socks",))
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_root_extras_reject_requirements_source_before_base_pull(tmp_path, monkeypatch, dry_run):
+    context = tmp_path / "context"
+    context.mkdir()
+    (context / "requirements.txt").write_text("fixture-dep==1.0\n", encoding="utf-8")
+    builder = ImageBuilder(BuildConfig(
+        context_dir=str(context), output_dir=str(tmp_path / "out"), include_deps=True,
+        root_extras=["web"], dry_run=dry_run,
+    ))
+    monkeypatch.setattr(builder, "_pull_base_image", lambda *args: pytest.fail("pulled the base"))
+
+    with pytest.raises(LockfileError, match="require a uv.lock dependency source; the selected source is requirements"):
+        builder.build()
+
+
+def test_root_extras_dry_run_checks_manifest_offline(tmp_path, monkeypatch, capsys):
+    context = _write_uv_extras_project(tmp_path / "ctx")
+
+    def builder(extras):
+        image = ImageBuilder(BuildConfig(
+            context_dir=str(context), output_dir=str(tmp_path / "out"), include_deps=True,
+            root_extras=extras, dry_run=True,
+        ))
+        monkeypatch.setattr(image, "_pull_base_image", lambda *args: pytest.fail("pulled the base"))
+        return image
+
+    builder(["Web_API", "socks"]).build()
+    assert "Root Extras: socks, web-api" in capsys.readouterr().out
+    with pytest.raises(LockfileError, match="Unknown root extra"):
+        builder(["nope"]).build()
+
+
+def test_root_extras_stage_selected_packages(tmp_path, monkeypatch, indexes, capsys):
+    wheelhouse = tmp_path / "wheelhouse"
+    wheels = {
+        name: _named_wheel(
+            wheelhouse, name,
+            requires=["socks-dep==1.0; extra == 'socks'"] if name == "proxy-dep" else (),
+            extras=["socks"] if name == "proxy-dep" else (),
+        )
+        for name in _EXTRA_PACKAGES
+    }
+    index = indexes(*wheels.values())
+    context = _write_uv_extras_project(
+        tmp_path / "ctx", registry=index.url,
+        digests={name: hashlib.sha256(wheel.read_bytes()).hexdigest() for name, wheel in wheels.items()},
+    )
+    builder = _builder(
+        tmp_path, monkeypatch, context=context, include_deps=True, root_extras=["Web_API", "socks"]
+    )
+
+    builder.build()
+
+    staged = {name for name, _ in builder._staged_packages}
+    assert staged == {"base-dep", "proxy-dep", "shared-dep", "socks-dep", "web-dep"}
+    assert "Staging 5 locked packages" in capsys.readouterr().out
+
+
+def test_root_extras_config_canonicalizes_and_requires_dependencies():
+    config = BuildConfig(include_deps=True, root_extras=["Web_API", "web-api", "CLI"])
+    assert config.root_extras == ["cli", "web-api"]
+    with pytest.raises(ValueError, match="requires include_deps"):
+        BuildConfig(root_extras=["cli"])
+    with pytest.raises(ValueError, match="not a valid extra name"):
+        BuildConfig(include_deps=True, root_extras=["-bad"])
+    with pytest.raises(ValueError, match="not a valid extra name"):
+        BuildConfig(include_deps=True, root_extras=["web api"])
+
+
+def test_cli_root_extras_replace_or_clear_toml(tmp_path, monkeypatch, capsys):
+    from test_cli_config import _capture_config
+
+    config_path = tmp_path / "pycontainer.toml"
+    config_path.write_text('[build]\ninclude_deps = true\nroot_extras = ["Web_API", "cli"]\n')
+    base = ["build", "--config", str(config_path)]
+
+    assert _capture_config(monkeypatch, base).root_extras == ["cli", "web-api"]
+    assert _capture_config(monkeypatch, [*base, "--extra", "socks", "--extra", "Socks"]).root_extras == ["socks"]
+    assert _capture_config(monkeypatch, [*base, "--no-extras"]).root_extras == []
+    with pytest.raises(SystemExit):
+        _capture_config(monkeypatch, [*base, "--extra", "socks", "--no-extras"])
+    assert "not allowed with argument" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

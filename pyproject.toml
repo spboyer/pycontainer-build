@@ -1,9 +1,11 @@
 [project]
 name = "pycontainer-build"
-version = "0.3.1"
+version = "0.4.0"
 description = "Experimental .NET-style native OCI image builder for Python projects (no Docker daemon, no Dockerfile)."
 readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
   { name = "pycontainer contributors" }
 ]
@@ -26,6 +28,7 @@ build = [
   "build>=1.2.2,<2.0.0",
   "editables>=0.5,<1.0",
   "setuptools==84.2.1",
+  "twine>=6.2.0,<7",
 ]
 poetry-plugin = [
   "cleo>=2.0.0,<3.0.0",
@@ -40,12 +43,13 @@ hatch-plugin = [
 testpaths = ["tests"]
 addopts = ["-m", "not registry_integration and not scanner_integration"]
 markers = [
-  "registry_integration: requires external registry access and pulls real base-image layers",
+  "registry_integration: requires real registry access and may publish test artifacts",
   "scanner_integration: opt-in real Grype and controlled vulnerability database",
 ]
 
 [project.scripts]
 pycontainer = "pycontainer.cli:main"
+pycontainer-build = "pycontainer.cli:main"
 
 [build-system]
 requires = ["setuptools==84.2.1"]

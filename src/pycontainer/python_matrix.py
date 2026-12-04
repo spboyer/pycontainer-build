@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 def _reject_unsupported(config: BuildConfig) -> None:
     if config.scan:
         raise ValueError(MATRIX_SCAN_ERROR)
+    if config.sign or config.attest_provenance:
+        raise ValueError("Signing and provenance attestation are not supported for Python version matrices.")
+    if config.provenance and config.dependency_layer_strategy != "single":
+        raise ValueError("Provenance with grouped dependency layers is not supported for Python version matrices.")
     # Git-derived tags would rewrite each child's -pyX.Y tag during replace().
     if getattr(config, "tag_from_git", False):
         raise ValueError(MATRIX_GIT_TAG_ERROR)

@@ -56,8 +56,9 @@ code --install-extension vscode-pycontainer-0.1.0.vsix
 
 ## Installation
 
-The package install commands below apply after publication. Until then, follow
-the selected plugin's README to install the core and plugin from this checkout:
+The core is published separately from the plugins. The plugin install commands
+below apply after each plugin's publication. For source installs, follow
+the selected plugin's README:
 [Poetry](./poetry-pycontainer/README.md), [Hatch](./hatch-pycontainer/README.md).
 The VS Code extension's core install requirements are documented
 [here](./vscode-pycontainer/README.md).

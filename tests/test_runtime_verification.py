@@ -16,6 +16,14 @@ RUN_ID = "12345"
 RUN_ATTEMPT = "2"
 
 
+def test_ci_concurrency_supersedes_pr_and_main_but_not_manual_or_release_runs():
+    workflow = (WORKFLOWS / "tests.yml").read_text()
+    assert "group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}" in workflow
+    assert "cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}" in workflow
+    for name in ("release.yml", "runtime-check.yml"):
+        assert "concurrency:" not in (WORKFLOWS / name).read_text()
+
+
 def load_script(name):
     spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
@@ -607,6 +615,43 @@ def test_release_is_blocked_by_the_runtime_gate():
     assert "cat runtime-evidence/runtime-evidence-summary.md >> changelog.txt" in release
 
 
+def test_pypi_publishing_uses_gated_smoke_tested_artifacts_and_oidc():
+    workflow = (WORKFLOWS / "release.yml").read_text()
+    build = job_block("release.yml", "build")
+    release = job_block("release.yml", "release")
+    publish = job_block("release.yml", "publish-pypi")
+
+    assert "permissions:\n  contents: read\n" in workflow
+    assert "permissions:\n      contents: write" in release
+    assert "needs: test" in build
+    assert "needs: [test, build, runtime, release]" in publish
+    assert "environment:\n      name: pypi" in publish
+    assert "permissions:\n      contents: read\n      id-token: write" in publish
+    assert workflow.count("id-token: write") == 1
+    assert "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086" in publish
+    assert "attestations: true" in publish
+    assert "uv sync --locked --only-group build" in publish
+    assert "uv run --locked --only-group build python -m twine" in publish
+    assert "--group build" not in publish
+    assert "packages-dir: dist/" in publish
+    assert "name: dist\n          path: dist/" in build
+    assert "name: dist\n          path: dist/" in publish
+    assert "if-no-files-found: error" in build
+    assert "overwrite: true" in build
+    assert build.index("python -m build --no-isolation") < build.index("smoke_distributions.py --dist-dir dist")
+    assert build.index("smoke_distributions.py --dist-dir dist") < build.index("name: Upload artifacts")
+    for job in (build, publish):
+        assert 'python scripts/check_release_version.py --tag "$RELEASE_TAG"' in job
+        assert "RELEASE_TAG: ${{ github.ref_name }}" in job
+        assert "python -m twine check --strict dist/*" in job
+    assert "python -m build" not in publish
+    assert "skip-existing" not in publish
+    assert "password:" not in publish
+    assert "PYPI_API_TOKEN" not in workflow
+    assert "continue-on-error" not in publish
+    assert not re.search(r"^    if:", publish, re.M)
+
+
 def test_runtime_workflow_requires_native_evidence_for_each_target():
     startup = job_block("runtime-check.yml", "startup")
     gate = job_block("runtime-check.yml", "gate")
@@ -641,6 +686,19 @@ def test_pull_request_ci_runs_the_real_runtime_check():
 
     assert "uses: ./.github/workflows/runtime-check.yml" in job
     assert "check-index: true" in job
+
+
+def test_pull_request_ci_keeps_bounded_windows_headroom_and_matrix():
+    job = job_block("tests.yml", "tests")
+
+    assert "timeout-minutes: ${{ matrix.os == 'windows-latest' && 20 || 10 }}" in job
+    assert "fail-fast: false" in job
+    assert "continue-on-error" not in job
+    assert "os: [ubuntu-latest, windows-latest]" in job
+    assert 'python-version: ["3.11", "3.15"]' in job
+    assert "pytest tests -q" in job
+    assert '-m "not registry_integration and not scanner_integration"' in job
+    assert "pytest tests/test_pre_commit_hook.py -q" in job
 
 
 def test_windows_squash_build_uses_utf8_output():

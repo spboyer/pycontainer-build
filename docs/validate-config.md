@@ -27,7 +27,9 @@ pycontainer validate config -c PATH [OVERRIDES]
 
 The shared build options also include `--build-arg`, dependency lockfile and
 type-stub options, registry transport settings, metadata and release-note
-options, scanner configuration, `--stop-signal` and `--volume`. These settings
+options, scanner configuration, `--stop-signal`, `--volume` and
+`--image-user`. Invalid `--image-user` values are attributed to the CLI option
+without echoing the value. These settings
 are resolved offline; scanners are not executed, release-note contents are not
 embedded, and no dependency or base-image content is loaded. History recording
 flags are operational and are rejected.
@@ -42,7 +44,8 @@ omitted `BuildConfig.build_args` preserves literal dollars; an explicitly
 provided table, including an empty one, enables interpolation.
 
 `pycontainer validate` is a namespace: a bare `validate` is a usage error.
-`validate image` is reserved for image linting and is not yet available.
+`validate image` checks an existing OCI layout separately; see
+[offline image validation](validation.md).
 
 ## Checks
 
@@ -56,7 +59,8 @@ provided table, including an empty one, enables interpolation.
   normalize to the same setting.
 - Semantic checks shared with `build`: SBOM format, system package names, tag
   and base-image references, platform format, relative include/exclude and
-  requirements paths, an existing context directory, and the supported
+  requirements paths, an existing context directory, distinct exposed ports
+  from 1 to 65535, and the supported
   dependency-staging platforms when `include-deps` is set.
 
 Each diagnostic names its source file and where the offending value came from:

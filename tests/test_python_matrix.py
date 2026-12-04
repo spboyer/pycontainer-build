@@ -346,6 +346,35 @@ def test_enabling_scan_after_matrix_build_prevents_publication(tmp_path, monkeyp
     assert push.calls == []
 
 
+def test_matrix_signing_is_rejected_before_publication(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="Signing and provenance attestation"):
+        BuildConfig(python_versions=["3.11"], sign=True, sign_provider="notation", sign_key="test")
+    build, _, _ = matrix(tmp_path, monkeypatch)
+    build.build()
+    build.config.sign = True
+    push = FakePushClient()
+    monkeypatch.setattr(builder_module, "RegistryClient", push)
+    with pytest.raises(ValueError, match="Signing and provenance attestation"):
+        build.push()
+    assert push.calls == []
+
+
+def test_matrix_grouped_provenance_is_rejected():
+    with pytest.raises(ValueError, match="Provenance with grouped dependency layers"):
+        BuildConfig(
+            python_versions=["3.11"], include_deps=True,
+            dependency_layer_strategy="explicit", provenance=True,
+        )
+
+
+def test_matrix_unsigned_provenance_matches_each_version(tmp_path, monkeypatch):
+    build, _, _ = matrix(tmp_path, monkeypatch, provenance=True)
+    build.build()
+    for child in build.children.values():
+        statement = json.loads(child.provenance_path.read_text(encoding="utf-8"))
+        assert statement["subject"][0]["digest"]["sha256"] == child.manifest_digest.split(":")[1]
+
+
 def test_rejected_matrix_scan_build_invalidates_previous_build(tmp_path, monkeypatch):
     build, _, _ = matrix(tmp_path, monkeypatch)
     build.build()
@@ -880,6 +909,24 @@ def _locked_index(request):
 def _serve_wheelhouse(index, context):
     for wheel in (context / "wheelhouse").glob("*.whl"):
         index.add(wheel)
+
+
+def test_grouped_dependency_layers_are_built_for_each_matrix_version(tmp_path, monkeypatch, request):
+    build, _, _ = matrix(
+        tmp_path, monkeypatch, include_deps=True, dependency_layer_strategy="explicit",
+        stable_dependencies=["fixture-dep"],
+    )
+    context = Path(build.config.context_dir)
+    index = _locked_index(request)
+    _write_matrix_lock_project(context, index.url, include_stubs=True)
+    _serve_wheelhouse(index, context)
+    build.build()
+    for child in build.children.values():
+        assert child.platform_images[0].app_layer_count >= 2
+    push = FakePushClient()
+    monkeypatch.setattr(builder_module, "RegistryClient", push)
+    build.push(show_progress=False)
+    assert all(operation.outcome == "confirmed" for operation in build.operations)
 
 
 @pytest.mark.parametrize("strip_type_stubs", [False, True])
