@@ -2,6 +2,9 @@
 
 How to decide who handles what in pycontainer-build.
 
+Use `.squad/feature-map.md` to find implementation and test entry points by
+feature before routing, implementing, or reviewing work.
+
 ## Routing Table
 
 | Work Type | Route To | Examples |
@@ -15,7 +18,7 @@ How to decide who handles what in pycontainer-build.
 | Technical docs and examples | Bragi | `README.md`, `docs/*.md`, example READMEs |
 | Website and docs structure | Saga | `website/`, `site.config.mjs` allowlist, terminology, docs review |
 | Plugins and deployment | Ullr | Hatch/Poetry plugins, VS Code extension, `deployment.py`, pre-commit |
-| CI, release, toolchain | Njord | `.github/workflows/`, `pyproject.toml`, `uv.lock`, Dependabot, releases |
+| CI, release, toolchain, gardening | Njord | `.github/workflows/`, `pyproject.toml`, `uv.lock`, lint/type debt, flaky tests with Verdandi, dead suppressions, releases |
 | Developer relations | Huginn | `marketing/` drafts, demos, community feedback |
 | Product, growth, roadmap | Frigg | Growth PM, adoption signals, positioning, growth metrics, roadmap proposals, dogfood-finding prioritization |
 
@@ -42,6 +45,18 @@ How to decide who handles what in pycontainer-build.
 | CI or release | Mimir | Heimdall for secrets or supply-chain risk |
 
 Reviews follow `.squad/model-policy.md` (`mai-code-2`) and `.squad/governance.md`. No author approves their own work.
+
+Route a recurring, automatable review comment to a lint rule or regression test
+instead of repeating it. If it cannot be automated, record why and keep the
+finding subject to review judgment. After a rejection, a different qualified
+owner implements the check under the reviewer lockout.
+
+## Verification Before Completion
+
+Run the applicable checks before claiming work is done. Report the exact
+commands or evidence, outcomes, skips, and any unverified behavior; if a check
+cannot run, say why and do not claim it passed. Layout tests do not establish
+runtime behavior.
 
 ## Documentation Impact
 

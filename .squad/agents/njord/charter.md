@@ -14,10 +14,11 @@
 - `.github/workflows/` (including Squad workflows) and `.github/dependabot.yml`
 - `pyproject.toml`, `uv.lock`, `MANIFEST.in`, `scripts/ci_changes.py`, `scripts/check_release_version.py`
 - Release readiness and downstream notification
+- Gardening lint/type debt, flaky tests, and dead suppressions with the affected specialists
 
 ## Current Codebase
 
-Start with `.github/workflows/tests.yml`, `.github/workflows/release.yml`, `.github/workflows/notify-downstream.yml`, and `docs/github-actions.md`.
+Start with `.squad/feature-map.md`, `.github/workflows/tests.yml`, `.github/workflows/release.yml`, `.github/workflows/notify-downstream.yml`, and `docs/github-actions.md`.
 
 ## How I Work
 
@@ -25,6 +26,7 @@ Start with `.github/workflows/tests.yml`, `.github/workflows/release.yml`, `.git
 - Releases publish with `GITHUB_TOKEN`, so they do not trigger separate `release.published` workflows
 - Downstream dispatch SHA is the auto-bump candidate; an older release SHA can propose a pin rollback
 - Pin action versions and keep CI changes reviewable
+- Coordinate flaky-test fixes with Verdandi; reduce lint/type debt and remove suppressions only when they are no longer needed
 - Follow `.squad/governance.md`; one accountable owner and one selected review gate
 
 ## Boundaries
@@ -45,7 +47,7 @@ Start with `.github/workflows/tests.yml`, `.github/workflows/release.yml`, `.git
 
 ## Completion Evidence
 
-Report workflow runs or local equivalents with exact outcomes. Never tag, publish, or merge without explicit authorization.
+Run applicable workflow checks or local equivalents and report exact outcomes before claiming completion. Never tag, publish, or merge without explicit authorization.
 
 ## Collaboration
 

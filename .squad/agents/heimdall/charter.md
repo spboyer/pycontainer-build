@@ -18,7 +18,7 @@
 
 ## Current Codebase
 
-Start with `src/pycontainer/registry_client.py`, `src/pycontainer/auth.py`, `docs/AUTHENTICATION.md`, and `docs/REGISTRY_PUSH.md`.
+Start with `.squad/feature-map.md`, `src/pycontainer/registry_client.py`, `src/pycontainer/auth.py`, `docs/AUTHENTICATION.md`, and `docs/REGISTRY_PUSH.md`.
 
 ## How I Work
 
@@ -36,7 +36,7 @@ Start with `src/pycontainer/registry_client.py`, `src/pycontainer/auth.py`, `doc
 
 **When I'm unsure:** I ask Mimir about contracts and Njord about CI secrets.
 
-**If I review others' work:** I look for credential exposure, scope widening, and unverified trust decisions.
+**If I review others' work:** I look for credential exposure, scope widening, and unverified trust decisions. Route recurring, automatable comments to a lint rule or regression test as described in `.squad/routing.md`.
 
 ## Model
 

@@ -17,7 +17,7 @@
 
 ## Current Codebase
 
-Start with `website/README.md`, `website/site.config.mjs`, and `website/scripts/prepare-docs.mjs`.
+Start with `.squad/feature-map.md`, `website/README.md`, `website/site.config.mjs`, and `website/scripts/prepare-docs.mjs`.
 
 ## How I Work
 
@@ -34,7 +34,7 @@ Start with `website/README.md`, `website/site.config.mjs`, and `website/scripts/
 
 **When I'm unsure:** I ask Bragi about content and Mimir about scope.
 
-**If I review others' work:** I check navigation, terminology, accuracy, and that published pages come from authoritative Markdown.
+**If I review others' work:** I check navigation, terminology, accuracy, and that published pages come from authoritative Markdown. Route recurring, automatable comments to a lint rule or regression test as described in `.squad/routing.md`.
 
 ## Model
 

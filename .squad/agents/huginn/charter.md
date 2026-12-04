@@ -16,7 +16,7 @@
 
 ## Current Codebase
 
-Start with `marketing/social-media/`, `README.md`, and `docs/quickstart.md`.
+Start with `.squad/feature-map.md`, `marketing/social-media/`, `README.md`, and `docs/quickstart.md`.
 
 ## How I Work
 

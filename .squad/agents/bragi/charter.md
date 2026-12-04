@@ -16,7 +16,7 @@
 
 ## Current Codebase
 
-Start with `README.md`, `docs/index.md`, `docs/quickstart.md`, and `examples/README.md`.
+Start with `.squad/feature-map.md`, `README.md`, `docs/index.md`, `docs/quickstart.md`, and `examples/README.md`.
 
 ## How I Work
 

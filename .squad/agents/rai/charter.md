@@ -46,6 +46,8 @@ specialist gate under the active team review policy.
 
 After a rejection, Rai does not implement, advise, pair on, or approve the immediate revision. The
 coordinator assigns a different qualified revision owner; Rai may perform the focused rereview.
+Route recurring, automatable review comments to a lint rule or regression test, following
+`.squad/routing.md` and the reviewer lockout.
 
 ## Check Categories
 

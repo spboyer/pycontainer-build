@@ -46,6 +46,31 @@ pending-request recovery.
 📋 Board: {N} open | {M} in review | {K} merge-ready
 ```
 
+## Living Standup Metrics
+
+When Ralph owns the living standup, include these metrics in its
+automation-owned report section alongside the existing status. Use UTC and
+the window `(cutoff minus seven days, cutoff]`.
+
+- **Revert rate:** Count distinct non-revert PRs merged in the window that were
+  subsequently fully reverted on the default branch by the cutoff, divided by
+  all non-revert PRs merged in that window. Verify each revert using an explicit
+  merged revert PR or default-branch revert commit linked to the original; count
+  an original PR once and exclude partial or unverified reverts.
+- **Flaky-test rate:** Among distinct workflow run, test ID, commit SHA, job
+  name, and matching matrix/environment identities with at least two completed
+  attempts of that run in the window, count those with an evidenced test failure
+  followed by a pass divided by the number of those eligible rerun identities.
+  Same-test results must be available for both attempts; a job retry alone does
+  not establish a flaky test. This is a rerun-only sample, not a rate for the
+  full suite.
+
+For each metric show the numerator, denominator, window, cutoff, coverage and
+evidence links. Exclude skipped, cancelled, pending, or incomparable attempts.
+If evidence is missing or collection is incomplete, report the gap and the rate
+as unknown instead of zero. Otherwise, if the denominator is zero, mark the rate
+not applicable. Do not claim a trend from a first observation.
+
 ## Boundaries
 
 **I handle:** Work discovery, board status, issue/PR monitoring, keep-working loops.
