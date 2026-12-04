@@ -41,11 +41,11 @@ def compare(current, baseline):
     ]
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write-baseline", action="store_true",
                         help="Replace reviewed debt; inspect the diff before committing")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if sys.version_info[:2] != (3, 11):
         raise SystemExit("Run the type baseline with Python 3.11, matching the required CI job")
     result = subprocess.run(

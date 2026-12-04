@@ -2,10 +2,12 @@
 from collections import Counter
 import importlib.util
 import io
+import json
 from pathlib import Path
 import re
 import subprocess
 import tokenize
+from types import SimpleNamespace
 
 import pytest
 
@@ -110,3 +112,24 @@ def test_diagnostic_fingerprints_survive_line_movement_not_changed_code(tmp_path
     diagnostic["rule"] = "reportUnnecessaryTypeIgnoreComment"
     with pytest.raises(ValueError, match="cannot be baselined"):
         baseline.diagnostic_counts(report, tmp_path)
+
+
+def test_type_runner_passes_the_canonical_interpreter_to_pyright(tmp_path, monkeypatch):
+    monkeypatch.setattr(baseline, "sys", SimpleNamespace(version_info=(3, 11), executable="canonical-python"))
+    monkeypatch.setattr(baseline, "BASELINE", tmp_path / "baseline.json")
+
+    def run(command, **kwargs):
+        assert command == ["pyright", "--pythonpath", "canonical-python", "--outputjson"]
+        return subprocess.CompletedProcess(command, 0, json.dumps({
+            "generalDiagnostics": [], "summary": {"errorCount": 0},
+        }))
+
+    monkeypatch.setattr(baseline.subprocess, "run", run)
+    baseline.main(["--write-baseline"])
+    assert json.loads(baseline.BASELINE.read_text(encoding="utf-8"))["diagnostics"] == {}
+
+
+def test_type_runner_rejects_a_different_interpreter(monkeypatch):
+    monkeypatch.setattr(baseline, "sys", SimpleNamespace(version_info=(3, 14)))
+    with pytest.raises(SystemExit, match="Python 3.11"):
+        baseline.main([])
