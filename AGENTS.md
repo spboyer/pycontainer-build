@@ -27,6 +27,8 @@ daemon without discussing the trade-off first.
 - `cache.py`: optional local application- and dependency-layer cache.
 - `dependency_cache.py`: dependency-layer cache key, eligibility and inventory.
 - `remote_cache.py`: experimental registry-backed application-layer cache.
+- `layer_inspect.py`: `inspect` command; streams local image layers into a
+  union-filesystem report using the `local_image.py` sources.
 - `auth.py`, `registry_client.py`: credential providers and Registry v2 I/O.
 - `registry_cleanup.py`: `registry delete`/`prune` planning and confirmation.
   Deletion is by manifest digest and removes every aliased tag; never select a

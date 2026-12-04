@@ -23,6 +23,7 @@ from pycontainer.builder import ImageBuilder
 from pycontainer.config import BuildConfig
 from pycontainer.config_loader import config_from_file
 from pycontainer.registry_client import (
+    BLOB_REGISTRY_ATTRIBUTE,
     RegistryAuthenticationError,
     RegistryClient,
     RegistryRequestError,
@@ -47,8 +48,11 @@ class _Registry:
         self.blobs = {}
         self.manifests = {}
         self.requests = []
+        self.request_headers = []
         self.redirect = None
         self.blob_redirect = None
+        self.redirects = {}
+        self.required_authorization = None
         self.token_realm = None
         self.token_response = None
         self.routes = {}
@@ -63,6 +67,10 @@ def _handler(state):
             state.requests.append(
                 (self.command, self.path, self.headers.get("Authorization"))
             )
+            state.request_headers.append({
+                key: self.headers.get(key)
+                for key in ("Authorization", "Proxy-Authorization", "Cookie")
+            })
 
         def _send(self, status, body=b"", headers=None):
             self.send_response(status)
@@ -75,7 +83,12 @@ def _handler(state):
 
         def do_GET(self):
             self._record()
-            if self.path in state.routes:
+            if (
+                state.required_authorization is not None
+                and self.headers.get("Authorization") != state.required_authorization
+            ):
+                self._send(401)
+            elif self.path in state.routes:
                 self._send(*state.routes[self.path])
             elif (
                 state.token_realm
@@ -87,6 +100,9 @@ def _handler(state):
                         "Www-Authenticate": f'Bearer realm="{state.token_realm}"'
                     },
                 )
+            elif self.path in state.redirects:
+                status, target = state.redirects[self.path]
+                self._send(status, headers={"Location": target})
             elif state.token_response is not None:
                 self._send(200, json.dumps(state.token_response).encode())
             elif state.redirect:
@@ -366,6 +382,24 @@ def test_insecure_loopback_pull_blob_follows_relative_same_origin_redirect(tmp_p
     ]
 
 
+def test_blob_redirect_does_not_restore_same_origin_control_credentials():
+    request = urllib.request.Request("https://registry.example/v2/team/app/blobs/sha256:abc")
+    for name in ("Authorization", "Proxy-Authorization", "Cookie"):
+        request.add_unredirected_header(name, "synthetic-secret")
+    request._preserve_same_origin_credentials = True
+    setattr(request, BLOB_REGISTRY_ATTRIBUTE, "https://registry.example/v2")
+
+    redirected = SafeRedirect().redirect_request(
+        request, None, 302, "Found", {}, "https://registry.example/storage/blob"
+    )
+
+    assert redirected is not None
+    assert all(
+        redirected.get_header(name.capitalize()) is None
+        for name in ("Authorization", "Proxy-Authorization", "Cookie")
+    )
+
+
 @pytest.mark.parametrize(
     ("first", "second", "allowed"),
     [
@@ -420,6 +454,142 @@ def test_insecure_pull_blob_redirect_policy_applies_to_every_hop(
         path.endswith("final") for _method, path, _auth in redirected
     )
     assert allowed or other.requests == []
+
+
+@pytest.mark.parametrize("tls", [False, True])
+@pytest.mark.parametrize("basic", [False, True])
+def test_same_origin_registry_redirect_preserves_sensitive_headers(
+    certificate_authority, tls, basic
+):
+    server_context, ca_file = certificate_authority
+    credentials = (
+        {"username": "synthetic-user", "password": "synthetic-password"}
+        if basic else {"auth_token": "synthetic-token"}
+    )
+    authorization = (
+        "Basic " + base64.b64encode(b"synthetic-user:synthetic-password").decode()
+        if basic else "Bearer synthetic-token"
+    )
+    expected_headers = {
+        "Authorization": authorization,
+        "Proxy-Authorization": "Basic synthetic-proxy",
+        "Cookie": "session=synthetic-cookie",
+    }
+    manifest = json.dumps({"schemaVersion": 2}).encode()
+    start = "/v2/team/app/manifests/latest"
+    middle = "/v2/team/app/manifests/middle"
+    final = "/v2/team/app/manifests/final"
+
+    with _serve(server_context if tls else None) as (port, state):
+        state.required_authorization = expected_headers["Authorization"]
+        state.redirects = {start: (302, middle), middle: (307, final)}
+        state.manifests["final"] = manifest
+        client = RegistryClient(
+            f"127.0.0.1:{port}", "team/app", insecure=not tls,
+            ca_file=ca_file if tls else None, **credentials,
+        )
+        status, body, _ = client._make_request(
+            "GET", f"{client.base_url}/team/app/manifests/latest",
+            headers={
+                "Proxy-Authorization": expected_headers["Proxy-Authorization"],
+                "Cookie": expected_headers["Cookie"],
+            },
+        )
+
+    assert status == 200
+    assert body == manifest
+    assert [path for _, path, _ in state.requests] == [start, middle, final]
+    assert state.request_headers == [expected_headers] * 3
+
+
+@pytest.mark.parametrize("tls", [False, True])
+def test_same_origin_then_cross_origin_redirect_strips_sensitive_headers(
+    certificate_authority, tls
+):
+    server_context, ca_file = certificate_authority
+    expected_headers = {
+        "Authorization": "Bearer synthetic-token",
+        "Proxy-Authorization": "Basic synthetic-proxy",
+        "Cookie": "session=synthetic-cookie",
+    }
+    manifest = json.dumps({"schemaVersion": 2}).encode()
+    start = "/v2/team/app/manifests/latest"
+    middle = "/v2/team/app/manifests/middle"
+    target_start = "/v2/team/app/manifests/target"
+    target_final = "/v2/team/app/manifests/final"
+
+    with _serve(server_context if tls else None) as (target_port, target), _serve(
+        server_context if tls else None
+    ) as (source_port, source):
+        source.required_authorization = expected_headers["Authorization"]
+        source.redirects = {
+            start: (302, middle),
+            middle: (
+                307, f"{'https' if tls else 'http'}://127.0.0.1:{target_port}{target_start}"
+            ),
+        }
+        target.redirects[target_start] = (302, target_final)
+        target.manifests["final"] = manifest
+        client = RegistryClient(
+            f"127.0.0.1:{source_port}", "team/app",
+            auth_token="synthetic-token", insecure=not tls,
+            ca_file=ca_file if tls else None,
+        )
+        status, body, _ = client._make_request(
+            "GET", f"{client.base_url}/team/app/manifests/latest",
+            headers={
+                "Proxy-Authorization": expected_headers["Proxy-Authorization"],
+                "Cookie": expected_headers["Cookie"],
+            },
+        )
+
+    assert status == 200
+    assert body == manifest
+    assert source.request_headers == [expected_headers] * 2
+    assert target.request_headers == [{key: None for key in expected_headers}] * 2
+
+
+def test_same_origin_redirect_preserves_acquired_bearer_token():
+    manifest = json.dumps({"schemaVersion": 2}).encode()
+    start = "/v2/team/app/manifests/latest"
+    final = "/v2/team/app/manifests/final"
+    with _serve() as (token_port, token_server), _serve() as (port, state):
+        token_server.token_response = {"token": "acquired-token"}
+        state.token_realm = f"http://127.0.0.1:{token_port}/token"
+        state.redirects[start] = (302, final)
+        state.manifests["final"] = manifest
+        client = RegistryClient(
+            f"127.0.0.1:{port}", "team/app", username="synthetic-user",
+            password="synthetic-password", insecure=True,
+        )
+        pulled, _ = client.pull_manifest("latest")
+
+    assert pulled == json.loads(manifest)
+    assert state.requests[0][2].startswith("Basic ")
+    assert state.requests[1:] == [
+        ("GET", start, "Bearer acquired-token"),
+        ("GET", final, "Bearer acquired-token"),
+    ]
+    assert token_server.requests[0][2].startswith("Basic ")
+
+
+def test_token_exchange_does_not_forward_credentials_on_same_origin_redirect(
+    certificate_authority,
+):
+    server_context, ca_file = certificate_authority
+    with _serve(server_context) as (port, state):
+        realm = f"https://127.0.0.1:{port}/token"
+        state.redirects["/token"] = (302, "/redirected-token")
+        state.token_response = {"token": "acquired-token"}
+        client = RegistryClient(
+            "registry.example", "team/app", username="synthetic-user",
+            password="synthetic-password", strict_auth=True,
+            trusted_auth_realm=realm, ca_file=ca_file,
+        )
+        assert client._get_bearer_token({"realm": realm}) == "acquired-token"
+
+    assert state.requests[0][2].startswith("Basic ")
+    assert state.requests[1][2] is None
 
 
 @pytest.mark.parametrize(

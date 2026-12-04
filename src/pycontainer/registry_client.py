@@ -286,12 +286,16 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
             setattr(new_request, BLOB_REGISTRY_ATTRIBUTE, blob_registry)
         if new_request is not None and validate_redirect is not None:
             new_request._validate_redirect = validate_redirect
-        if new_request is not None and (
-            blob_registry is not None or _origin(req.full_url) != _origin(newurl)
-        ):
-            for key, _value in new_request.header_items():
-                if any(key.lower() == header.lower() for header in SENSITIVE_HEADERS):
-                    new_request.remove_header(key)
+        if new_request is not None:
+            if blob_registry is not None or _origin(req.full_url) != _origin(newurl):
+                for key, _value in new_request.header_items():
+                    if any(key.lower() == header.lower() for header in SENSITIVE_HEADERS):
+                        new_request.remove_header(key)
+            elif getattr(req, "_preserve_same_origin_credentials", False):
+                for key, value in req.unredirected_hdrs.items():
+                    if any(key.lower() == header.lower() for header in SENSITIVE_HEADERS):
+                        new_request.add_unredirected_header(key, value)
+                new_request._preserve_same_origin_credentials = True
         return new_request
 
 
@@ -1095,9 +1099,11 @@ class RegistryClient:
             request = urllib.request.Request(
                 url, data=data, headers=request_headers, method=method
             )
+            request._preserve_same_origin_credentials = self._is_registry_url(url)
             if validate_redirect is not None:
                 request._validate_redirect = validate_redirect
             for name in SENSITIVE_HEADERS:
+                name = name.capitalize()
                 value = request.get_header(name)
                 if value is not None:
                     request.remove_header(name)

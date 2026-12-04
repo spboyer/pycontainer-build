@@ -223,9 +223,11 @@ registry-ca-file = "corp-root-ca.pem"
   whitespace/control characters, invalid percent escapes, embedded credentials,
   and fragments. Error URLs omit userinfo, queries and fragments; unparseable
   URLs are reported with a fixed placeholder.
-- `Authorization`, `Proxy-Authorization`, and `Cookie` are removed when a
-  redirect changes scheme, host, or effective port (an omitted port equals its
-  scheme default). Blob storage redirects are always fetched without credentials.
+- Registry control requests retain `Authorization`, `Proxy-Authorization`, and
+  `Cookie` on same-origin redirects. These headers are removed when a redirect
+  changes scheme, host, or effective port (an omitted port equals its scheme
+  default). Token-exchange and blob-storage redirects are always fetched
+  without credentials.
 - Each blob redirect hop must use HTTPS, except HTTP to the same origin as an
   explicitly insecure registry or mirror. Cross-origin HTTP is rejected even
   when the source registry or mirror is explicitly insecure.

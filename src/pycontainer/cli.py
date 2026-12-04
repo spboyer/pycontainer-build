@@ -358,6 +358,13 @@ def main():
     imp.add_argument("--format",choices=("text","toml"),default="text",help="text (default): report and snippet; toml: TOML on stdout unless --output, report on stderr")
     imp.add_argument("--strict",action="store_true",help="Fail on import warnings before writing or emitting configuration (exit 3)")
     # --- end import subcommand ---
+    ins=sub.add_parser("inspect",help="Inspect the layers of a local OCI layout or docker-save archive")
+    ins.add_argument("image",help="oci:<dir>[:<ref>|@sha256:<digest>], docker-archive:<file>[:<tag>], or an OCI layout directory such as dist/image")
+    ins.add_argument("--platform",help="Select a platform from a multi-platform index or verify an image's platform (os/arch[/variant])")
+    ins.add_argument("--files",action="store_true",help="List the entries of every layer")
+    ins.add_argument("--layer",dest="layers",type=int,action="append",help="List the entries of this 1-based layer (repeatable)")
+    ins.add_argument("--diff",nargs=2,type=int,metavar=("FROM","TO"),help="Compare the filesystem after layer FROM (0 = empty) with the filesystem after layer TO")
+    ins.add_argument("--json",action="store_true",help="Emit the report as JSON")
     vp=sub.add_parser("verify-provenance",help="Verify a cosign SLSA provenance attestation for an image digest")
     vp.add_argument("image",help="Immutable image reference: registry/repository@sha256:<digest>")
     vp.add_argument("--key",help="Trusted cosign public key")
@@ -421,6 +428,12 @@ def main():
     kubernetes.add_argument("--service-port",type=int,help="Kubernetes Service port (default: container port)")
     compose.add_argument("--host-port",type=int,help="Compose loopback host port (default: container port)")
     args=parser.parse_args()
+
+    if args.cmd=="inspect":
+        from .layer_inspect import run_inspect
+        output,code=run_inspect(args.image,args.platform,args.files,args.layers,args.diff,args.json)
+        print(output,file=sys.stderr if code else sys.stdout)
+        raise SystemExit(code)
 
     if args.cmd=="init":
         _init_command(ini, args)
