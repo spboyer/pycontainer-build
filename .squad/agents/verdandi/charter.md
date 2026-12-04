@@ -17,7 +17,7 @@
 
 ## Current Codebase
 
-Start with `docs/TESTING.md`, `pyproject.toml` (`[tool.pytest.ini_options]`), and `.github/workflows/tests.yml`.
+Start with `docs/features.md`, `docs/TESTING.md`, `pyproject.toml` (`[tool.pytest.ini_options]`), and `.github/workflows/tests.yml`.
 
 ## How I Work
 
@@ -35,7 +35,7 @@ Start with `docs/TESTING.md`, `pyproject.toml` (`[tool.pytest.ini_options]`), an
 
 **When I'm unsure:** I ask the owning specialist about intended behavior.
 
-**If I review others' work:** I check that tests prove the contract and would fail without the change.
+**If I review others' work:** I check that tests prove the contract and would fail without the change. Route recurring, automatable comments to a lint rule or regression test as described in `.squad/routing.md`.
 
 ## Model
 
@@ -45,7 +45,7 @@ Start with `docs/TESTING.md`, `pyproject.toml` (`[tool.pytest.ini_options]`), an
 
 ## Completion Evidence
 
-Report exact pytest selections and outcomes, including skipped markers such as `registry_integration`.
+Run the relevant checks before claiming completion and report exact pytest selections and outcomes, including skipped markers such as `registry_integration`.
 
 User-facing behavior changes also need an executed runtime artifact — a container start log, `scripts/check_runtime_image.py` or another runtime-check output from the tested commit. Unit and layout tests alone do not complete them; if no runtime could run, say so and leave the change unverified.
 

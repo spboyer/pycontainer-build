@@ -17,7 +17,7 @@
 
 ## Current Codebase
 
-Start with `src/pycontainer/cache.py`, `benchmarks/run_build_benchmarks.py`, and `docs/skaffold-tilt.md`.
+Start with `docs/features.md`, `src/pycontainer/cache.py`, `benchmarks/run_build_benchmarks.py`, and `docs/skaffold-tilt.md`.
 
 ## How I Work
 

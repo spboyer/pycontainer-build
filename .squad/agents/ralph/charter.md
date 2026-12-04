@@ -49,24 +49,39 @@ comment lines, Ruff per-file exceptions and the Pyright baseline size — with t
 trend. A rising count is a finding: route it to the owning member with the
 script output as evidence. Never edit counts by hand.
 
-## Standup Metrics
-
-Include two rates in the standup, each with its command and window:
-
-- **Revert rate** — reverts ÷ merged PRs over 30 days, from the `revert_rate`
-  section of `scripts/gardening_report.py` (subjects starting `Revert` on the
-  first-parent history of `origin/main`; needs a full, fetched clone).
-- **CI flake rate** — main-branch `tests.yml` runs that succeeded only on a
-  rerun ÷ completed runs over 30 days, from
-  `gh run list --workflow tests.yml --branch main --created ">=YYYY-MM-DD" --limit 200 --json attempt,conclusion`.
-
-Report a rate as unknown when its command fails; do not estimate.
-
 ## Board Status Format
 
 ```
 📋 Board: {N} open | {M} in review | {K} merge-ready
 ```
+
+## Living Standup Metrics
+
+When Ralph owns the living standup, include these metrics in its
+automation-owned report section alongside the existing status. Use UTC and
+the window `(cutoff minus seven days, cutoff]`.
+
+- **Revert rate:** Count distinct non-revert PRs merged in the window that were
+  subsequently fully reverted on the default branch by the cutoff, divided by
+  all non-revert PRs merged in that window. Verify each revert using an explicit
+  merged revert PR or default-branch revert commit linked to the original; count
+  an original PR once and exclude partial or unverified reverts.
+- **Flaky-test rate:** Among distinct workflow run, test ID, commit SHA, job
+  name, and matching matrix/environment identities with at least two completed
+  attempts of that run in the window, count those with an evidenced test failure
+  followed by a pass divided by the number of those eligible rerun identities.
+  Same-test results must be available for both attempts; a job retry alone does
+  not establish a flaky test. This is a rerun-only sample, not a rate for the
+  full suite.
+
+The gardening report's commit-subject revert count is a separate heuristic, not
+evidence that a specific PR was fully reverted.
+
+For each metric show the numerator, denominator, window, cutoff, coverage and
+evidence links. Exclude skipped, cancelled, pending, or incomparable attempts.
+If evidence is missing or collection is incomplete, report the gap and the rate
+as unknown instead of zero. Otherwise, if the denominator is zero, mark the rate
+not applicable. Do not claim a trend from a first observation.
 
 ## Boundaries
 

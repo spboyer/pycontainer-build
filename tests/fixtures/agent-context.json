@@ -23,16 +23,16 @@
     ".github/skills/squad-version-check/SKILL.md": "f75495722a6bfc3a5008b03c1c18228f01966e48fc24ee07f3f2521f2bdf52fd",
     ".github/skills/squad/SKILL.md": "5e4c08f0c9b297b194baf5ad73cafae644fead47a929ef4286cd0c3c58b5c142"
   },
-  "squad_policy_review": "2026-12-04: Approved P1/P2 executable-rule rollout; governance retains constraint comments/docstrings, requires coded issue-backed reasons and delegates enforcement to Ruff/types/tests.   AGENTS.md and ablation evidence unchanged. 2026-12-04: Approved P4/P5 review-to-check routing (Njord), Mimir repeated-comment rule, Ralph gardening/revert/flake metrics, Verdandi runtime-artifact evidence, Saga feature map and Frigg build-perf tracking; routing and those charters are now pinned.",
+  "squad_policy_review": "2026-12-04: Approved P1/P2 executable-rule rollout; governance retains constraint comments/docstrings, requires coded issue-backed reasons and delegates enforcement to Ruff/types/tests.   AGENTS.md and ablation evidence unchanged. 2026-12-04: Approved P4/P5 review-to-check routing (Njord), Mimir repeated-comment rule, Ralph gardening/revert/flake metrics, Verdandi runtime-artifact evidence, Saga feature map and Frigg build-perf tracking; routing and those charters are now pinned. 2026-12-04: Re-reviewed integrated charter guidance, canonical feature-map pointers, and evidence-backed living-standup metric definitions after #280.",
   "squad_policy_sources": {
       ".squad/governance.md": "cecbb26ac93e2efe816595f46ef98b4ad61651c5a5a819f84b2357dcc915aa6f",
-      ".squad/routing.md": "42557820838aebfe890a8f491fcf6f1030174b302ddcb6b420f88ae05fd94925",
-      ".squad/agents/frigg/charter.md": "0019533c2eb0b9361440af3a26f907dc3baaeb0adfee3748f975b82f3355fb34",
-      ".squad/agents/mimir/charter.md": "421a21fcc8106b2fc0fb52957b9e1ef0f2d6d72a35ce1fd4ab91186007d5618c",
-      ".squad/agents/njord/charter.md": "98f67469a31ecd3d9a2cdbfafb500123725c60307fa9afd6d7aaafc565a21dc2",
-      ".squad/agents/ralph/charter.md": "9e49b4fc78b0ee57b036a9bdab043dce0c26f0884ccf9703cfa24e7122884262",
-      ".squad/agents/saga/charter.md": "b3755422aa8092e97ed46a74232d95449af041b5e7bcd49445d27f16d1a2717c",
-      ".squad/agents/verdandi/charter.md": "40ff800148b828646f38f231c34ffb367d3198ad835ffbc2a23113e40d34d0a5"
+      ".squad/routing.md": "41caa44c4c93ef67e7d9562b2c85110c74993312dc6d1be8fde1f85116dd5571",
+      ".squad/agents/frigg/charter.md": "f879ce60db774ec43d0bcbbcd611e3abf30e73a3a405f5a3af71498e221685a2",
+      ".squad/agents/mimir/charter.md": "7e12acc5f49dfdd8c09244823cbe6dcda5f598dc8cdc3d71da8d7e0f37ba21ce",
+      ".squad/agents/njord/charter.md": "df1b2bc10186aa243da7f9dbd2d45a94b66ea2621a6dfc074adc9fa14fea6810",
+      ".squad/agents/ralph/charter.md": "f25f5d244fb47c3932e469f04b4ca3bb6874ea4791854facc0213b71c1a6178a",
+      ".squad/agents/saga/charter.md": "2edd366e7bde40188f040a7a2ed177333895403ea05b497b87861f8b8f821a88",
+      ".squad/agents/verdandi/charter.md": "e7707ef73a1fb67476fd3de72711896064c066f6493dcf83b0442d592858569e"
   },
   "evidence": {
     "confirmation_registered_at": "2026-12-04T03:35:03.779354+00:00",

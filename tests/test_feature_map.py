@@ -40,3 +40,17 @@ def test_every_feature_links_an_existing_guide_and_test():
         assert test_links, f"{feature}: link a test"
         assert all(Path(link).name.startswith("test_") for link in test_links), feature
         assert not _missing_targets(tests), f"{feature}: broken test link"
+
+
+def test_active_specialist_charters_point_to_feature_map():
+    roster = (ROOT / ".squad" / "team.md").read_text(encoding="utf-8")
+    members = roster.partition("## Members")[2].partition("## Built-in Support Agents")[0]
+    charters = re.findall(r"`(\.squad/agents/[^`]+/charter\.md)`", members)
+
+    assert charters, "The Squad roster must name its specialist charters."
+    missing = [
+        path
+        for path in charters
+        if "docs/features.md" not in (ROOT / path).read_text(encoding="utf-8")
+    ]
+    assert not missing, f"Specialist charters missing the feature map: {missing}"

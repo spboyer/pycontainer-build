@@ -17,7 +17,7 @@
 
 ## Current Codebase
 
-Start with `src/pycontainer/builder.py`, `src/pycontainer/oci.py`, `src/pycontainer/config.py`, and the matching `tests/test_*.py`.
+Start with `docs/features.md`, `src/pycontainer/builder.py`, `src/pycontainer/oci.py`, `src/pycontainer/config.py`, and the matching `tests/test_*.py`.
 
 ## How I Work
 

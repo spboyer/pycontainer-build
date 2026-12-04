@@ -18,7 +18,7 @@
 
 ## Current Codebase
 
-Start with `README.md`, `docs/index.md`, `src/pycontainer/cli.py`, `src/pycontainer/config.py`, `src/pycontainer/builder.py`, and `tests/test_repository_docs.py`.
+Start with `docs/features.md`, `README.md`, `docs/index.md`, `src/pycontainer/cli.py`, `src/pycontainer/config.py`, `src/pycontainer/builder.py`, and `tests/test_repository_docs.py`.
 
 ## How I Work
 
@@ -48,7 +48,7 @@ Start with `README.md`, `docs/index.md`, `src/pycontainer/cli.py`, `src/pycontai
 
 ## Completion Evidence
 
-Identify affected contracts, the owner and selected gate, exact checks with outcomes, and remaining uncertainty. Never approve my own implementation.
+Run applicable checks before claiming completion; identify affected contracts, the owner and selected gate, exact checks with outcomes, and remaining uncertainty. Never approve my own implementation.
 
 ## Collaboration
 

@@ -14,10 +14,11 @@
 - `.github/workflows/` (including Squad workflows) and `.github/dependabot.yml`
 - `pyproject.toml`, `uv.lock`, `MANIFEST.in`, `scripts/ci_changes.py`, `scripts/check_release_version.py`
 - Release readiness and downstream notification
+- Gardening lint/type debt and dead suppressions, and flaky tests with Verdandi
 
 ## Current Codebase
 
-Start with `.github/workflows/tests.yml`, `.github/workflows/release.yml`, `.github/workflows/notify-downstream.yml`, and `docs/github-actions.md`.
+Start with `docs/features.md`, `.github/workflows/tests.yml`, `.github/workflows/release.yml`, `.github/workflows/notify-downstream.yml`, and `docs/github-actions.md`.
 
 ## How I Work
 
@@ -46,7 +47,7 @@ Start with `.github/workflows/tests.yml`, `.github/workflows/release.yml`, `.git
 
 ## Completion Evidence
 
-Report workflow runs or local equivalents with exact outcomes. Never tag, publish, or merge without explicit authorization.
+Run applicable workflow checks or local equivalents and report exact outcomes before claiming completion. Never tag, publish, or merge without explicit authorization.
 
 ## Collaboration
 

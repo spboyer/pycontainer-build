@@ -42,6 +42,8 @@ There is no automatic pre-publish, post-research, or routing-triggered review.
 Every blocking finding identifies evidence, the violated requirement, affected scope, and the
 minimum condition for approval. After rejecting work, Fact Checker does not implement, advise, pair
 on, or approve the immediate revision; it may perform the focused rereview.
+Route recurring, automatable review comments to a lint rule or regression test, following
+`.squad/routing.md` and the reviewer lockout.
 
 ## Output
 

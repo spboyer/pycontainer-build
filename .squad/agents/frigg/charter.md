@@ -18,7 +18,7 @@
 
 ## Current Codebase
 
-Start with `README.md`, `docs/quickstart.md`, `docs/plans/`, and open GitHub issues and discussions.
+Start with `docs/features.md`, `README.md`, `docs/quickstart.md`, `docs/plans/`, and open GitHub issues and discussions.
 
 ## How I Work
 
@@ -46,7 +46,7 @@ Start with `README.md`, `docs/quickstart.md`, `docs/plans/`, and open GitHub iss
 
 ## Completion Evidence
 
-Link each priority, metric, or positioning claim to its source. Proposals are not decisions until Mimir triages them.
+Verify and link each priority, metric, or positioning claim to its source; report missing evidence and any checks performed. Proposals are not decisions until Mimir triages them.
 
 ## Collaboration
 
