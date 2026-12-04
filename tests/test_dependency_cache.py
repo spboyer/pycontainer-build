@@ -39,7 +39,7 @@ from pycontainer.dependency_cache import (
 from pycontainer.lockfiles import LockfileError, pipfile_hash
 
 from test_dependency_staging import BASE_CONFIG, _write_wheel
-from test_lockfiles import (  # noqa: F401 - pytest fixture
+from test_lockfiles import (  # noqa: F401 -- pytest fixture discovery; https://github.com/spboyer/pycontainer-build/issues/275
     _named_wheel,
     _write_pipenv_project,
     _write_uv_project,
@@ -448,7 +448,7 @@ def test_unverifiable_pip_configuration_snapshot_is_an_explicit_miss(
 @pytest.mark.parametrize("source", ["config", "environment"])
 def test_pip_index_changed_during_install_cannot_poison_cache(
     tmp_path, monkeypatch, indexes, source
-):  # noqa: F811
+):
     context = tmp_path / "context"
     context.mkdir()
     (context / "app.py").write_text("print('app')\n")
@@ -635,7 +635,7 @@ def test_index_auth_routing_cannot_reuse_another_pinned_wheel(tmp_path, monkeypa
         server.server_close()
 
 
-def test_cache_preserves_pip_configuration_precedence(tmp_path, monkeypatch, indexes):  # noqa: F811
+def test_cache_preserves_pip_configuration_precedence(tmp_path, monkeypatch, indexes):
     context = tmp_path / "context"
     context.mkdir()
     (context / "app.py").write_text("print('app')\n")
@@ -722,7 +722,7 @@ def test_pythonpath_customization_cannot_reuse_an_existing_dependency_layer(
 
 def test_relative_pip_config_does_not_alias_distinct_indexes(
     tmp_path, monkeypatch, capsys, indexes
-):  # noqa: F811
+):
     context = tmp_path / "context"
     context.mkdir()
     (context / "app.py").write_text("print('app')\n")
@@ -803,7 +803,7 @@ def test_cache_hit_checks_nested_requirements_for_shipped_credentials(
     assert SECRET not in str(error.value)
 
 
-def test_locked_build_hit_makes_no_index_requests(tmp_path, monkeypatch, indexes):  # noqa: F811
+def test_locked_build_hit_makes_no_index_requests(tmp_path, monkeypatch, indexes):
     context = tmp_path / "context"
     wheel = _write_wheel(context / "wheelhouse")
     recorded = indexes(wheel)
@@ -915,7 +915,7 @@ def test_locked_build_without_cache_verifies_the_selected_manifest(
 
 def test_locked_cache_keys_manifest_extras_for_wheel_closure(
     tmp_path, monkeypatch, indexes, capsys
-):  # noqa: F811
+):
     context, update_manifest, with_extra, without_extra = _pipenv_with_optional_extra(
         tmp_path, indexes
     )
@@ -933,7 +933,7 @@ def test_locked_cache_keys_manifest_extras_for_wheel_closure(
 
 def test_locked_cache_hits_only_the_matching_requested_extras(
     tmp_path, monkeypatch, indexes, capsys
-):  # noqa: F811
+):
     context, update_manifest, with_extra, without_extra = _pipenv_with_optional_extra(
         tmp_path, indexes, requires=()
     )
@@ -957,7 +957,7 @@ def test_locked_cache_hits_only_the_matching_requested_extras(
 
 def test_locked_cache_rejects_manifest_symlink_outside_context(
     tmp_path, monkeypatch, indexes
-):  # noqa: F811
+):
     context, _, _, _ = _pipenv_with_optional_extra(tmp_path, indexes, requires=())
     _builder(tmp_path, monkeypatch, context, "initial").build()
     # Keep the manifest out of app selection to exercise the lockfile check.
@@ -1003,7 +1003,7 @@ def test_locked_cache_rechecks_manifest_containment_after_lookup(tmp_path, monke
 
 def test_locked_cache_verifies_the_manifest_roots_used_for_its_key(
     tmp_path, monkeypatch, indexes
-):  # noqa: F811
+):
     context, update_manifest, _, without_extra = _pipenv_with_optional_extra(
         tmp_path, indexes
     )
@@ -1021,7 +1021,7 @@ def test_locked_cache_verifies_the_manifest_roots_used_for_its_key(
 
 def test_locked_build_keys_the_actual_verification_backend(
     tmp_path, monkeypatch, indexes, capsys
-):  # noqa: F811
+):
     context = tmp_path / "context"
     wheel = _write_wheel(context / "wheelhouse")
     index = indexes(wheel)
@@ -1046,7 +1046,7 @@ def test_locked_build_keys_the_actual_verification_backend(
 
 def test_locked_build_does_not_cache_an_unknown_verification_backend(
     tmp_path, monkeypatch, indexes, capsys
-):  # noqa: F811
+):
     context = tmp_path / "context"
     wheel = _write_wheel(context / "wheelhouse")
     index = indexes(wheel)
