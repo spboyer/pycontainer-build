@@ -51,10 +51,6 @@ markers = [
   "scanner_integration: opt-in real Grype and controlled vulnerability database",
 ]
 
-[[tool.uv.index]]
-url = "https://packagefeedproxy.microsoft.io/pypi/simple/"
-default = true
-
 [project.scripts]
 pycontainer = "pycontainer.cli:main"
 pycontainer-build = "pycontainer.cli:main"
