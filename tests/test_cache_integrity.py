@@ -137,6 +137,24 @@ def test_cache_identity_includes_workdir_and_reproducibility(tmp_path):
     assert cache.get_layer(files, workdir="/app", reproducible=True) is not None
 
 
+def test_cache_store_rejects_identity_with_emitted_hardlinks(tmp_path):
+    cache = LayerCache(tmp_path / "cache")
+    source = tmp_path / "source.py"
+    source.write_text("content")
+    files = [(source, Path("source.py"))]
+    layer = tmp_path / "layer.tar"
+    layer.write_bytes(b"layer")
+
+    with pytest.raises(ValueError, match="either an identity or emitted hardlinks"):
+        cache.store_layer(
+            files,
+            _digest(layer.read_bytes()),
+            layer,
+            identity=cache.files_identity(files),
+            hardlinks={},
+        )
+
+
 def test_cache_identity_tracks_file_order_when_not_reproducible(tmp_path):
     cache = LayerCache(tmp_path / "cache")
     first = tmp_path / "first.py"
@@ -218,8 +236,8 @@ def test_cache_bytes_miss_when_blob_is_evicted_after_lookup(tmp_path, monkeypatc
     cache.store_bytes("inventory", b"inventory contents", [])
     original = cache.get_entry
 
-    def evict_after_lookup(key):
-        cached = original(key)
+    def evict_after_lookup(key, *, record_source_files=True):
+        cached = original(key, record_source_files=record_source_files)
         cached[1].unlink()
         return cached
 
@@ -227,6 +245,20 @@ def test_cache_bytes_miss_when_blob_is_evicted_after_lookup(tmp_path, monkeypatc
     with caplog.at_level(logging.INFO, logger="pycontainer.cache"):
         assert cache.get_bytes("inventory", 1024) is None
     assert "evicted" in caplog.text
+
+
+def test_cache_hit_omits_only_accessed_source_paths(tmp_path):
+    import json
+
+    cache = LayerCache(tmp_path / "cache")
+    cache.store_bytes("accessed", b"shared blob", ["private/used.txt"])
+    cache.store_bytes("untouched", b"shared blob", ["private/other.txt"])
+
+    assert cache.get_bytes("accessed", 1024, record_source_files=False) == b"shared blob"
+    assert cache.get_entry("untouched") is not None
+    entries = json.loads(cache.index_file.read_text(encoding="utf-8"))
+    assert entries["accessed"]["source_files"] == []
+    assert entries["untouched"]["source_files"] == ["private/other.txt"]
 
 
 def test_cache_rejects_malformed_index(tmp_path):

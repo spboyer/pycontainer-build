@@ -590,8 +590,12 @@ def tree(root: Path):
             for p in root.rglob("*")} if root.exists() else {}
 
 
-def test_local_preview_is_offline_and_writes_nothing(built, tmp_path, monkeypatch):
+@pytest.mark.parametrize("remote_cache", [False, True])
+def test_local_preview_is_offline_and_writes_nothing(built, tmp_path, monkeypatch, remote_cache):
     cfg, baseline = built
+    if remote_cache:
+        cache_spec = "type=registry,ref=cache.example/team/app-cache"
+        cfg = config(tmp_path, use_cache=True, cache_from=cache_spec, cache_to=cache_spec)
     home, temp = tmp_path / "home", tmp_path / "tmp"
     home.mkdir(), temp.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -605,6 +609,7 @@ def test_local_preview_is_offline_and_writes_nothing(built, tmp_path, monkeypatc
     monkeypatch.setattr(socket.socket, "connect", blocked)
     monkeypatch.setattr(socket, "create_connection", blocked)
     monkeypatch.setattr(urllib.request, "urlopen", blocked)
+    monkeypatch.setattr("pycontainer.builder.RegistryLayerCache", blocked)
     (tmp_path / "ctx" / "src" / "app.py").write_text("print('changed')\n")
     watched = [tmp_path / name for name in ("ctx", "out", "base", "cache")] + [home]
     before = {str(path): tree(path) for path in watched}
@@ -1051,3 +1056,39 @@ def test_cli_preview_no_cache_flag(built, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         cli.main()
     assert json.loads(capsys.readouterr().out)["plan"]["useCache"] is False
+
+
+def test_cli_preview_does_not_access_configured_registry_cache(built, tmp_path, monkeypatch, capsys):
+    cfg, baseline = built
+    config_file = tmp_path / "pycontainer.toml"
+    config_file.write_text(
+        '[build]\ncache-from = "type=registry,ref=cache.example/team/app-cache"\n'
+        'cache-to = "type=registry,ref=cache.example/team/app-cache"\n'
+    )
+
+    def blocked(*_args, **_kwargs):
+        raise AssertionError("preview attempted to access a registry cache")
+
+    monkeypatch.setattr("pycontainer.builder.RegistryLayerCache", blocked)
+    monkeypatch.setattr(socket.socket, "connect", blocked)
+    monkeypatch.setattr(sys, "argv", [
+        "pycontainer", "preview", "--baseline", baseline, "--json", "--config", str(config_file),
+        "--context", cfg.context_dir, "--base-image", cfg.base_image, "--cache-dir", cfg.cache_dir,
+    ])
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    assert exit_info.value.code == 0
+    assert json.loads(capsys.readouterr().out)["components"]["application"]["status"] == "identical"
+    assert not Path(cfg.cache_dir).exists()
+
+
+@pytest.mark.parametrize("option", ["--cache-from", "--cache-to"])
+def test_cli_preview_rejects_registry_cache_options(monkeypatch, capsys, option):
+    monkeypatch.setattr(sys, "argv", [
+        "pycontainer", "preview", "--baseline", "oci:baseline", option,
+        "type=registry,ref=cache.example/team/app-cache",
+    ])
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    assert exit_info.value.code == 2
+    assert f"unrecognized arguments: {option}" in capsys.readouterr().err

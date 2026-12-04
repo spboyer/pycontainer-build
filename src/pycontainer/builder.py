@@ -283,6 +283,12 @@ from .local_image import (
     verify_layer_diff_ids,
 )
 from .cache import LayerCache, app_layer_arcname, emitted_hardlinks, ordered_app_files
+from .remote_cache import (
+    RegistryLayerCache,
+    RemoteCacheError,
+    app_layer_cache_key,
+    parse_cache_spec,
+)
 from .dependency_cache import (
     MAX_INVENTORY_BYTES,
     DependencyCacheMiss,
@@ -599,9 +605,36 @@ class ImageBuilder:
             self.cache=LayerCache(cache_dir=cache_dir, max_size_mb=config.max_cache_size_mb)
         else:
             self.cache=None
+        self.remote_cache_from=None
+        self.remote_cache_to=None
+        if not self.dry_run:
+            log_options={
+                "log_redact": self.config.redact,
+                "redact_exception_context": self.config._needs_build_argument_redaction,
+            }
+            if config.cache_from and config.use_cache:
+                self.remote_cache_from=RegistryLayerCache(
+                    parse_cache_spec(config.cache_from, "cache_from"),
+                    client_factory=self._registry_client,
+                    **log_options,
+                )
+            if config.cache_to:
+                ref=parse_cache_spec(config.cache_to, "cache_to")
+                self.remote_cache_to=(
+                    self.remote_cache_from
+                    if self.remote_cache_from and self.remote_cache_from.ref==ref
+                    else RegistryLayerCache(
+                        ref, client_factory=self._registry_client, **log_options
+                    )
+                )
 
     def _print(self, message: str):
         print(self.config.redact(message))
+
+    def _records_cache_sources(self):
+        return not (
+            self.config.build_args or self.config._needs_build_argument_redaction()
+        )
 
     def _refresh_context_selection(self):
         config=self.config
@@ -2146,6 +2179,10 @@ class ImageBuilder:
         for name in render_security_fragments(self.config.security, self.config.context_dir):
             self._print(f"  Security Fragment (applied by your runtime, not the image): {SECURITY_DIR}/{name}")
         self._print(f"  Use Cache: {self.config.use_cache}")
+        if self.config.cache_from:
+            self._print(f"  Cache From: {self.config.cache_from}")
+        if self.config.cache_to:
+            self._print(f"  Cache To: {self.config.cache_to}")
         if self.config.file_rules:
             active=len(self.config._conditional_includes)+len(self.config._conditional_excludes)
             self._print(f"  Conditional File Patterns Active: {active}")
@@ -2718,6 +2755,10 @@ class ImageBuilder:
                     return cached
                 self._print("Dependency group cache miss: no complete verified bundle for these inputs.")
 
+        source_files = (
+            list(cache_key.source_files)
+            if cache_key and self._records_cache_sources() else []
+        )
         with tempfile.TemporaryDirectory(prefix="pycontainer-deps-") as stage:
             stage_root = Path(stage)
             site_packages = stage_root / "site-packages"
@@ -2761,7 +2802,9 @@ class ImageBuilder:
                         reproducible=True,
                     )
                     key = group_layer_key(scoped_keys[group], plan, group, files_key)
-                    cached = self.cache.get_entry(key)
+                    cached = self.cache.get_entry(
+                        key, record_source_files=self._records_cache_sources()
+                    )
                 else:
                     cached = None
                 if cached:
@@ -2780,7 +2823,7 @@ class ImageBuilder:
                     layer = self._write_dependency_layer(layers_dir, stage_root, files)
                     if key:
                         self.cache.store_entry(
-                            key, layer.digest, Path(layer.tar_path), list(cache_key.source_files)
+                            key, layer.digest, Path(layer.tar_path), source_files
                         )
                 layers.append(layer)
                 if key:
@@ -2791,12 +2834,15 @@ class ImageBuilder:
                 self.cache.store_bytes(
                     group_bundle_key(cache_key.layer, plan),
                     encode_group_bundle(cache_key.layer, plan, bundle_layers, self._staged_packages),
-                    list(cache_key.source_files),
+                    source_files,
                 )
             return layers
 
     def _cached_group_bundle(self, layers_dir, cache_key, plan, selection, scoped_keys):
-        content = self.cache.get_bytes(group_bundle_key(cache_key.layer, plan), MAX_INVENTORY_BYTES)
+        content = self.cache.get_bytes(
+            group_bundle_key(cache_key.layer, plan), MAX_INVENTORY_BYTES,
+            record_source_files=self._records_cache_sources(),
+        )
         if content is None:
             return None
         decoded = decode_group_bundle(
@@ -2809,7 +2855,9 @@ class ImageBuilder:
         records, packages = decoded
         cached_layers = []
         for record in records:
-            cached = self.cache.get_entry(record["key"])
+            cached = self.cache.get_entry(
+                record["key"], record_source_files=self._records_cache_sources()
+            )
             if not cached or cached[0] != record["digest"]:
                 self._print(f"Dependency group cache miss: {record['group']} blob is missing or invalid.")
                 return None
@@ -2878,10 +2926,15 @@ class ImageBuilder:
         return dependency_cache_key(**common), None
 
     def _cached_dependency_layer(self, layers_dir, cache_key):
-        cached = self.cache.get_entry(cache_key.layer)
+        cached = self.cache.get_entry(
+            cache_key.layer, record_source_files=self._records_cache_sources()
+        )
         if not cached:
             return None
-        content = self.cache.get_bytes(cache_key.inventory, MAX_INVENTORY_BYTES)
+        content = self.cache.get_bytes(
+            cache_key.inventory, MAX_INVENTORY_BYTES,
+            record_source_files=self._records_cache_sources(),
+        )
         packages = decode_inventory(content, cached[0]) if content is not None else None
         if packages is None:
             return None
@@ -2897,13 +2950,14 @@ class ImageBuilder:
         except (UnicodeDecodeError, ValueError):
             self._print("Dependency layer not cached: staged package metadata is not strictly readable.")
             return
+        source_files = list(cache_key.source_files) if self._records_cache_sources() else []
         # The layer is indexed first; a hit requires the inventory, so interruption here is a miss.
         stored = [
-            self.cache.store_entry(cache_key.layer, digest, layer_path, list(cache_key.source_files)),
+            self.cache.store_entry(cache_key.layer, digest, layer_path, source_files),
             self.cache.store_bytes(
                 cache_key.inventory,
                 encode_inventory(digest, packages),
-                list(cache_key.source_files),
+                source_files,
             ),
         ]
         self._generated_cache_files.extend(path for path in stored if path is not None)
@@ -2933,16 +2987,17 @@ class ImageBuilder:
 
     def _create_app_layer(self, layers_dir, include_paths=None):
         ctx=Path(self.config.context_dir)
-        files=(
-            list(self.context_files)
-            if include_paths is None
-            else select_context_files(
+        if include_paths is None:
+            include_paths=tuple(self.context_include_paths)
+            files=list(self.context_files)
+        else:
+            include_paths=tuple(include_paths)
+            files=select_context_files(
                 ctx,
                 include_paths,
                 self.context_excludes,
                 self.config._conditional_includes,
             )
-        )
         configured_requirements = ctx / (self.config.requirements_file or DEFAULT_REQUIREMENTS_FILE)
         reject_shipped_credentials(
             files,
@@ -2953,21 +3008,164 @@ class ImageBuilder:
             ],
         )
 
-        if self.cache:
-            cached=self.cache.get_layer(
-                files,
-                workdir=self.config.workdir,
-                reproducible=self.config.reproducible,
+        identity=None
+        if self.cache or self.remote_cache_from or self.remote_cache_to:
+            identity=(self.cache or LayerCache()).files_identity(
+                files, self.config.workdir, self.config.reproducible,
                 namespace=self.config.cache_identity(),
             )
-            if cached:
-                return self._publish_cached_layer(layers_dir, *cached, "app-cache")
 
+        layer=None
+        if self.cache:
+            layer=self._app_layer_from_local_cache(layers_dir, files, identity)
+        if layer is None and self.remote_cache_from:
+            layer=self._app_layer_from_remote_cache(layers_dir, files, identity)
+        if layer is None:
+            layer=self._write_app_layer(layers_dir, files, identity, include_paths)
+        if self.remote_cache_from or self.remote_cache_to:
+            self._verify_app_identity(files, identity, include_paths)
+        if self.remote_cache_to:
+            self._export_app_layer(layer, identity)
+        return layer
+
+    def _app_layer_from_local_cache(self, layers_dir, files, identity):
+        cached=self.cache.get_layer(
+            files,
+            workdir=self.config.workdir,
+            reproducible=self.config.reproducible,
+            identity=identity,
+            record_source_files=self._records_cache_sources(),
+        )
+        if not cached:
+            return None
+        digest, cache_path=cached
+        final=layers_dir/digest.split(":",1)[1]
+        tmp=_create_temporary_file(layers_dir,"app-cache")
+        try:
+            with cache_path.open("rb") as source, tmp.open("wb") as target:
+                shutil.copyfileobj(source, target, _HASH_CHUNK_SIZE)
+                target.flush()
+                os.fsync(target.fileno())
+            actual_digest, size = _hash_file(tmp)
+            if actual_digest != digest:
+                raise LayerIntegrityError(
+                    f"Cached layer hashes to {actual_digest}, not {digest}."
+                )
+            if (
+                (self.remote_cache_from or self.remote_cache_to)
+                and not self._cached_app_layer_matches(tmp, files, identity)
+            ):
+                return None
+            _publish_content_addressed(tmp, final, digest, size)
+            return OCILayer(
+                "application/vnd.oci.image.layer.v1.tar",
+                digest,
+                size,
+                str(final),
+            )
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _app_layer_from_remote_cache(self, layers_dir, files, identity):
+        fetched=self.remote_cache_from.fetch(app_layer_cache_key(identity), layers_dir)
+        if not fetched:
+            return None
+        digest, path, size=fetched
+        if not self._cached_app_layer_matches(path, files, identity):
+            return None
+        if self.cache:
+            self.cache.store_layer(
+                files,
+                digest,
+                path,
+                workdir=self.config.workdir,
+                reproducible=self.config.reproducible,
+                identity=identity,
+                record_source_files=self._records_cache_sources(),
+            )
+        return OCILayer("application/vnd.oci.image.layer.v1.tar", digest, size, str(path))
+
+    def _verify_app_identity(self, files, identity, include_paths, *, hardlinks=None):
+        failure=None
+        try:
+            current_files=select_context_files(
+                Path(self.config.context_dir), include_paths, self.context_excludes,
+                self.config._conditional_includes,
+            )
+        except (OSError, ValueError) as error:
+            if not self.config._needs_build_argument_redaction():
+                raise
+            failure=self.config.redact(f"Could not recheck application sources: {error}")
+        if failure is not None:
+            raise RemoteCacheError(failure)
+        expected_names=sorted(Path(relative).as_posix() for _, relative in files)
+        current_names=sorted(Path(relative).as_posix() for _, relative in current_files)
+        if current_names!=expected_names:
+            raise RemoteCacheError(
+                "Application sources changed during the build; refusing to use "
+                "a layer that may not match its cache key."
+            )
+        current=LayerCache().files_identity(
+            current_files,
+            self.config.workdir,
+            self.config.reproducible,
+            hardlinks=hardlinks,
+            namespace=self.config.cache_identity(),
+        )
+        if current!=identity:
+            raise RemoteCacheError(
+                "Application sources changed during the build; refusing to use "
+                "a layer that may not match its cache key."
+            )
+
+    def _verify_app_layer_identity(self, path, files, identity):
+        message=None
+        try:
+            actual=LayerCache().app_layer_identity(
+                files, path, self.config.workdir, namespace=self.config.cache_identity()
+            )
+        except (
+            tarfile.TarError, OSError, ValueError, EOFError, OverflowError, RecursionError
+        ) as error:
+            message=self.config.redact(
+                f"Could not verify the application layer against its input identity: {error}"
+            )
+            if not self.config._needs_build_argument_redaction():
+                raise RemoteCacheError(message) from error
+        if message is not None:
+            # Do not retain an unredacted exception in a build-argument traceback.
+            raise RemoteCacheError(message)
+        if actual!=identity:
+            raise RemoteCacheError(
+                "Application sources changed during the build or the application "
+                "layer does not match them; refusing to use an inconsistent layer."
+            )
+
+    def _cached_app_layer_matches(self, path, files, identity):
+        try:
+            self._verify_app_layer_identity(path, files, identity)
+        except RemoteCacheError as error:
+            logger.warning("%s", self.config.redact(f"Ignoring cached application layer: {error}"))
+            return False
+        return True
+
+    def _export_app_layer(self, layer, identity):
+        self.remote_cache_to.store(
+            app_layer_cache_key(identity), layer.digest, Path(layer.tar_path), layer.size
+        )
+
+    def _write_app_layer(self, layers_dir, files, identity, include_paths):
         tmp=_create_temporary_file(layers_dir,"app-layer")
+        uses_remote_cache=self.remote_cache_from or self.remote_cache_to
         try:
             with tarfile.open(tmp,'w') as tar:
                 written=write_app_files(tar, files, self.config.workdir, self.config.reproducible)
                 hardlinks=emitted_hardlinks(written, tar.getmembers())
+            if uses_remote_cache:
+                self._verify_app_identity(
+                    files, identity, include_paths, hardlinks=hardlinks
+                )
+                self._verify_app_layer_identity(tmp, files, identity)
             digest, size = _hash_file(tmp)
             final=layers_dir/digest.split(":",1)[1]
             _publish_content_addressed(tmp, final, digest, size)
@@ -2979,9 +3177,10 @@ class ImageBuilder:
                     final,
                     workdir=self.config.workdir,
                     reproducible=self.config.reproducible,
-                    namespace=self.config.cache_identity(),
-                    record_source_files=not self.config._has_build_argument_values(),
-                    hardlinks=hardlinks,
+                    identity=identity if uses_remote_cache else None,
+                    namespace=None if uses_remote_cache else self.config.cache_identity(),
+                    record_source_files=self._records_cache_sources(),
+                    hardlinks=None if uses_remote_cache else hardlinks,
                 )
 
             return OCILayer(
