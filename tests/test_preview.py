@@ -86,6 +86,43 @@ def test_planned_layer_matches_builder_bytes(built):
     assert all(item["status"] == "identical" for item in result["settings"])
 
 
+def test_preview_uses_conditional_file_selection(tmp_path):
+    ctx = context(tmp_path / "ctx")
+    (ctx / "debug").mkdir()
+    (ctx / "debug" / "keep.py").write_text("KEEP = True\n")
+    (ctx / "debug" / "skip.py").write_text("SKIP = True\n")
+    cfg = config(
+        tmp_path, include_paths=["src"], build_args={"MODE": "dev"},
+        file_rules=[
+            {"when": 'MODE == "dev"', "include": "debug/**"},
+            {"when": 'MODE == "dev"', "exclude": "debug/skip.py"},
+        ],
+    )
+    baseline = build(cfg)
+
+    result = preview_image(cfg, baseline)
+
+    assert result["provenance"]["level"] == "exact"
+    assert result["plan"]["appLayerDiffId"] == result["baseline"]["finalLayerDiffId"]
+    assert result["files"] == []
+
+
+def test_preview_ignores_unselected_entrypoint_metadata(tmp_path):
+    ctx = context(tmp_path / "ctx")
+    (ctx / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n'
+        '[project.scripts]\nserver = "excluded"\n'
+    )
+    (ctx / "excluded.py").write_text("print('not selected')\n")
+    cfg = config(tmp_path, include_paths=["src"])
+    baseline = build(cfg)
+
+    result = preview_image(cfg, baseline)
+
+    assert setting(result, "Entrypoint")["status"] == "identical"
+    assert setting(result, "Entrypoint")["after"] == ["python", "-m", "app"]
+
+
 def test_preview_rejects_python_matrices_before_reading_the_baseline(tmp_path, monkeypatch):
     cfg = BuildConfig(
         context_dir=str(tmp_path), base_image="python:3.11-slim",

@@ -281,6 +281,31 @@ def test_builder_redacts_build_argument_values_in_removed_stub_names(
     assert "Removed type stub distributions: <redacted>, types-six" in output
 
 
+def test_conditional_selection_and_stub_redaction_share_build_arguments(
+    tmp_path, monkeypatch, capsys
+):
+    context = tmp_path / "context"
+    _site_packages(context / ".venv" / "Lib" / "site-packages")
+    (context / "app.py").write_text("print('app')\n")
+    (context / "extra").mkdir()
+    (context / "extra" / "selected.py").write_text("value = 1\n")
+    builder = _builder(
+        tmp_path, monkeypatch, context,
+        strip_type_stubs=True,
+        include_paths=["app.py"],
+        build_args={"STUB": "types-requests"},
+        file_rules=[{"when": 'STUB == "types-requests"', "include": "extra/**"}],
+    )
+
+    builder.build()
+
+    output = capsys.readouterr().out
+    assert "types-requests" not in output
+    assert "Removed type stub distributions: <redacted>" in output
+    with tarfile.open(builder.layers[-1].tar_path) as archive:
+        assert "app/extra/selected.py" in archive.getnames()
+
+
 def _stub_builder(tmp_path, monkeypatch, context, value, retained):
     builder = _builder(
         tmp_path / "build", monkeypatch, context,

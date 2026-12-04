@@ -20,6 +20,7 @@ from .config_loader import (
     merge_configs,
 )
 from .dependencies import validate_target_platform
+from .file_rules import FileRuleError
 from .fs_utils import relative_context_path
 from .project import detect_python_version
 from .registry_client import parse_image_reference
@@ -205,7 +206,8 @@ def resolve_settings(
     except ValueError as exc:
         errors = _constructor_errors(expanded, origin)
         if not any(error.endswith(str(exc)) for error in errors):
-            errors.append(str(exc))
+            message = f"{origin('file_rules')}: {exc}" if isinstance(exc, FileRuleError) else str(exc)
+            errors.append(message)
         for field in ("include_paths", "exclude_paths"):
             for value in expanded.get(field) or []:
                 try:

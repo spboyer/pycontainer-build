@@ -90,7 +90,11 @@ def _detect_framework(
     log_redact=str,
 ):
     if include_paths is not None and not include_paths:
-        return None
+        if files is None:
+            return None
+        files = list(files)
+        if not files:
+            return None
     context_path = Path(context_dir).absolute()
     ctx = context_path.resolve()
     excludes = list(DEFAULT_CONTEXT_EXCLUDES) if exclude_defaults else []
