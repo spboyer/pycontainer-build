@@ -4,6 +4,25 @@
   "sources": {
     "AGENTS.md": "6b2fb026ea22e73e6fcb366cfdf735cbe07612bf5dfab89b27f428aa037ea50d"
   },
+  "squad_sources_note": "Squad 2.0.0 coordinator prompt and skills, loaded through the opt-in Squad agent and not covered by the ablation evidence. Re-review changed text before updating these pins.",
+  "squad_sources": {
+    ".github/agents/squad.agent.md": "5f35cd50e57ff65230a5bf55a8f98b2d47afe69a0697ed601a410ac2b3f43d30",
+    ".github/skills/agent-collaboration/SKILL.md": "e1943766f6aa5efeb145f22d1583f5b38d4d8a7109ae17f085ec064dada4b9bf",
+    ".github/skills/coordinator-init-mode/SKILL.md": "3e74448a48372968a7d14c43e7461bed1aee968073461341a6e33d57de0f85e1",
+    ".github/skills/coordinator-response-mode/SKILL.md": "0be5f6ac5e3ad7c8b818770a72fa8bf3693196c23c9bba1ae7675caabd73e8c1",
+    ".github/skills/coordinator-source-of-truth/SKILL.md": "d541d499104627392f45319bfdd85d8d77693d4e7c1bed0b616e985bd33fd0b9",
+    ".github/skills/cross-squad-communication/SKILL.md": "c8d7744cd194cf070ba53537586b6a4f19dfe09024b6cc18ffd85bd65f5aed70",
+    ".github/skills/cross-squad/SKILL.md": "8f62616ee39835c8e2954cb9327cf813cf1c6d5f6d8652773c82f042aa076270",
+    ".github/skills/error-recovery/SKILL.md": "a6bc62ea076cfbbd61b8348fc269014a87400c7b69c8d7cb14c1469f0ce87977",
+    ".github/skills/iterative-retrieval/SKILL.md": "a1ac94cbaed7ddbf49cc452f4045521d33a0303458c63c356bd523941ee4f22c",
+    ".github/skills/reflect/SKILL.md": "56a68807c843c9d4c1ab837ce8c91c5469c595443b626c34aabaf820732aeaba",
+    ".github/skills/reviewer-protocol/SKILL.md": "c262486a165fc9f5749c4ab96042dc6e549b43ad8a2d40a5b2ba05a79b4ea8fc",
+    ".github/skills/secret-handling/SKILL.md": "b59ecbc69e0e5d295f0dcf6a90cd555e86c244eaacef786a753fca0e78ea8765",
+    ".github/skills/session-recovery/SKILL.md": "54a7c1feba619de57cc212774406331fd53447d48d565430489a6202a0e6b67a",
+    ".github/skills/squad-help/SKILL.md": "d2696395847e146dffc88668890adbd4104b3a9fe72be3fb47d773511eb9a4f8",
+    ".github/skills/squad-version-check/SKILL.md": "f75495722a6bfc3a5008b03c1c18228f01966e48fc24ee07f3f2521f2bdf52fd",
+    ".github/skills/squad/SKILL.md": "5e4c08f0c9b297b194baf5ad73cafae644fead47a929ef4286cd0c3c58b5c142"
+  },
   "evidence": {
     "confirmation_registered_at": "2026-12-04T03:35:03.779354+00:00",
     "baseline_commit": "ed204cd0c0ff7ea38865d1da602f0822df5aee4a",
