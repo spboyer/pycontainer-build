@@ -682,8 +682,8 @@ def _measure_worker(spec):
         cache_hits["hits"] += layer is not None
         return layer
 
-    def tracked_get_entry(cache, key):
-        entry = original_get_entry(cache, key)
+    def tracked_get_entry(cache, key, *, record_source_files=True):
+        entry = original_get_entry(cache, key, record_source_files=record_source_files)
         if key.startswith("deps-v"):
             cache_hits["dependency_lookups"] += 1
             cache_hits["dependency_hits"] += entry is not None
