@@ -50,6 +50,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check repository documentation contracts
+        run: python3 tests/test_repository_docs.py
       - name: Select checks from the complete Git diff
         id: select
         run: python3 scripts/ci_changes.py

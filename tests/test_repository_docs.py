@@ -1,0 +1,57 @@
+"""Keep authoritative Markdown and the evaluated instruction sources."""
+from collections import defaultdict
+from fnmatch import fnmatch
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _tracked_paths():
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z"],
+        cwd=ROOT, check=True, capture_output=True, timeout=10,
+    )
+    return [name for name in tracked.stdout.decode("utf-8").split("\0")
+            if name and (ROOT / name).is_file()]
+
+
+def test_markdown_documents_are_not_byte_identical_copies():
+    copies = defaultdict(list)
+    for name in _tracked_paths():
+        if not name.lower().endswith(".md"):
+            continue
+        content = (ROOT / name).read_bytes()
+        if content.strip():
+            copies[hashlib.sha256(content).digest()].append(name)
+    duplicates = [paths for paths in copies.values() if len(paths) > 1]
+    assert not duplicates, f"Keep one authoritative document and link to it: {duplicates}"
+
+
+def test_agent_instruction_text_matches_evaluated_sources():
+    evidence = json.loads((ROOT / "tests" / "fixtures" / "agent-context.json").read_text(encoding="utf-8"))
+    patterns = (
+        ".github/copilot-instructions.md", ".github/instructions/*.instructions.md",
+        ".github/agents/*.md", ".claude/rules/*.md", ".claude/agents/*.md",
+        ".cursor/rules/*",
+    )
+    actual = {}
+    for name in _tracked_paths():
+        lower = name.lower()
+        if (Path(lower).name not in {"agents.md", "claude.md", "gemini.md", "skill.md", ".cursorrules"}
+                and not any(fnmatch(lower, pattern) for pattern in patterns)):
+            continue
+        text = (ROOT / name).read_text(encoding="utf-8")
+        actual[name] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    assert actual == evidence["sources"], (
+        "Agent text differs from the evaluated sources. Re-evaluate the changed "
+        "instruction set and update tests/fixtures/agent-context.json with the evidence."
+    )
+
+
+if __name__ == "__main__":
+    test_markdown_documents_are_not_byte_identical_copies()
+    test_agent_instruction_text_matches_evaluated_sources()
