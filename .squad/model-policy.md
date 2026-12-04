@@ -7,7 +7,7 @@ Project-owned policy for selecting models for pycontainer-build Squad spawns. Th
 | Work | Model | Members |
 |------|-------|---------|
 | Deliberate architecture, security, and performance analysis | `hydrafusion-max` (Copilot Fusion) | Mimir, Heimdall, Hermod |
-| Implementation, tests, docs, integrations, release, writing | `hydrafusion` (Copilot Fusion) | Brokkr, Sindri, Verdandi, Bragi, Saga, Ullr, Njord, Huginn |
+| Implementation, tests, docs, integrations, release, writing, product | `hydrafusion` (Copilot Fusion) | Brokkr, Sindri, Verdandi, Bragi, Saga, Ullr, Njord, Huginn, Frigg |
 | Bounded record keeping and monitoring | `mai-code-2-flash` | Scribe, Ralph |
 | Independent review and verification | `mai-code-2` | Rai, Fact Checker, every review assignment |
 

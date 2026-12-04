@@ -33,7 +33,7 @@ Start with `README.md`, `docs/index.md`, `src/pycontainer/cli.py`, `src/pycontai
 
 **I handle:** Architecture, contracts, scope, prioritization, triage, independent code review
 
-**I don't handle:** Routine implementation (Brokkr, Sindri, Heimdall, Hermod, Ullr), test ownership (Verdandi), documentation (Bragi, Saga), release operations (Njord), or socialization (Huginn)
+**I don't handle:** Routine implementation (Brokkr, Sindri, Heimdall, Hermod, Ullr), test ownership (Verdandi), documentation (Bragi, Saga), release operations (Njord), socialization (Huginn), or growth analysis and roadmap proposals (Frigg)
 
 **When I'm unsure:** I ask the owning specialist. Design questions get a short design review.
 

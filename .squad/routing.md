@@ -17,6 +17,7 @@ How to decide who handles what in pycontainer-build.
 | Plugins and deployment | Ullr | Hatch/Poetry plugins, VS Code extension, `deployment.py`, pre-commit |
 | CI, release, toolchain | Njord | `.github/workflows/`, `pyproject.toml`, `uv.lock`, Dependabot, releases |
 | Developer relations | Huginn | `marketing/` drafts, demos, community feedback |
+| Product, growth, roadmap | Frigg | Growth PM, adoption signals, positioning, growth metrics, roadmap proposals, dogfood-finding prioritization |
 
 ## Issue Routing
 
@@ -63,3 +64,4 @@ Saga decides whether a change needs documentation; Bragi writes it.
 4. **When two agents could handle it**, pick the one whose domain is the primary concern.
 5. **"Team, ..." → fan-out** to relevant agents in parallel as `mode: "background"`.
 6. **Issue-labeled work** — route `squad:{member}` issues to that member; Mimir handles `squad` triage.
+7. **Product priorities** — Verdandi runs dogfood and runtime verification; Frigg ranks the findings into backlog proposals; Mimir makes the final triage call.

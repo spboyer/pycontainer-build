@@ -6,7 +6,7 @@
   },
   "squad_sources_note": "Squad 2.0.0 coordinator prompt and skills, loaded through the opt-in Squad agent and not covered by the ablation evidence. Re-review changed text before updating these pins.",
   "squad_sources": {
-    ".github/agents/squad.agent.md": "5f35cd50e57ff65230a5bf55a8f98b2d47afe69a0697ed601a410ac2b3f43d30",
+    ".github/agents/squad.agent.md": "4265d3424633b0aab62095d775fbad3917da352d962d01ac0592d0049d31ee69",
     ".github/skills/agent-collaboration/SKILL.md": "e1943766f6aa5efeb145f22d1583f5b38d4d8a7109ae17f085ec064dada4b9bf",
     ".github/skills/coordinator-init-mode/SKILL.md": "3e74448a48372968a7d14c43e7461bed1aee968073461341a6e33d57de0f85e1",
     ".github/skills/coordinator-response-mode/SKILL.md": "0be5f6ac5e3ad7c8b818770a72fa8bf3693196c23c9bba1ae7675caabd73e8c1",

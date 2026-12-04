@@ -31,7 +31,7 @@ Start with `docs/TESTING.md`, `pyproject.toml` (`[tool.pytest.ini_options]`), an
 
 **I handle:** Test design and implementation, runtime verification, flaky-test investigation
 
-**I don't handle:** Feature implementation (owning specialist), CI workflow ownership (Njord), or performance studies (Hermod)
+**I don't handle:** Feature implementation (owning specialist), CI workflow ownership (Njord), performance studies (Hermod), or prioritizing dogfood findings into the backlog (Frigg)
 
 **When I'm unsure:** I ask the owning specialist about intended behavior.
 
