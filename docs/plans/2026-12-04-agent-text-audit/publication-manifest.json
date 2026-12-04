@@ -1,0 +1,32 @@
+{
+  "published_at": "2026-12-04T12:24:52.592593+00:00",
+  "classification": "Historical generated audit data, not agent instructions",
+  "audit_commit": "7c25b5fb43ca17c7a5ba6933afee36d0e01ab43d",
+  "integrated_main_merge": "225b2661f27611217a08aa6ed7adf0f92529b4ff",
+  "source_sha256": {
+    "scorecard.json": "6668d26704856445123e718e309b024dd029689cd01038908c41f7d3dce4ad79",
+    "scorecard.md": "236363b688dd4dfd3c48f5491b31122dfbc33d6a363924d0ac4a3b4749918989",
+    "transcript-audit.json": "9901f2db55e4ae374329e29fb2e5d4dd83e540ce8a1df84e29eb0a0fb3d553ba",
+    "manual-exposure-audit.md": "bff6a29198ed629dc2d0fd32302dd35eefb89dbbe0ccb5303598e0814a1600e7",
+    "file-disposition.json": "5b81386232d25c4cd94b2cb14bb12d28b47cb0419b3935f8a8d016c127b1a12b",
+    "preregistration.md": "fb4bac11bbdc51bbf39ce0a438c736f0a0c9887abcf16f509df68a0ca3b687a2",
+    "confirmation-preregistration.md": "a78463fe23ce6ac44502b84b72ab9d83f3cbf7f7e67fb54391dc061d4bf0c778",
+    "judge-blinding-audit.json": "dbc5d541f3c80290b6d33b9fb41181f783733e17b7884cf6d32cff1b08a8f8e6",
+    "initial-repository-isolation.json": "541d3581efcfebde28876d51dd963d36608e8244987cce309369785571b7b23d",
+    "cleanup-actions.json": "983193ff7209631eb2c337459c28ca2364136ca5d647c81f9f173ceb9d158a27",
+    "ablation.py": "03070f60ee085a57fd3e473a4d8793b4a63e8ec47b9b7a028d0503f951b3905c",
+    "confirmation.py": "b29d1a3a369e293fca0b1bba4a181edde01e43f6ed544402e8e47aea374bac32",
+    "probe.py": "f54cb62cdb3ced673ed72968914f3fb5573fe13e013f4c85a5bff20a2262edc9",
+    "audit-validation.md": "6bea7cf6b28644604e95d9e0b43fbd807e944c6f53f6e09d229c6577cdd9c957",
+    "inventory.json": "5e72de5f23faa883508d5e564e5c30575a347e04cd40fa3af7b0a98759d82c9f",
+    "inventory.md": "03627cf645dc0444cc4646564a3529f4d234415dcfb871618a8cfc6e924915ac",
+    "final-report.md": "548502d2fe0abbf856e7fb9bba4dff764c3e7809fd01e15a70895a81f7949ac0"
+  },
+  "published_sha256": {
+    "confirmation-preregistration.md": "a78463fe23ce6ac44502b84b72ab9d83f3cbf7f7e67fb54391dc061d4bf0c778",
+    "evidence.zip": "d582d6ebac8ae04945df27e58a85008eee84d120180e69f5969129a5a36ebedc",
+    "preregistration.md": "fb4bac11bbdc51bbf39ce0a438c736f0a0c9887abcf16f509df68a0ca3b687a2",
+    "report.md": "b6334d87a96f2bb1679fab6e9a8dee0f4cb58d7d1fca1887e36412af1a045385",
+    "scorecard.json": "6668d26704856445123e718e309b024dd029689cd01038908c41f7d3dce4ad79"
+  }
+}

@@ -461,6 +461,8 @@ Explicit tags are suffixed `-py3.11`/`-py3.12`; unsuffixed tags and generated
 semver/latest aliases belong only to the default version. Adding `--push`
 builds and integrity-verifies all layouts first, prepares all remote blobs and
 manifests/indexes by digest, then publishes version tags followed by aliases.
+Root and per-version output locks are held during the build and verification,
+then reacquired for verification and publication.
 Failures stop immediately with confirmed/failed/unknown/unattempted operation
 reporting, even with `--no-progress`. Remote tag updates are non-atomic:
 previous updates or untagged uploaded content may remain. Ambiguous writes
@@ -981,7 +983,7 @@ tree dist/image
 - **Deploy to Azure**: See [Azure Developer CLI Guide](azd-integration.md)
 - **Set up CI/CD**: See [GitHub Actions Guide](github-actions.md)
 - **Explore Plugins**: Check [plugins/](../plugins/)
-- **Read Architecture**: See [historical architecture notes](ARCHITECTURE.md)
+- **Read Architecture**: See [images and dependencies](images-and-dependencies.md)
 
 ---
 
@@ -1003,7 +1005,7 @@ tree dist/image
 - **GitHub Issues**: [spboyer/pycontainer-build](https://github.com/spboyer/pycontainer-build/issues)
 - **Documentation**: See other files in [docs/](.)
 - **Examples**: Check [examples/](../examples/)
-- **Architecture**: Read [historical architecture notes](ARCHITECTURE.md)
+- **Architecture**: Read [images and dependencies](images-and-dependencies.md)
 
 ---
 
