@@ -55,10 +55,11 @@ Only the baseline's manifest, config, and final layer are read. The final
 layer's DiffID is verified while it is streamed, with the same entry, size and
 path-safety limits as `pycontainer inspect`. Temporary files live in one
 temporary directory that is removed before the command returns. Preview never
-writes to the build context, output directory, or layer cache, and a local
-baseline never opens a network connection. When the planned base is a local
-`oci:`/`docker-archive:` image, its config is read offline too; a registry base
-is resolved only for a `docker://` baseline without a configured mirror for
+writes to the build context, output directory, or layer cache, and never imports
+or exports a configured registry cache. A local baseline never opens a network
+connection. When the planned base is a local `oci:`/`docker-archive:` image, its
+config is read offline too; a registry base is resolved only for a `docker://`
+baseline without a configured mirror for
 that registry. Neither kind of base is resolved when a required trust policy
 is configured.
 
@@ -123,8 +124,9 @@ its report and errors.
   component is `unknown`, even when inferred file changes are found.
 - The plan is a fresh application layer. The layer cache key includes the
   hardlinks a fresh layer emits, so a cache-enabled `build` reuses a cached
-  layer only when its hardlink topology matches. `--no-cache` previews a
-  cache-free build.
+  layer only when its hardlink topology matches. `--no-cache` previews a build
+  without local cache or registry cache imports; an explicit registry export
+  remains enabled during a subsequent build.
 - Modification times are not compared.
 - The exit code is `0` for a report and `1` for any error; errors never
   produce a partial report.

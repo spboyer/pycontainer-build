@@ -76,6 +76,13 @@
         "huginn"
       ],
       "universe": "cli-cast"
+    },
+    "cli-cast-r13-2026-12-04T18:14:30.562Z": {
+      "created_at": "2026-12-04T18:14:30.562Z",
+      "agents": [
+        "frigg"
+      ],
+      "universe": "cli-cast"
     }
   },
   "universe_usage_history": [
@@ -122,8 +129,12 @@
     {
       "universe": "cli-cast",
       "used_at": "2026-12-04T16:02:34.094Z"
+    },
+    {
+      "universe": "cli-cast",
+      "used_at": "2026-12-04T18:14:30.562Z"
     }
   ],
-  "transaction_id": "28251a43-2449-46d5-b7c9-19759d41d8e9",
-  "registry_revision": 12
+  "transaction_id": "7833e550-7f1c-4ff8-b236-4e8848375088",
+  "registry_revision": 13
 }

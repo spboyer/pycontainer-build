@@ -816,11 +816,11 @@ def _stub_fixture(tmp_path, indexes, *, stub_only):
         lock.read_text(encoding="utf-8").replace("shared-dep", "types-test"),
         encoding="utf-8",
     )
-    return context
+    return context, index
 
 
 def test_grouping_strips_stubs_and_caches_the_result(tmp_path, monkeypatch, indexes):
-    context = _stub_fixture(tmp_path, indexes, stub_only=True)
+    context, _ = _stub_fixture(tmp_path, indexes, stub_only=True)
     options = dict(dependency_layer_strategy="explicit", stable_dependencies=["types-test"])
     original = builder_module.install_locked_requirements
     installs = []
@@ -856,7 +856,7 @@ def test_grouping_strips_stubs_and_caches_the_result(tmp_path, monkeypatch, inde
 
 @pytest.mark.parametrize("retained", [False, True, "copy"])
 def test_grouping_redacts_kept_stub_warning(tmp_path, monkeypatch, indexes, caplog, retained):
-    context = _stub_fixture(tmp_path, indexes, stub_only=False)
+    context, _ = _stub_fixture(tmp_path, indexes, stub_only=False)
     builder = _builder(
         tmp_path, monkeypatch, context, "grouped-warning",
         dependency_layer_strategy="explicit", strip_type_stubs=True,
@@ -876,7 +876,7 @@ def test_grouping_redacts_kept_stub_warning(tmp_path, monkeypatch, indexes, capl
 
 @pytest.mark.parametrize("retained", [False, True, "copy"])
 def test_grouping_redacts_stub_errors(tmp_path, monkeypatch, indexes, retained):
-    context = _stub_fixture(tmp_path, indexes, stub_only=True)
+    context, _ = _stub_fixture(tmp_path, indexes, stub_only=True)
     builder = _builder(
         tmp_path, monkeypatch, context, "grouped-error",
         dependency_layer_strategy="explicit", strip_type_stubs=True,

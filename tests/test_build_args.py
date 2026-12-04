@@ -643,6 +643,66 @@ def test_real_dry_run_redacts_arguments_and_resolves_cli_fields(tmp_path, monkey
     assert not (tmp_path / "dist").exists()
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_cli_redacts_retained_build_argument_diagnostics(
+    tmp_path, monkeypatch, capsys, caplog, fail
+):
+    value = "private-retained-value"
+    config = BuildConfig(context_dir=str(tmp_path), build_args={"VALUE": value})
+    config.build_args.clear()
+
+    class Builder:
+        def __init__(self, config):
+            pass
+
+        def build(self):
+            logging.getLogger("retained-argument-test").warning("diagnostic %s", value)
+            if fail:
+                raise RuntimeError(f"synthetic failure: {value}")
+            return "layout"
+
+    monkeypatch.setattr(cli, "resolve_build_config", lambda *args: (config, None))
+    monkeypatch.setattr(cli, "ImageBuilder", Builder)
+    monkeypatch.setattr(sys, "argv", ["pycontainer", "build"])
+    with caplog.at_level(logging.WARNING):
+        if fail:
+            with pytest.raises(SystemExit) as error:
+                cli.main()
+            assert error.value.code == 2
+        else:
+            cli.main()
+
+    output = capsys.readouterr()
+    assert value not in output.out + output.err + caplog.text
+    assert "<redacted>" in caplog.text
+    if fail:
+        assert "<redacted>" in output.err
+
+
+@pytest.mark.parametrize("arguments", [None, {}, {"EMPTY": ""}])
+def test_cli_preserves_failure_cause_without_redactable_values(
+    tmp_path, monkeypatch, arguments
+):
+    config = BuildConfig(context_dir=str(tmp_path), build_args=arguments)
+
+    class Builder:
+        def __init__(self, config):
+            pass
+
+        def build(self):
+            try:
+                raise ValueError("synthetic cause")
+            except ValueError as error:
+                raise RuntimeError("synthetic failure") from error
+
+    monkeypatch.setattr(cli, "resolve_build_config", lambda *args: (config, None))
+    monkeypatch.setattr(cli, "ImageBuilder", Builder)
+    monkeypatch.setattr(sys, "argv", ["pycontainer", "build"])
+    with pytest.raises(RuntimeError) as error:
+        cli.main()
+    assert isinstance(error.value.__cause__, ValueError)
+
+
 def test_cli_label_precedence_interpolates_and_hides_metadata(tmp_path, monkeypatch, capsys):
     (tmp_path / "app.py").write_text("print('hello')")
     path = tmp_path / "config.toml"
@@ -1096,7 +1156,7 @@ def test_pip_failure_redacts_retained_build_arguments(tmp_path, monkeypatch, loc
 
 
 @pytest.mark.parametrize("operation", ["pull", "push"])
-@pytest.mark.parametrize("copy_args", ["original", "empty", "none", "cleared", "json"])
+@pytest.mark.parametrize("copy_args", ["original", "empty", "none", "cleared", "dict-cleared", "json"])
 def test_direct_build_redacts_registry_rate_limit_logs(
     tmp_path, monkeypatch, caplog, capsys, operation, copy_args
 ):
@@ -1109,7 +1169,9 @@ def test_direct_build_redacts_registry_rate_limit_logs(
         output_dir=str(tmp_path / "out"),
         use_cache=False,
     )
-    if copy_args in {"empty", "none"}:
+    if copy_args == "dict-cleared":
+        config.build_args.clear()
+    elif copy_args in {"empty", "none"}:
         config = replace(config, build_args={} if copy_args == "empty" else None)
     elif copy_args in {"cleared", "json"}:
         config.build_args = None
@@ -1256,9 +1318,9 @@ def test_cli_logging_observes_arguments_added_after_filter_setup(
 
 
 @pytest.mark.parametrize("operation", ["pull", "mirror", "push"])
-@pytest.mark.parametrize("cleared", [False, True], ids=["configured", "cleared"])
+@pytest.mark.parametrize("argument_state", ["configured", "cleared", "removed"])
 def test_direct_build_redacts_azure_auth_logs(
-    tmp_path, monkeypatch, caplog, operation, cleared
+    tmp_path, monkeypatch, caplog, operation, argument_state
 ):
     value = "privatehost"
     registry = f"{value}.azurecr.io"
@@ -1274,7 +1336,9 @@ def test_direct_build_redacts_azure_auth_logs(
         output_dir=str(tmp_path / "out"),
         use_cache=False,
     )
-    if cleared:
+    if argument_state == "cleared":
+        config.build_args.clear()
+    elif argument_state == "removed":
         config.build_args = None
     for provider in (auth_module.EnvironmentAuthProvider, auth_module.DockerConfigAuthProvider):
         monkeypatch.setattr(provider, "get_token", lambda self, registry: None)
@@ -1304,6 +1368,32 @@ def test_direct_build_redacts_azure_auth_logs(
         else:
             builder._pull_base_image(tmp_path / "layers", "linux", "amd64")
 
+    assert "Azure CLI authentication failed" in caplog.text
+    assert value not in caplog.text
+    assert "<redacted>" in caplog.text
+
+
+def test_mirror_auth_redacts_retained_build_argument(tmp_path, monkeypatch, caplog):
+    value = "private-mirror"
+    config = BuildConfig(
+        base_image="upstream.example/team/base:v1",
+        registry_mirrors={"upstream.example": [f"{value}.azurecr.io"]},
+        context_dir=str(tmp_path), use_cache=False, build_args={"VALUE": value},
+    )
+    config.build_args.clear()
+    monkeypatch.setattr(
+        auth_module.DockerConfigAuthProvider, "get_credentials", lambda *args: None
+    )
+    monkeypatch.setattr(
+        auth_module.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=1)
+    )
+    monkeypatch.setattr(
+        RegistryClient, "pull_manifest",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("stopped after auth")),
+    )
+
+    with caplog.at_level(logging.WARNING), pytest.raises(RuntimeError, match="stopped"):
+        ImageBuilder(config)._pull_base_image(tmp_path / "layers", "linux", "amd64")
     assert "Azure CLI authentication failed" in caplog.text
     assert value not in caplog.text
     assert "<redacted>" in caplog.text

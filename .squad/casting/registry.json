@@ -1,8 +1,8 @@
 {
   "schema": "squad-agent-provenance/v1",
   "schema_version": 1,
-  "revision": 12,
-  "generated_at": "2026-12-04T16:02:34.094Z",
+  "revision": 13,
+  "generated_at": "2026-12-04T18:14:30.562Z",
   "agents": {
     "mimir": {
       "display_name": "Mimir",
@@ -102,7 +102,16 @@
       "status": "active",
       "created_at": "2026-12-04T16:02:34.094Z",
       "updated_at": "2026-12-04T16:02:34.094Z"
+    },
+    "frigg": {
+      "display_name": "Frigg",
+      "persistent_name": "Frigg",
+      "role": "Product & Growth",
+      "universe": "cli-cast",
+      "status": "active",
+      "created_at": "2026-12-04T18:14:30.562Z",
+      "updated_at": "2026-12-04T18:14:30.562Z"
     }
   },
-  "transaction_id": "28251a43-2449-46d5-b7c9-19759d41d8e9"
+  "transaction_id": "7833e550-7f1c-4ff8-b236-4e8848375088"
 }
