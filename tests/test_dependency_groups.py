@@ -287,6 +287,48 @@ def test_grouped_lock_preserves_image_and_reuses_unchanged_groups(
     assert "group cache hit (stable" in capsys.readouterr().out.lower()
 
 
+def test_conditional_app_selection_reuses_grouped_dependency_layers(
+    tmp_path, monkeypatch, indexes
+):
+    context, _wheels, index = _fixture(tmp_path, indexes)
+    debug = context / "debug"
+    debug.mkdir()
+    (debug / "inspect.py").write_text("print('debug')\n", encoding="utf-8")
+    (debug / "secret.py").write_text("print('excluded')\n", encoding="utf-8")
+    rules = [
+        {"when": 'MODE == "dev"', "include": "debug/**"},
+        {"when": 'MODE == "dev"', "exclude": "debug/secret.py"},
+    ]
+    options = dict(
+        dependency_layer_strategy="explicit",
+        stable_dependencies=["stable-dep"],
+        frequent_dependencies=["frequent-dep"],
+        file_rules=rules,
+    )
+
+    dev = _builder(tmp_path, monkeypatch, context, "dev", build_args={"MODE": "dev"}, **options)
+    dev.build()
+    requests = list(index.requests)
+    monkeypatch.setattr(
+        builder_module, "install_locked_requirements",
+        lambda *_args, **_kwargs: pytest.fail("unchanged grouped build invoked pip"),
+    )
+    production = _builder(
+        tmp_path, monkeypatch, context, "production", build_args={"MODE": "production"}, **options
+    )
+    production.build()
+
+    assert index.requests == requests
+    assert [layer.digest for layer in production.layers[:2]] == [
+        layer.digest for layer in dev.layers[:2]
+    ]
+    assert production.layers[-1].digest != dev.layers[-1].digest
+    for image, includes_debug in ((dev, True), (production, False)):
+        names = _layer_files([image.layers[-1]])
+        assert ("app/debug/inspect.py" in names) == includes_debug
+        assert "app/debug/secret.py" not in names
+
+
 @pytest.mark.parametrize("strategy", ["single", "explicit"])
 def test_reusing_builder_resolves_changed_lock_again(tmp_path, monkeypatch, indexes, strategy):
     context, wheels, index = _fixture(tmp_path, indexes)
@@ -370,9 +412,29 @@ def test_grouping_rejects_unowned_files_and_application_overwrites(
     reserved.parent.mkdir(parents=True)
     reserved.write_text("pass\n", encoding="utf-8")
     builder = _builder(tmp_path, monkeypatch, context, "reserved", **options)
-    builder.context_include_paths = ["app.py", ".python"]
+    builder.config.include_paths = ["app.py", ".python"]
     with pytest.raises(ValueError, match="reserve the .python directory"):
         builder.build()
+
+
+def test_grouping_rejects_conditionally_included_reserved_files(tmp_path, monkeypatch, indexes):
+    context, _wheels, _index = _fixture(tmp_path, indexes)
+    reserved = context / ".python" / "site-packages" / "app_override.py"
+    reserved.parent.mkdir(parents=True)
+    reserved.write_text("pass\n", encoding="utf-8")
+    image = _builder(
+        tmp_path, monkeypatch, context, "conditional-reserved",
+        dependency_layer_strategy="explicit",
+        stable_dependencies=["stable-dep"],
+        build_args={"MODE": "dev"},
+        file_rules=[{"when": 'MODE == "dev"', "include": ".python/**"}],
+    )
+    monkeypatch.setattr(
+        builder_module, "install_locked_requirements",
+        lambda *_args, **_kwargs: pytest.fail("reserved application files must fail before staging"),
+    )
+    with pytest.raises(ValueError, match="reserve the .python directory"):
+        image.build()
 
 
 def _add_target_and_extra(context, wheels, index):

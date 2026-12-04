@@ -516,6 +516,7 @@ class BuildConfig:
     release_notes_file: Optional[str] = None
     release_notes_label: str = DEFAULT_RELEASE_NOTES_LABEL
     build_args: Optional[Dict[str, BuildArgument]] = field(default=None, repr=False)
+    file_rules: List[Dict[str, Union[str, List[str]]]] = field(default_factory=list)
     _framework_default_env: Dict[str, str] = field(default_factory=dict, repr=False, compare=False)
     _framework_generated_state: Optional[Union[Dict[str, object], _FrameworkState]] = field(
         default=None, repr=False, compare=False
@@ -570,6 +571,7 @@ class BuildConfig:
         return object.__getattribute__(self, name)
 
     def __post_init__(self):
+        from .file_rules import FileRuleError, evaluate_file_rules
         from .image_validation import SIZE_THRESHOLDS
 
         if isinstance(self.validate, dict):
@@ -613,6 +615,11 @@ class BuildConfig:
                     if expanded != value:
                         setattr(self, name, expanded)
             self._validate()
+            self._conditional_includes, self._conditional_excludes = evaluate_file_rules(
+                self.file_rules, self._resolved_build_args, self.platform
+            )
+        except FileRuleError as exc:
+            raise FileRuleError(self.redact(str(exc))) from None
         except ValueError as exc:
             raise ValueError(self.redact(str(exc))) from None
         if self.build_args is None:
@@ -977,10 +984,25 @@ class BuildConfig:
 
     def validate_build_platforms(self) -> None:
         """Revalidate the image build targets, including after direct mutation."""
+        from .file_rules import FileRuleError, evaluate_file_rules
+
         try:
             validate_image_build_platforms(self.platform)
+            if hasattr(self, "_conditional_includes"):
+                selection = evaluate_file_rules(
+                    self.file_rules, self._resolved_build_args, self.platform
+                )
+                if selection != (self._conditional_includes, self._conditional_excludes):
+                    raise FileRuleError(
+                        "file_rules inputs changed after configuration; create a new BuildConfig."
+                    )
+        except FileRuleError as exc:
+            failure = FileRuleError(self.redact(str(exc)))
         except ValueError as exc:
-            raise ValueError(self.redact(str(exc))) from None
+            failure = ValueError(self.redact(str(exc)))
+        else:
+            return
+        raise failure
 
     def target_platforms(self) -> List[str]:
         """Return the normalized, de-duplicated target platforms in request order."""
@@ -1014,6 +1036,11 @@ class BuildConfig:
             for name in EXPANDABLE_FIELDS if name not in storage_fields
         }
         identity["backend"] = backend
+        if self.file_rules:
+            identity["file_rules"] = {
+                "include": sorted(self._conditional_includes),
+                "exclude": sorted(self._conditional_excludes),
+            }
         encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
 

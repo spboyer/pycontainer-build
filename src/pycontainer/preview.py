@@ -33,7 +33,6 @@ from .builder import (
 )
 from .config import BuildConfig, canonical_registry
 from .dependencies import _scan_requirements, reject_shipped_credentials
-from .fs_utils import select_context_files
 from .layer_inspect import (
     INSPECTION_ERRORS,
     Entry,
@@ -53,7 +52,6 @@ from .local_image import (
     parse_local_image_reference,
 )
 from .oci import build_config_json
-from .project import detect_entrypoint
 from .registry_client import RegistryClient, parse_image_reference
 
 REMOTE_PREFIX = "docker://"
@@ -308,12 +306,7 @@ def _env(items) -> Dict[str, str]:
 def _planned_settings(builder: ImageBuilder, base_config: Optional[Dict]) -> Tuple[Dict, set]:
     """Return the predicted config fields and the names whose planned value cannot be established."""
     cfg = builder.config
-    if cfg.entrypoint is not None:
-        entry = cfg.entrypoint
-    elif cfg.cmd is not None:
-        entry = None
-    else:
-        entry = detect_entrypoint(cfg.context_dir)
+    entry = builder._entrypoint()
     entry, exposed_ports, image_env, _ = builder._runtime_command_settings(entry, base_config)
     os_name, arch = parse_platform(cfg.platform)
     unknown = {f"Env.{name}" for name in DEPENDENCY_ENV} if cfg.include_deps else set()
@@ -400,7 +393,7 @@ def preview_image(cfg: BuildConfig, baseline: str) -> Dict:
     plan = builder.config
     plan.platform = platforms[0]
     context = Path(plan.context_dir)
-    files = select_context_files(context, builder.context_include_paths, builder.context_excludes)
+    files = builder.context_files
     requirement_files = [context / (plan.requirements_file or DEFAULT_REQUIREMENTS_FILE)]
     if plan.include_deps:
         with contextlib.redirect_stdout(sys.stderr):

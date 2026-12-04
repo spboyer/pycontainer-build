@@ -426,6 +426,179 @@ def test_remote_cache_keeps_empty_argument_build_paths_out_of_local_indexes(
         assert all(entry["source_files"] == [] for entry in json.loads(metadata).values())
 
 
+@pytest.mark.parametrize("matrix", [False, True])
+def test_remote_cache_reuses_conditional_files_with_retained_redactions(
+    tmp_path, registry, monkeypatch, caplog, capsys, matrix
+):
+    secret = "conditional-sensitive-mode"
+    context = tmp_path / "context"
+    conditional = context / "features"
+    conditional.mkdir(parents=True)
+    (conditional / "keep.py").write_text("KEEP = True\n", encoding="utf-8")
+    (conditional / "skip.py").write_text("SKIP = True\n", encoding="utf-8")
+    rules = [
+        {"when": f'MODE == "{secret}" and target.arch == "amd64"', "include": "features/**"},
+        {"when": f'MODE == "{secret}"', "exclude": "features/skip.py"},
+    ]
+    options = {
+        "build_args": {"MODE": secret},
+        "file_rules": rules,
+        "python_versions": ["3.11", "3.12"] if matrix else [],
+    }
+
+    def pull_base(builder, _layers_dir, os_name, architecture):
+        config = {
+            **BASE_CONFIG,
+            "os": os_name,
+            "architecture": architecture,
+            "config": {
+                **BASE_CONFIG["config"],
+                "Env": [f"PYTHON_VERSION={getattr(builder, 'expected_python_version', '3.11')}.9"],
+            },
+        }
+        return [], config
+
+    def layers(build):
+        if matrix:
+            return {
+                version: child._app_layer
+                for version, child in build._python_matrix.children.items()
+            }
+        return {"single": build._app_layer}
+
+    monkeypatch.setattr(ImageBuilder, "_pull_base_image", pull_base)
+    writer = _builder(tmp_path, "conditional-writer", cache_to=CACHE_SPEC, **options)
+    writer.build()
+    expected = layers(writer)
+    planned_digest, _ = plan_app_layer(
+        writer.context_files, writer.config.workdir, writer.config.reproducible
+    )
+    assert len(registry.manifests) == len(expected)
+    for layer in expected.values():
+        assert layer.digest == planned_digest
+        with tarfile.open(layer.tar_path) as archive:
+            assert archive.getnames() == ["app/app.py", "app/features/keep.py"]
+
+    registry.requests.clear()
+    _forbid_tar_build(monkeypatch)
+    reader = _builder(tmp_path, "conditional-reader", cache_from=CACHE_SPEC, **options)
+    reader.config.build_args = None
+    with caplog.at_level(logging.INFO):
+        reader.build()
+    assert {version: layer.digest for version, layer in layers(reader).items()} == {
+        version: layer.digest for version, layer in expected.items()
+    }
+    assert len([
+        request for request in registry.requests
+        if request[1] == "GET" and "/manifests/" in request[2]
+    ]) == len(expected)
+
+    registry.requests.clear()
+    local = _builder(
+        tmp_path, "conditional-local", cache_from=CACHE_SPEC,
+        cache_dir=reader.config.cache_dir, **options,
+    )
+    local.config.build_args = None
+    local.build()
+    assert {version: layer.digest for version, layer in layers(local).items()} == {
+        version: layer.digest for version, layer in expected.items()
+    }
+    assert not registry.requests
+    for build in (writer, reader, local):
+        metadata = build.cache.index_file.read_text(encoding="utf-8")
+        assert secret not in metadata
+        assert all(not entry["source_files"] for entry in json.loads(metadata).values())
+        assert build.config.redact(secret) == "<redacted>"
+    assert secret not in capsys.readouterr().out + caplog.text
+
+
+@pytest.mark.parametrize("change_during", ["emission", "remote-fetch"])
+def test_remote_cache_rechecks_new_conditionally_selected_files(
+    tmp_path, registry, monkeypatch, change_during
+):
+    options = {
+        "build_args": {"MODE": "dev"},
+        "file_rules": [{"when": 'MODE == "dev"', "include": "features/**"}],
+    }
+    writer = _builder(tmp_path, "conditional-writer", cache_to=CACHE_SPEC, **options)
+    conditional = Path(writer.config.context_dir) / "features"
+    conditional.mkdir()
+
+    def add_selected_file():
+        (conditional / "new.py").write_text("NEW = True\n", encoding="utf-8")
+
+    if change_during == "emission":
+        collect_hardlinks = builder_module.emitted_hardlinks
+
+        def change_after_emission(ordered_files, members):
+            hardlinks = collect_hardlinks(ordered_files, members)
+            add_selected_file()
+            return hardlinks
+
+        monkeypatch.setattr(builder_module, "emitted_hardlinks", change_after_emission)
+        candidate = writer
+    else:
+        _app_layer(writer, tmp_path, "conditional-writer")
+        candidate = _builder(
+            tmp_path, "conditional-reader",
+            cache_from=CACHE_SPEC, cache_to=CACHE_SPEC, **options,
+        )
+        fetch = candidate.remote_cache_from.fetch
+
+        def change_after_fetch(*args, **kwargs):
+            result = fetch(*args, **kwargs)
+            add_selected_file()
+            return result
+
+        monkeypatch.setattr(candidate.remote_cache_from, "fetch", change_after_fetch)
+        registry.requests.clear()
+
+    with pytest.raises(RemoteCacheError, match="changed during the build"):
+        _app_layer(candidate, tmp_path, "conditional-candidate")
+    assert not registry.manifest_puts()
+
+
+@pytest.mark.parametrize("redact", [False, True])
+@pytest.mark.parametrize("error_type", [ValueError, OSError])
+def test_conditional_recheck_preserves_or_redacts_selection_errors(
+    tmp_path, registry, monkeypatch, redact, error_type
+):
+    value = "sensitive-selection"
+    condition = f'MODE == "{value}"' if redact else 'target.os == "linux"'
+    options = {
+        "file_rules": [{"when": condition, "include": "features/**"}],
+        "build_args": {"MODE": value} if redact else None,
+    }
+    writer = _builder(tmp_path, "conditional-error", cache_to=CACHE_SPEC, **options)
+    if redact:
+        writer.config.build_args.clear()
+    conditional = Path(writer.config.context_dir) / "features"
+    conditional.mkdir()
+    (conditional / "keep.py").write_text("KEEP = True\n", encoding="utf-8")
+    select = builder_module.select_context_files
+    failure = error_type(f"unsafe selected path {value}/link.py")
+    calls = []
+
+    def fail_recheck(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 2:
+            raise failure
+        return select(*args, **kwargs)
+
+    monkeypatch.setattr(builder_module, "select_context_files", fail_recheck)
+    expected_error = RemoteCacheError if redact else error_type
+    with pytest.raises(expected_error) as caught:
+        _app_layer(writer, tmp_path, "conditional-error")
+
+    if redact:
+        assert value not in "".join(traceback.format_exception(caught.value))
+        assert "<redacted>" in str(caught.value)
+        assert caught.value.__cause__ is None and caught.value.__context__ is None
+    else:
+        assert caught.value is failure
+    assert not registry.manifest_puts()
+
+
 @pytest.mark.parametrize("platform", ["linux/amd64", "linux/amd64,linux/arm64"])
 def test_python_matrix_reuses_remote_app_cache_with_retained_redactions(
     tmp_path, registry, monkeypatch, caplog, capsys, platform
@@ -505,17 +678,21 @@ def test_remote_cache_redacts_retained_build_argument_diagnostics(
     tmp_path, registry, monkeypatch, caplog, operation
 ):
     value = "sample-marker-165"
+    later = "later-marker-188"
     config = BuildConfig(
         context_dir=str(tmp_path), output_dir=str(tmp_path / "out"),
         cache_dir=str(tmp_path / "cache"), cache_from=CACHE_SPEC,
         cache_to=CACHE_SPEC, build_args={"VALUE": value},
+        file_rules=[{"when": f'VALUE == "{value}"', "include": "features/**"}],
     )
+    config.build_args["LATER"] = later
+    assert config.redact(later) == "<redacted>"
     config.build_args.clear()
     assert config.redact(value) == "<redacted>"
     builder = ImageBuilder(config)
 
     def fail_lookup(*args, **kwargs):
-        raise RegistryRequestError(f"synthetic lookup failure: {value}")
+        raise RegistryRequestError(f"synthetic lookup failure: {value}, {later}")
 
     monkeypatch.setattr(RegistryClient, "pull_manifest", fail_lookup)
     with caplog.at_level(logging.WARNING):
@@ -529,11 +706,13 @@ def test_remote_cache_redacts_retained_build_argument_diagnostics(
                 builder.remote_cache_to.store("a" * 64, _digest(data), layer, len(data))
 
     assert value not in caplog.text
+    assert later not in caplog.text
     if operation == "import":
         assert "<redacted>" in caplog.text
     else:
         assert "<redacted>" in str(error.value)
         assert value not in "".join(traceback.format_exception(error.value))
+        assert later not in "".join(traceback.format_exception(error.value))
         assert error.value.__context__ is None
 
 
@@ -821,11 +1000,19 @@ def test_remote_app_cache_with_restored_dependency_cache(
         _, index = _stub_fixture(tmp_path, indexes, stub_only=True)
     else:
         _, _, index = _fixture(tmp_path, indexes)
+    conditional = tmp_path / "context" / "features"
+    conditional.mkdir()
+    (conditional / "keep.py").write_text("KEEP = True\n", encoding="utf-8")
+    (conditional / "skip.py").write_text("SKIP = True\n", encoding="utf-8")
     options = {
         "include_deps": True,
         "include_paths": ["app.py"],
         "dependency_layer_strategy": strategy,
         "strip_type_stubs": strip_stubs,
+        "file_rules": [
+            {"when": 'target.arch == "amd64"', "include": "features/**"},
+            {"when": 'target.arch == "amd64"', "exclude": "features/skip.py"},
+        ],
     }
     if argument_state != "none":
         options["build_args"] = (
@@ -896,6 +1083,8 @@ def test_remote_app_cache_with_restored_dependency_cache(
         assert any(method == "GET" and "/manifests/" in path for _, method, path, _ in registry.requests)
     assert [layer.digest for layer in reader.layers] == [layer.digest for layer in writer.layers]
     assert reader._app_layer.digest == writer._app_layer.digest
+    with tarfile.open(reader._app_layer.tar_path) as archive:
+        assert archive.getnames() == ["app/app.py", "app/features/keep.py"]
     if strip_stubs:
         for layer in reader.layers[:-1]:
             with tarfile.open(layer.tar_path) as archive:

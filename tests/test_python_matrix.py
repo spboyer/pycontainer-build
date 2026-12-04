@@ -120,6 +120,68 @@ def test_bases_tags_default_and_independent_layouts(tmp_path, monkeypatch):
     assert not (root / "index.json").exists()
 
 
+@pytest.mark.parametrize("clear_arguments", [False, True])
+def test_matrix_preserves_conditional_file_rules_and_build_arguments(
+    tmp_path, monkeypatch, capsys, clear_arguments
+):
+    build, _, _ = matrix(
+        tmp_path, monkeypatch, include_paths=["app.py"],
+        build_args={"MODE": "synthetic-secret", "VALUE": "${NOT_AN_ARGUMENT}"},
+        labels={"literal": "${VALUE}"},
+        file_rules=[
+            {"when": 'MODE == "synthetic-secret" and target.os == "linux"', "include": "extra/**"},
+            {"when": 'MODE == "synthetic-secret"', "exclude": "extra/skip.py"},
+        ],
+    )
+    context = Path(build.config.context_dir)
+    (context / "extra").mkdir()
+    (context / "extra" / "keep.py").write_text("KEEP = True\n")
+    (context / "extra" / "skip.py").write_text("SKIP = True\n")
+    if clear_arguments:
+        build.config.build_args = None
+
+    builder = ImageBuilder(build.config)
+    builder.build()
+
+    assert "synthetic-secret" not in capsys.readouterr().out
+    for child in builder._python_matrix.children.values():
+        image = child.platform_images[0]
+        with tarfile.open(image.layers[-1].tar_path) as layer:
+            assert "app/extra/keep.py" in layer.getnames()
+            assert "app/extra/skip.py" not in layer.getnames()
+        blobs = Path(child.config.output_dir) / "blobs" / "sha256"
+        image_config = json.loads((blobs / image.config_digest.split(":")[1]).read_text())
+        assert image_config["config"]["Labels"]["literal"] == "${NOT_AN_ARGUMENT}"
+
+
+def test_matrix_rejects_conditional_rules_after_platform_mutation(tmp_path, monkeypatch):
+    build, _, pulls = matrix(
+        tmp_path, monkeypatch, build_args={"MODE": "dev"},
+        file_rules=[{"when": 'MODE == "dev"', "include": "extra/**"}],
+    )
+    build.config.platform = "linux/amd64,linux/arm64"
+
+    with pytest.raises(ValueError, match="file_rules require a single target platform"):
+        PythonMatrixBuilder(build.config)
+    assert pulls == []
+
+
+def test_matrix_redacts_invalid_conditional_rules_after_mutation(tmp_path, monkeypatch):
+    build, _, pulls = matrix(
+        tmp_path, monkeypatch, build_args={"MODE": "synthetic-secret"},
+        file_rules=[{"when": 'MODE == "synthetic-secret"', "include": "extra/**"}],
+    )
+    build.config.file_rules = [
+        {"when": 'MODE == "synthetic-secret"', "include": "../synthetic-secret"},
+    ]
+
+    with pytest.raises(ValueError, match="<redacted>") as caught:
+        PythonMatrixBuilder(build.config)
+    assert "synthetic-secret" not in str(caught.value)
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+    assert pulls == []
+
+
 def test_inspect_selects_each_matrix_version_and_default_alias(tmp_path, monkeypatch):
     from pycontainer.layer_inspect import run_inspect
 

@@ -11,6 +11,7 @@ from .blob_store import digest_filename
 from .builder import ImageBuilder, _verify_image_index, _verify_platform_image
 from .config import BuildConfig, MATRIX_GIT_TAG_ERROR, MATRIX_SCAN_ERROR
 from .dependencies import _base_environment, _base_image_parts, _is_official_python_image
+from .file_rules import FileRuleError, evaluate_file_rules
 from .fs_utils import context_exclude_paths, output_directory_lock
 from .local_image import _paths_overlap, parse_local_image_reference
 from .release_notes import release_notes_labels
@@ -142,6 +143,16 @@ class PythonMatrixBuilder:
     def __init__(self, config: BuildConfig, history_timer=None, release_notes_snapshot=None):
         self.config = config
         self.targets = matrix_targets(config)
+        try:
+            file_selection = evaluate_file_rules(
+                config.file_rules, config._resolved_build_args, config.platform
+            )
+        except FileRuleError as error:
+            failure = config.redact(str(error))
+        else:
+            failure = None
+        if failure is not None:
+            raise FileRuleError(failure)
         notes = (release_notes_labels(config) if release_notes_snapshot is None
                  else dict(release_notes_snapshot))
         self.default = config.default_python_version or config.python_versions[0]
@@ -163,11 +174,13 @@ class PythonMatrixBuilder:
                 python_versions=[], python_matrix={}, default_python_version=None,
                 record_history=False, release_notes_file=None,
                 exclude_paths=[*excludes, "**/.pycontainer-build-*.lock"],
-                build_args=None,
+                build_args=None, file_rules=[],
             )
             # The parent already expanded these fields; retain diagnostics/cache context.
             child_config.build_args = config.build_args
             child_config._resolved_build_args = config._resolved_build_args.copy()
+            child_config.file_rules = config.file_rules
+            child_config._conditional_includes, child_config._conditional_excludes = file_selection
             child = ImageBuilder(child_config)
             child.release_notes_labels = notes.copy()
             if "framework" in notes and "framework" not in (config.labels or {}) and child.config.labels:

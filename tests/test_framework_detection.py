@@ -179,6 +179,101 @@ def test_jupyter_default_selection_includes_notebooks_in_the_app_layer(tmp_path)
     assert "JUPYTER_TOKEN" not in config.env
 
 
+@pytest.mark.parametrize("copy_kind", ["deepcopy", "asdict"])
+@pytest.mark.parametrize(
+    ("exclude_defaults", "selected"),
+    [
+        (True, ["notebooks/research.ipynb"]),
+        (False, ["notebooks/.ipynb_checkpoints/research.ipynb", "notebooks/research.ipynb"]),
+    ],
+)
+def test_conditional_notebooks_preserve_framework_and_copy_state(
+    tmp_path, monkeypatch, copy_kind, exclude_defaults, selected
+):
+    context = tmp_path / "context"
+    write_file(context, "requirements/custom.txt", "jupyterlab\n")
+    write_file(context, "notebooks/research.ipynb", "{}")
+    write_file(context, "notebooks/private/secret.ipynb", "{}")
+    write_file(context, "notebooks/.ipynb_checkpoints/research.ipynb", "{}")
+    config = BuildConfig(
+        context_dir=str(context), output_dir=str(tmp_path / "output"),
+        use_cache=False, include_paths=[], requirements_file="requirements/custom.txt",
+        exclude_defaults=exclude_defaults,
+        build_args={"MODE": "dev"},
+        file_rules=[
+            {"when": 'MODE == "dev"', "include": "notebooks/**"},
+            {"when": 'MODE == "dev"', "exclude": "notebooks/private/**"},
+        ],
+    )
+    builder = ImageBuilder(config)
+    assert [rel.as_posix() for _, rel in builder.context_files] == selected
+    assert config.entrypoint[:2] == ["jupyter", "lab"]
+    if copy_kind == "deepcopy":
+        copied = deepcopy(config)
+    else:
+        copied = BuildConfig(**json.loads(json.dumps(asdict(config))))
+
+    image = image_config_from_build(tmp_path, monkeypatch, copied)
+
+    assert image["Entrypoint"][:2] == ["jupyter", "lab"]
+    assert "--allow-root" in image["Entrypoint"]
+    assert image["ExposedPorts"] == {"8888/tcp": {}}
+    layer = ImageBuilder(copied)
+    assert [rel.as_posix() for _, rel in layer.context_files] == selected
+
+
+def test_conditional_notebook_exclusion_precedes_symlink_validation(tmp_path):
+    context = tmp_path / "context"
+    write_file(context, "app.py", "print('hello')\n")
+    write_file(context, "requirements/custom.txt", "jupyterlab\n")
+    write_file(context, "notebooks/research.ipynb", "{}")
+    outside = write_file(tmp_path, "outside.ipynb", "{}")
+    private = context / "notebooks" / "private"
+    private.mkdir()
+    try:
+        (private / "excluded.ipynb").symlink_to(outside)
+    except OSError as error:
+        pytest.skip(f"File symlinks unavailable: {error}")
+    config = BuildConfig(
+        context_dir=str(context), output_dir=str(tmp_path / "output"), use_cache=False,
+        requirements_file="requirements/custom.txt", build_args={"MODE": "dev"},
+        file_rules=[{"when": 'MODE == "dev"', "exclude": "notebooks/private/**"}],
+    )
+
+    builder = ImageBuilder(config)
+
+    assert "notebooks/research.ipynb" in {rel.as_posix() for _, rel in builder.context_files}
+    assert config.entrypoint[:2] == ["jupyter", "lab"]
+
+
+@pytest.mark.parametrize(
+    ("dependency_file", "content", "requirements_file"),
+    [
+        ("requirements.txt", "jupyterlab\n", None),
+        ("requirements/custom.txt", "jupyterlab\n", "requirements/custom.txt"),
+        ("pyproject.toml", "[project]\ndependencies = ['jupyterlab']\n", None),
+    ],
+)
+def test_conditional_exclusion_of_jupyter_metadata_skips_notebook_discovery(
+    tmp_path, dependency_file, content, requirements_file
+):
+    context = tmp_path / "context"
+    write_file(context, "app.py", "print('hello')\n")
+    write_file(context, dependency_file, content)
+    write_file(context, "notebooks/research.ipynb", "{}")
+    config = BuildConfig(
+        context_dir=str(context), output_dir=str(tmp_path / "output"), use_cache=False,
+        requirements_file=requirements_file,
+        build_args={"MODE": "dev"},
+        file_rules=[{"when": 'MODE == "dev"', "exclude": dependency_file}],
+    )
+
+    builder = ImageBuilder(config)
+
+    assert [rel.as_posix() for _, rel in builder.context_files] == ["app.py"]
+    assert config.entrypoint is None
+
+
 def test_jupyter_respects_explicit_includes_and_exclusions(tmp_path):
     write_file(tmp_path, "requirements.txt", "jupyterlab\n")
     write_file(tmp_path, "app.py", "print('not a notebook')\n")
@@ -1502,7 +1597,7 @@ def test_cli_reports_invalid_entrypoint_metadata_after_file_selection(
 ):
     write_file(tmp_path, "pyproject.toml", contents)
     config = BuildConfig(
-        context_dir=str(tmp_path), include_paths=[], use_cache=False,
+        context_dir=str(tmp_path), include_paths=["pyproject.toml"], use_cache=False,
         output_dir=str(tmp_path / "out"), detect_system_packages=False,
     )
     monkeypatch.setattr(cli, "resolve_build_config", lambda *args: (config, None))

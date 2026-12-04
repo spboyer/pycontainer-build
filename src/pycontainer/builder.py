@@ -24,7 +24,6 @@ from .fs_utils import (
     VIRTUALENV_EXCLUDES,
     context_exclude_paths,
     ensure_dir,
-    iter_files,
     output_directory_lock,
     output_directory_lock_path,
     relative_context_path,
@@ -86,21 +85,6 @@ def _atomic_write_bytes(destination: Path, content: bytes) -> None:
         os.replace(staged, destination)
     finally:
         staged.unlink(missing_ok=True)
-
-
-def parse_platform(platform: str) -> Tuple[str, str]:
-    """Parse a platform string into its OS and architecture components."""
-    parts = platform.split("/")
-    if (
-        len(parts) not in (2, 3)
-        or any(not part for part in parts)
-        or any(part.strip() != part for part in parts)
-    ):
-        raise ValueError(
-            f"Invalid platform format: {platform}. Expected 'os/arch[/variant]' "
-            "(e.g., 'linux/amd64' or 'linux/arm/v7')."
-        )
-    return parts[0], parts[1]
 
 
 def parse_platform_variant(platform: str) -> Optional[str]:
@@ -266,6 +250,7 @@ from .oci import (
     build_layout_index_json,
     build_manifest_json,
     build_oci_layout,
+    parse_platform,
 )
 from .project import (
     CONDA_FILES, MissingRequirementsFileError, detect_conda_inputs, detect_entrypoint,
@@ -584,26 +569,18 @@ class ImageBuilder:
             if config.cache_dir
             else default_cache_dir
         )
-        self.context_excludes=(
-            *context_exclude_paths(
-                context_dir,
-                output_dir=config.output_dir,
-                cache_dir=cache_dir,
-                exclude_paths=config.exclude_paths,
-                exclude_defaults=config.exclude_defaults,
-            ),
-            f"{_LOCKFILE_STAGING_PREFIX}*",
+        ordinary_excludes=context_exclude_paths(
+            context_dir,
+            output_dir=config.output_dir,
+            cache_dir=cache_dir,
+            exclude_paths=config.exclude_paths,
+            exclude_defaults=config.exclude_defaults,
         )
-        self.context_include_paths=(
-            config.include_paths
-            if config.include_paths is not None
-            else default_include_paths(
-                context_dir,
-                exclude_paths=self.context_excludes,
-                exclude_defaults=config.exclude_defaults,
-                requirements_file=config.requirements_file,
-                log_redact=config.redact,
-            )
+        self.ordinary_context_excludes=ordinary_excludes
+        self.context_excludes=(
+            *ordinary_excludes,
+            *config._conditional_excludes,
+            f"{_LOCKFILE_STAGING_PREFIX}*",
         )
         self.dependency_excludes=tuple(
             exclude
@@ -612,28 +589,12 @@ class ImageBuilder:
                 config.exclude_defaults
                 and exclude in VIRTUALENV_EXCLUDES
                 and exclude not in config.exclude_paths
+                and exclude not in config._conditional_excludes
             )
         )
         self.release_notes_labels=release_notes_labels(config)
-        self.config=apply_framework_defaults(
-            config,
-            context_dir,
-            self.context_include_paths,
-            self.context_excludes,
-            exclude_defaults=False,
-            files=(
-                path
-                for path, _ in iter_files(
-                    context_dir,
-                    self.context_include_paths,
-                    exclude_paths=self.context_excludes,
-                    exclude_defaults=False,
-                )
-            ),
-        )
-        if "framework" in self.release_notes_labels and _is_generated_label(self.config):
-            # The configured release-notes key takes precedence over the framework default.
-            self.config.labels.pop("framework", None)
+        self.config=config
+        self._refresh_context_selection()
         self.verbose=getattr(config, 'verbose', False)
         self.dry_run=getattr(config, 'dry_run', False)
         self._base_evidence={}
@@ -673,6 +634,54 @@ class ImageBuilder:
     def _records_cache_sources(self):
         return not (
             self.config.build_args or self.config._needs_build_argument_redaction()
+        )
+
+    def _refresh_context_selection(self):
+        config=self.config
+        config.validate_build_platforms()
+        context_dir=Path(config.context_dir)
+        self.context_include_paths=(
+            config.include_paths
+            if config.include_paths is not None
+            else default_include_paths(
+                context_dir,
+                exclude_paths=self.ordinary_context_excludes,
+                exclude_defaults=config.exclude_defaults,
+                requirements_file=config.requirements_file,
+                log_redact=config.redact,
+                notebook_exclude_paths=(
+                    *config._conditional_excludes,
+                    f"{_LOCKFILE_STAGING_PREFIX}*",
+                ),
+            )
+        )
+        self.context_files=select_context_files(
+            context_dir,
+            self.context_include_paths,
+            self.context_excludes,
+            config._conditional_includes,
+        )
+        apply_framework_defaults(
+            config,
+            context_dir,
+            self.context_include_paths,
+            self.context_excludes,
+            exclude_defaults=False,
+            files=[path for path, _ in self.context_files],
+        )
+        if "framework" in self.release_notes_labels and _is_generated_label(config):
+            # The configured release-notes key takes precedence over the framework default.
+            config.labels.pop("framework", None)
+
+    def _entrypoint(self):
+        # Like Docker, a configured cmd without entrypoint runs under the base Entrypoint.
+        if self.config.entrypoint is not None:
+            return self.config.entrypoint
+        if self.config.cmd is not None:
+            return None
+        return detect_entrypoint(
+            self.config.context_dir,
+            files={relative for _, relative in self.context_files},
         )
 
     def _strip_type_stubs(self, site_packages: Path) -> List[str]:
@@ -806,12 +815,12 @@ class ImageBuilder:
         validate_exposed_ports(self.config.exposed_ports)
         self.config.validate_metadata()
         self.config.validate_healthcheck()
-        self._conda_warning_emitted = False
         self._dependency_source_cache = None
         timing = BuildTiming() if self._history else None
         token = self._history_timer.set(timing) if timing else None
         try:
             try:
+                self._conda_warning_emitted = False
                 if self.config.scan and len(self.config.target_platforms()) > 1:
                     raise ValueError(MULTI_PLATFORM_SCAN_ERROR)
                 if conda_prefix(self.config.context_dir, ".") is not None:
@@ -822,6 +831,7 @@ class ImageBuilder:
                         "with `python -m pip freeze > requirements.txt` and select that "
                         "file with --requirements and --include-deps."
                     )
+                self._refresh_context_selection()
                 if self.config.include_deps:
                     self._check_conda_dependencies()
                     if self.config.dependency_layer_strategy != "single":
@@ -868,7 +878,9 @@ class ImageBuilder:
                         for fragment_path in write_security_fragments(
                             Path(self.config.output_dir), security_fragments
                         ):
-                            logger.info(self.config.redact(f"✓ Security fragment saved to {fragment_path} (not enforced by the image)"))
+                            logger.info(self.config.redact(
+                                f"✓ Security fragment saved to {fragment_path} (not enforced by the image)"
+                            ))
             except BaseException:
                 if timing:
                     self._record_failed_history(timing, self.config)
@@ -885,6 +897,7 @@ class ImageBuilder:
                 self._history_timer.reset(token)
 
     def _build_image(self):
+        self._image_entrypoint = self._entrypoint()
         self._dependency_source_cache = None
         self._lock_selection_cache = {}
         self._requirement_files = []
@@ -1188,11 +1201,7 @@ class ImageBuilder:
             )
         report_system_packages(self.config, base_layers, locked_names, redact=self.config.redact)
         
-        entry = self.config.entrypoint
-        if entry is None and self.config.cmd is None:
-            entry = detect_entrypoint(self.config.context_dir)
-        include = self.context_include_paths
-
+        entry = self._image_entrypoint
         app_layers=[]
         if self.config.include_deps:
             with self._time_history_phase("dependencies"):
@@ -1214,9 +1223,11 @@ class ImageBuilder:
                     ))
         
         # The application tar is byte-identical for every target, so build it once.
+        # Conditional file rules are rejected for multi-target builds, so the
+        # selected application files never differ between targets.
         if self._app_layer is None:
             with self._time_history_phase("application"):
-                self._app_layer=self._create_app_layer(layers_dir, include)
+                self._app_layer=self._create_app_layer(layers_dir)
         app_layers.append(self._app_layer)
 
         source_layers=list(app_layers)
@@ -1398,7 +1409,9 @@ class ImageBuilder:
         log_options = {"log_redact": self.config.redact}
 
         def upstream_client():
-            auth=get_registry_auth(registry, include_generic_environment=False, **log_options)
+            auth=get_registry_auth(
+                registry, include_generic_environment=False, **log_options
+            )
             return self._registry_client(registry, repo, auth)
 
         mirrors=self.config.registry_mirrors.get(canonical_registry(registry), [])
@@ -2085,12 +2098,11 @@ class ImageBuilder:
             self._print(f"  Platform: {platforms[0]}")
         self._print(f"  Context: {self.config.context_dir}")
         self._print(f"  Working Dir: {self.config.workdir}")
-        if self.config.entrypoint is None:
-            entrypoint = (
-                "<inherited from base>" if self.config.cmd is not None else "<auto-detect>"
-            )
+        entrypoint = self._entrypoint()
+        if entrypoint is None:
+            entrypoint = "<inherited from base>"
         else:
-            entrypoint = " ".join(self.config.entrypoint) or "<cleared>"
+            entrypoint = " ".join(entrypoint) or "<cleared>"
         self._print(f"  Entrypoint: {entrypoint}")
         if self.config.cmd is not None:
             self._print(f"  Command: {' '.join(self.config.cmd) or '<cleared>'}")
@@ -2171,6 +2183,13 @@ class ImageBuilder:
             self._print(f"  Cache From: {self.config.cache_from}")
         if self.config.cache_to:
             self._print(f"  Cache To: {self.config.cache_to}")
+        if self.config.file_rules:
+            active=len(self.config._conditional_includes)+len(self.config._conditional_excludes)
+            self._print(f"  Conditional File Patterns Active: {active}")
+        self._print(f"  Application Files: {len(self.context_files)} selected")
+        if self.verbose:
+            for _, relative in self.context_files:
+                self._print(f"    {relative.as_posix()}")
 
     def _uses_lockfile(self) -> bool:
         if self.config.lockfile:
@@ -2664,9 +2683,7 @@ class ImageBuilder:
                 f"target {os_name}/{arch}" + (f"/{variant}" if variant else "") + "."
             )
         ctx = Path(self.config.context_dir)
-        for _, relative in select_context_files(
-            ctx, self.context_include_paths, self.context_excludes,
-        ):
+        for _, relative in self.context_files:
             if relative.parts and relative.parts[0].casefold() == ".python":
                 raise ValueError(
                     "Grouped dependencies reserve the .python directory; "
@@ -2968,10 +2985,19 @@ class ImageBuilder:
         finally:
             tmp.unlink(missing_ok=True)
 
-    def _create_app_layer(self, layers_dir, include_paths):
+    def _create_app_layer(self, layers_dir, include_paths=None):
         ctx=Path(self.config.context_dir)
-        include_paths=tuple(include_paths)
-        files=select_context_files(ctx, include_paths, self.context_excludes)
+        if include_paths is None:
+            include_paths=tuple(self.context_include_paths)
+            files=list(self.context_files)
+        else:
+            include_paths=tuple(include_paths)
+            files=select_context_files(
+                ctx,
+                include_paths,
+                self.context_excludes,
+                self.config._conditional_includes,
+            )
         configured_requirements = ctx / (self.config.requirements_file or DEFAULT_REQUIREMENTS_FILE)
         reject_shipped_credentials(
             files,
@@ -3060,9 +3086,18 @@ class ImageBuilder:
         return OCILayer("application/vnd.oci.image.layer.v1.tar", digest, size, str(path))
 
     def _verify_app_identity(self, files, identity, include_paths, *, hardlinks=None):
-        current_files=select_context_files(
-            Path(self.config.context_dir), include_paths, self.context_excludes
-        )
+        failure=None
+        try:
+            current_files=select_context_files(
+                Path(self.config.context_dir), include_paths, self.context_excludes,
+                self.config._conditional_includes,
+            )
+        except (OSError, ValueError) as error:
+            if not self.config._needs_build_argument_redaction():
+                raise
+            failure=self.config.redact(f"Could not recheck application sources: {error}")
+        if failure is not None:
+            raise RemoteCacheError(failure)
         expected_names=sorted(Path(relative).as_posix() for _, relative in files)
         current_names=sorted(Path(relative).as_posix() for _, relative in current_files)
         if current_names!=expected_names:

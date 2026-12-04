@@ -364,9 +364,12 @@ def detect_python_version(context_dir):
             if match: return match.group(1)
     return "3.11"
 
-def detect_entrypoint(context_dir):
-    ctx=Path(context_dir); py=context_file_path(ctx, ctx/'pyproject.toml')
-    if py.exists():
+def detect_entrypoint(context_dir, *, files=None):
+    ctx=Path(context_dir); py=ctx/'pyproject.toml'
+    selected=None if files is None else {Path(path).as_posix() for path in files}
+    if selected is None or "pyproject.toml" in selected:
+        py=context_file_path(ctx, py)
+    if (selected is None or "pyproject.toml" in selected) and py.exists():
         data=_read_pyproject(py)
         proj=data.get("project",{})
         if not isinstance(proj, dict):
@@ -377,6 +380,16 @@ def detect_entrypoint(context_dir):
         if scripts:
             name,target=next(iter(scripts.items()))
             if isinstance(target,str) and ":" not in target:
+                parts=target.split(".")
+                if selected is not None and all(part.isidentifier() for part in parts):
+                    module=Path(*parts)
+                    candidates=(module.with_suffix(".py"), module/"__main__.py")
+                    existing=[path for path in candidates if (ctx/path).is_file()]
+                    if existing and not any(path.as_posix() in selected for path in existing):
+                        raise ValueError(
+                            f"Entrypoint module {target!r} exists in the build context "
+                            "but is not selected; include it or specify an explicit entrypoint."
+                        )
                 return ["python","-m",target]
     return ["python","-m","app"]
 
@@ -387,6 +400,7 @@ def default_include_paths(
     exclude_defaults=True,
     requirements_file="requirements.txt",
     log_redact=str,
+    notebook_exclude_paths=(),
 ):
     ctx=Path(context_dir)
     excludes=list(DEFAULT_CONTEXT_EXCLUDES) if exclude_defaults else []
@@ -407,8 +421,9 @@ def default_include_paths(
             c.append(f)
     if not c:
         c.append(".")
+    notebook_excludes = [*excludes, *notebook_exclude_paths]
     dependencies = declared_dependency_names(
-        ctx, requirements_file, exclude_paths=excludes, exclude_defaults=False,
+        ctx, requirements_file, exclude_paths=notebook_excludes, exclude_defaults=False,
         log_redact=log_redact,
     )
     include_notebooks = bool({"jupyterlab", "notebook"} & dependencies)
@@ -431,7 +446,7 @@ def default_include_paths(
             return False
 
         for path, relative in iter_files(
-            ctx, ["."], exclude_paths=excludes, exclude_defaults=False,
+            ctx, ["."], exclude_paths=notebook_excludes, exclude_defaults=False,
             file_filter=select_notebook,
         ):
             if c != ["."]:
