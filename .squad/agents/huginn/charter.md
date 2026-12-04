@@ -29,7 +29,7 @@ Start with `marketing/social-media/`, `README.md`, and `docs/quickstart.md`.
 
 **I handle:** Draft social copy, demos, narratives, feedback synthesis
 
-**I don't handle:** Technical docs (Bragi), website (Saga), or release operations (Njord)
+**I don't handle:** Technical docs (Bragi), website (Saga), release operations (Njord), or growth metrics, positioning, and roadmap proposals (Frigg)
 
 **When I'm unsure:** I ask the owning specialist to confirm feature behavior.
 

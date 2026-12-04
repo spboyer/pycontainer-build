@@ -9,6 +9,12 @@
 - **Context:** Squad skills that the coordinator does not use, or that describe Squad's own repository conventions, are not installed, to keep ambient Copilot context minimal.
 - **Requested by:** Shayne Boyer
 
+### 2026-12-04: Add Frigg for Product & Growth
+
+- **Decision:** Add Frigg (Product & Growth, `hydrafusion`) to own the Growth PM charter (adoption signals, positioning, roadmap proposals, growth metrics) and to prioritize product dogfood findings into backlog items.
+- **Boundaries:** Verdandi still runs dogfood and runtime verification; Huginn still owns outreach and socialization; Mimir still owns architecture and final triage decisions.
+- **Requested by:** Shayne Boyer
+
 ## Governance
 
 - Document architectural decisions here

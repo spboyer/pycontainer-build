@@ -23,6 +23,7 @@
 | Ullr | Plugins & Deployment Integrations | `.squad/agents/ullr/charter.md` | ✅ Active |
 | Njord | Release & Developer Infrastructure | `.squad/agents/njord/charter.md` | ✅ Active |
 | Huginn | Developer Relations & Socialization | `.squad/agents/huginn/charter.md` | ✅ Active |
+| Frigg | Product & Growth | `.squad/agents/frigg/charter.md` | ✅ Active |
 
 ## Built-in Support Agents
 
