@@ -1,11 +1,13 @@
 import copy, hashlib, json, os, re, shutil, tarfile, tempfile, logging
-from copy import deepcopy
 from dataclasses import dataclass, field
 from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Optional, List, Dict, Tuple
-from .config import BuildConfig, MULTI_PLATFORM_SCAN_ERROR, canonical_registry, validate_exposed_ports
+from .config import (
+    BuildConfig, MULTI_PLATFORM_SCAN_ERROR, canonical_registry, _is_generated_label,
+    validate_exposed_ports,
+)
 from .tags import GitTagError
 from .system_packages import report_system_packages
 from .blob_store import (
@@ -182,11 +184,11 @@ from .oci import (
     parse_platform,
 )
 from .project import (
-    CONDA_FILES, detect_conda_inputs, detect_entrypoint,
+    CONDA_FILES, MissingRequirementsFileError, detect_conda_inputs, detect_entrypoint,
     default_include_paths, find_dependencies,
 )
 from .fs_utils import conda_prefix, relative_context_path
-from .framework import apply_framework_defaults
+from .framework import _configured_command, _environment_port, apply_framework_defaults
 from .release_notes import release_notes_labels
 from .registry_client import (
     RegistryClient,
@@ -265,6 +267,52 @@ from .lockfiles import (
 DEFAULT_REQUIREMENTS_FILE = "requirements.txt"
 
 logger=logging.getLogger(__name__)
+
+def _configured_streamlit_port(arguments):
+    port = None
+    normalized = [str(arg).replace("\\", "/").removeprefix("./") for arg in arguments]
+    executable, command_arguments, _, _ = _configured_command(normalized)
+    if executable != "streamlit":
+        return None
+    for index, argument in enumerate(command_arguments):
+        if argument == "--":
+            break
+        if argument.startswith("--server.port="):
+            port = _environment_port(argument.partition("=")[2], "--server.port")
+        elif argument == "--server.port":
+            value = command_arguments[index + 1] if index + 1 < len(command_arguments) else None
+            port = _environment_port(value, "--server.port")
+    return port
+
+
+def write_app_files(tar, files, workdir: str, reproducible: bool, opener=None) -> List[Tuple[Path, Path]]:
+    """Write application files to ``tar`` exactly as the application layer stores them.
+
+    ``opener`` replaces ``open(path, "rb")`` so callers can observe the content as it is written.
+    Returns the written files in member order, for ``emitted_hardlinks``.
+    """
+    opener = opener or (lambda path, _info: open(path, "rb"))
+    written = []
+    for abs_path, rel in ordered_app_files(files, reproducible):
+        info = tar.gettarinfo(abs_path, arcname=app_layer_arcname(workdir, rel))
+        if info is None:
+            raise ValueError(f"Selected application file {rel.as_posix()!r} has an unsupported type.")
+        written.append((abs_path, rel))
+        if info.issym():
+            info.linkname = info.linkname.replace(os.sep, "/")
+        if reproducible:
+            info.mtime = 0
+            info.uid = 0
+            info.gid = 0
+            info.uname = "root"
+            info.gname = "root"
+        if info.isreg():
+            with opener(abs_path, info) as source:
+                tar.addfile(info, source)
+        else:
+            tar.addfile(info)
+    return written
+
 
 UNCOMPRESSED_LAYER_MEDIA_TYPE = "application/vnd.oci.image.layer.v1.tar"
 SQUASH_HISTORY_CREATOR = "pycontainer-build --squash"
@@ -470,10 +518,7 @@ class ImageBuilder:
             )
         )
         self.release_notes_labels=release_notes_labels(config)
-        self._framework_label_explicit="framework" in (config.labels or {})
         self.config=config
-        self._framework_before=None
-        self._framework_after=None
         self._refresh_context_selection()
         self.verbose=getattr(config, 'verbose', False)
         self.dry_run=getattr(config, 'dry_run', False)
@@ -491,26 +536,6 @@ class ImageBuilder:
 
     def _refresh_context_selection(self):
         config=self.config
-        fields=("entrypoint", "exposed_ports", "labels")
-        if self._framework_before is not None:
-            for name in ("entrypoint", "exposed_ports"):
-                if getattr(config, name) == self._framework_after[name]:
-                    setattr(config, name, deepcopy(self._framework_before[name]))
-            before=self._framework_before["labels"]
-            after=self._framework_after["labels"]
-            if config.labels is not None and before != after:
-                before_labels=before or {}
-                after_labels=after or {}
-                if (
-                    "framework" in after_labels
-                    and config.labels.get("framework") == after_labels["framework"]
-                ):
-                    if "framework" in before_labels:
-                        config.labels["framework"]=before_labels["framework"]
-                    else:
-                        config.labels.pop("framework", None)
-                    if not config.labels and before is None:
-                        config.labels=None
         context_dir=Path(config.context_dir)
         self.context_include_paths=(
             config.include_paths
@@ -519,6 +544,12 @@ class ImageBuilder:
                 context_dir,
                 exclude_paths=self.ordinary_context_excludes,
                 exclude_defaults=config.exclude_defaults,
+                requirements_file=config.requirements_file,
+                log_redact=config.redact,
+                notebook_exclude_paths=(
+                    *config._conditional_excludes,
+                    f"{_LOCKFILE_STAGING_PREFIX}*",
+                ),
             )
         )
         self.context_files=select_context_files(
@@ -527,20 +558,17 @@ class ImageBuilder:
             self.context_excludes,
             config._conditional_includes,
         )
-        self._framework_before={name: deepcopy(getattr(config, name)) for name in fields}
         apply_framework_defaults(
             config,
             context_dir,
+            self.context_include_paths,
+            self.context_excludes,
+            exclude_defaults=False,
             files=[path for path, _ in self.context_files],
         )
-        if (
-            "framework" in self.release_notes_labels
-            and not self._framework_label_explicit
-            and config.labels
-        ):
+        if "framework" in self.release_notes_labels and _is_generated_label(config):
             # The configured release-notes key takes precedence over the framework default.
             config.labels.pop("framework", None)
-        self._framework_after={name: deepcopy(getattr(config, name)) for name in fields}
 
     def _entrypoint(self):
         # Like Docker, a configured cmd without entrypoint runs under the base Entrypoint.
@@ -560,6 +588,81 @@ class ImageBuilder:
             # Recording must never replace the original build failure.
             logger.error("Build history could not be saved or confirmed: %s", config.redact(str(error)))
 
+    def _runtime_command_settings(self, entry, base_config):
+        """Return the entrypoint, exposed ports and environment the image config records."""
+        image_env = dict(self.config.env)
+        base_env = {
+            item.split("=", 1)[0]: item.split("=", 1)[1]
+            for item in (base_config or {}).get("config", {}).get("Env", [])
+            if "=" in item
+        }
+        detection = getattr(self.config, "_framework_detection", None)
+        if detection and detection.name == "Gradio":
+            for name, value in getattr(self.config, "_framework_default_env", {}).items():
+                if name not in image_env and name not in base_env:
+                    image_env[name] = value
+
+        exposed_ports = (
+            self.config.exposed_ports if self.config.has_exposed_ports() else None
+        )
+        generated_entrypoint = (
+            getattr(self.config, "_framework_entrypoint_generated", False)
+            and entry is getattr(self.config, "_framework_generated_entrypoint", None)
+            and not getattr(entry, "specified", False)
+            and tuple(entry) == getattr(self.config, "_framework_entrypoint_snapshot", ())
+        )
+        generated_ports = (
+            getattr(self.config, "_framework_ports_generated", False)
+            and exposed_ports is getattr(self.config, "_framework_generated_ports", None)
+            and not getattr(exposed_ports, "specified", False)
+            and tuple(exposed_ports) == getattr(self.config, "_framework_ports_snapshot", ())
+        )
+        if (
+            detection and detection.name == "Jupyter" and entry
+            and generated_entrypoint
+        ):
+            image_user = self.config.user or (base_config or {}).get("config", {}).get("User", "")
+            if image_user.partition(":")[0] in ("", "0", "root"):
+                entry = [*entry, "--allow-root"]
+        if detection and detection.name == "Streamlit":
+            command_port = (
+                _configured_streamlit_port([*(entry or []), *(self.config.cmd or [])])
+                if generated_ports and not generated_entrypoint else None
+            )
+            base_port = None
+            if (
+                "STREAMLIT_SERVER_PORT" not in self.config.env
+                and "STREAMLIT_SERVER_PORT" in base_env
+                and (
+                    generated_ports and command_port is None
+                    or generated_entrypoint and exposed_ports == []
+                )
+            ):
+                base_port = _environment_port(base_env["STREAMLIT_SERVER_PORT"], "STREAMLIT_SERVER_PORT")
+            if generated_entrypoint:
+                entry = list(entry)
+                if base_port is not None and (generated_ports or exposed_ports == []):
+                    entry[-1] = f"--server.port={base_port}"
+                if (
+                    "STREAMLIT_SERVER_ADDRESS" not in self.config.env
+                    and "STREAMLIT_SERVER_ADDRESS" in base_env
+                ):
+                    entry[-2] = f"--server.address={base_env['STREAMLIT_SERVER_ADDRESS']}"
+            if generated_ports:
+                if command_port is not None:
+                    exposed_ports = [command_port]
+                elif base_port is not None:
+                    exposed_ports = [base_port]
+        if (
+            detection and detection.name == "Gradio"
+            and not detection.port_from_source
+            and generated_ports
+            and "GRADIO_SERVER_PORT" not in self.config.env
+            and "GRADIO_SERVER_PORT" in base_env
+        ):
+            exposed_ports = [_environment_port(base_env["GRADIO_SERVER_PORT"], "GRADIO_SERVER_PORT")]
+        return entry, exposed_ports, image_env, base_env
+
     def _time_history_phase(self, name):
         timing = self._history_timer.get() if self._history_timer else None
         return timing.phase(name) if timing else nullcontext()
@@ -571,13 +674,13 @@ class ImageBuilder:
         self.config.validate_metadata()
         self.config.validate_healthcheck()
         self._dependency_source_cache = None
-        if self.config.scan and len(self.config.target_platforms()) > 1:
-            raise ValueError(MULTI_PLATFORM_SCAN_ERROR)
         timing = BuildTiming() if self._history else None
         token = self._history_timer.set(timing) if timing else None
         try:
             try:
                 self._conda_warning_emitted = False
+                if self.config.scan and len(self.config.target_platforms()) > 1:
+                    raise ValueError(MULTI_PLATFORM_SCAN_ERROR)
                 if conda_prefix(self.config.context_dir, ".") is not None:
                     raise ValueError(
                         "The build context is inside a host Conda environment; use a "
@@ -586,12 +689,12 @@ class ImageBuilder:
                         "with `python -m pip freeze > requirements.txt` and select that "
                         "file with --requirements and --include-deps."
                     )
+                self._refresh_context_selection()
                 if self.config.include_deps:
                     self._check_conda_dependencies()
                     if self.config.dependency_layer_strategy != "single":
                         self._grouped_dependency_source()
                 if self.dry_run:
-                    self._refresh_context_selection()
                     logger.info("DRY RUN: Would build image %s", self.config.redact(self.config.tag))
                     self._show_build_plan()
                     return self.config.tag
@@ -599,7 +702,6 @@ class ImageBuilder:
                     self._history.validate_location(
                         self.config.context_dir, self.config.output_dir
                     )
-                self._refresh_context_selection()
                 with output_directory_lock(self.config.output_dir):
                     security_fragments=render_security_fragments(
                         self.config.security, self.config.context_dir
@@ -934,6 +1036,7 @@ class ImageBuilder:
             )
         report_system_packages(self.config, base_layers, locked_names, redact=self.config.redact)
         
+        entry = self._image_entrypoint
         app_layers=[]
         if self.config.include_deps:
             with self._time_history_phase("dependencies"):
@@ -976,31 +1079,47 @@ class ImageBuilder:
         
         all_layers=base_layers+app_layers
 
-        image_env = dict(self.config.env)
-        if getattr(self, "_dependency_site_packages", False):
-            base_env = {
-                item.split("=", 1)[0]: item.split("=", 1)[1]
-                for item in base_config.get("config", {}).get("Env", [])
-                if "=" in item
-            }
+        entry, exposed_ports, image_env, base_env = self._runtime_command_settings(entry, base_config)
+        detection = getattr(self.config, "_framework_detection", None)
+
+        dependency_site = getattr(self, "_dependency_site_packages", False)
+        source_root = detection.source_root if detection and detection.name == "Celery" else None
+        if dependency_site or source_root:
             prefix = self.config.workdir.rstrip("/") + "/.python"
             site_path = f"{prefix}/site-packages"
             bin_path = f"{prefix}/bin"
             current_pythonpath = image_env.get(
                 "PYTHONPATH", base_env.get("PYTHONPATH", "")
             )
-            current_path = image_env.get(
-                "PATH",
-                base_env.get(
-                    "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-                ),
-            )
             image_env["PYTHONPATH"] = ":".join(
-                part for part in (site_path, current_pythonpath) if part
+                part for part in (
+                    site_path if dependency_site else None,
+                    f"{self.config.workdir.rstrip('/')}/{source_root}" if source_root else None,
+                    current_pythonpath,
+                ) if part
             )
-            image_env["PATH"] = f"{bin_path}:{current_path}"
+            if dependency_site:
+                current_path = image_env.get(
+                    "PATH",
+                    base_env.get(
+                        "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                    ),
+                )
+                image_env["PATH"] = f"{bin_path}:{current_path}"
+                if detection and detection.name == "Jupyter":
+                    for name, present, relative in (
+                        ("JUPYTER_PATH", self._staged_jupyter_data, "share/jupyter"),
+                        ("JUPYTER_CONFIG_PATH", self._staged_jupyter_config, "etc/jupyter"),
+                    ):
+                        if present:
+                            current = image_env.get(name, base_env.get(name, ""))
+                            image_env[name] = ":".join(
+                                part for part in (current, f"{site_path}/{relative}") if part
+                            )
+                    if self._staged_jupyter_lab and "JUPYTERLAB_DIR" not in base_env:
+                        image_env.setdefault("JUPYTERLAB_DIR", f"{site_path}/share/jupyter/lab")
 
-        cfg = build_config_json(arch,os_name,image_env,self.config.workdir,self._image_entrypoint,self.config.exposed_ports,
+        cfg = build_config_json(arch,os_name,image_env,self.config.workdir,entry,exposed_ports,
                                 labels=self.config.labels,user=self.config.user,cmd=self.config.cmd,base_config=base_config,
                                 layer_diff_ids=[layer.digest for layer in app_layers],
                                 stop_signal=self.config.stop_signal,volumes=self.config.volumes,
@@ -1099,7 +1218,7 @@ class ImageBuilder:
                 "strict_auth": True,
                 "trusted_auth_realm": policy.get("auth_realm"),
             }
-        log_options = {"log_redact": self.config.redact} if self.config.build_args else {}
+        log_options = {"log_redact": self.config.redact}
         client=RegistryClient(
             registry,
             repo,
@@ -1122,10 +1241,9 @@ class ImageBuilder:
 
     def _base_image_client(self, registry: str, repo: str):
         """Return a pull client that tries configured mirrors before upstream."""
-        log_options = {"log_redact": self.config.redact} if self.config.build_args else {}
+        log_options = {"log_redact": self.config.redact}
 
         def upstream_client():
-            log_options = {"log_redact": self.config.redact} if self.config.build_args else {}
             auth=get_registry_auth(
                 registry, include_generic_environment=False, **log_options
             )
@@ -1475,7 +1593,7 @@ class ImageBuilder:
         if getattr(self, "index_digest", None):
             self.pushed_refs=[]
 
-        log_options = {"log_redact": self.config.redact} if self.config.build_args else {}
+        log_options = {"log_redact": self.config.redact}
         auth=get_registry_auth(
             registry,
             bearer_token=auth_token,
@@ -1813,14 +1931,15 @@ class ImageBuilder:
         self._print(f"  Working Dir: {self.config.workdir}")
         entrypoint = self._entrypoint()
         if entrypoint is None:
-            entrypoint = '<inherited from base image>'
+            entrypoint = "<inherited from base>"
         else:
-            entrypoint = ' '.join(entrypoint) or '<none>'
+            entrypoint = " ".join(entrypoint) or "<cleared>"
         self._print(f"  Entrypoint: {entrypoint}")
         if self.config.cmd is not None:
-            self._print(f"  Cmd: {' '.join(self.config.cmd) or '<none>'}")
-        if self.config.exposed_ports:
-            self._print(f"  Exposed Ports: {', '.join(map(str, self.config.exposed_ports))}")
+            self._print(f"  Command: {' '.join(self.config.cmd) or '<cleared>'}")
+        if self.config.has_exposed_ports():
+            ports = ", ".join(map(str, self.config.exposed_ports)) or "<cleared>"
+            self._print(f"  Exposed Ports: {ports}")
         if self.config.env:
             self._print(f"  Environment: {', '.join(f'{k}={v}' for k,v in self.config.env.items())}")
         if self.config.labels:
@@ -2066,8 +2185,10 @@ class ImageBuilder:
             if requirements_relative.is_absolute() or ".." in requirements_relative.parts:
                 raise ValueError("Requirements path must be relative and stay inside the build context.")
             if not (ctx / requirements_relative).is_file():
-                raise FileNotFoundError(
-                    f"Requirements file not found: {requirements_relative.as_posix()}"
+                raise MissingRequirementsFileError(
+                    self.config.redact(
+                        f"Requirements file not found: {requirements_relative.as_posix()}"
+                    )
                 )
         if os_name is None or arch is None:
             os_name, arch = parse_platform(self.config.platform)
@@ -2163,6 +2284,7 @@ class ImageBuilder:
         with tempfile.TemporaryDirectory(prefix="pycontainer-deps-") as stage:
             stage_root = Path(stage)
             site_packages = stage_root / "site-packages"
+            log_options = {"log_redact": self.config.redact}
             if source_kind == "lock":
                 selection = self._lock_selection(
                     base_config, os_name, arch, variant=variant,
@@ -2198,6 +2320,7 @@ class ImageBuilder:
                         variant=variant,
                         base_image_tag_verified=base_image_tag_verified,
                         environment_snapshot=cache_key.environment if cache_key else None,
+                        **log_options,
                     )
                 verify_locked_installation(
                     selection,
@@ -2261,6 +2384,7 @@ class ImageBuilder:
                             base_image_tag_verified=base_image_tag_verified,
                             **snapshot_options,
                             **evidence_options,
+                            **log_options,
                         )
                     except PipConfigurationSnapshotError as miss:
                         if not cache_key:
@@ -2303,9 +2427,9 @@ class ImageBuilder:
                 reject_credentialed_direct_urls(site_packages)
 
             if self.config.strip_type_stubs:
-                removed = strip_type_stubs(site_packages)
+                removed = strip_type_stubs(site_packages, log_redact=self.config.redact)
                 if removed:
-                    print(f"Removed type stub distributions: {', '.join(removed)}")
+                    self._print(f"Removed type stub distributions: {', '.join(removed)}")
             create_console_entrypoints(site_packages, stage_root / "bin")
             self._staged_packages = staged_packages(
                 site_packages,
@@ -2322,6 +2446,11 @@ class ImageBuilder:
                 key=lambda path: path.relative_to(stage_root).as_posix(),
             )
             self._dependency_site_packages = bool(files)
+            self._staged_jupyter_data = (site_packages / "share" / "jupyter").is_dir()
+            self._staged_jupyter_config = (site_packages / "etc" / "jupyter").is_dir()
+            self._staged_jupyter_lab = (
+                site_packages / "share" / "jupyter" / "lab" / "static" / "index.html"
+            ).is_file()
             if not files:
                 return None
 
@@ -2699,26 +2828,10 @@ class ImageBuilder:
                 return self._publish_cached_layer(layers_dir, *cached, "app-cache")
 
         tmp=_create_temporary_file(layers_dir,"app-layer")
-        files_sorted=ordered_app_files(files, self.config.reproducible)
         try:
             with tarfile.open(tmp,'w') as tar:
-                for abs_path, rel in files_sorted:
-                    arc=app_layer_arcname(self.config.workdir, rel)
-                    tarinfo=tar.gettarinfo(abs_path, arcname=arc)
-                    if tarinfo.issym():
-                        tarinfo.linkname=tarinfo.linkname.replace(os.sep, "/")
-                    if self.config.reproducible:
-                        tarinfo.mtime=0
-                        tarinfo.uid=0
-                        tarinfo.gid=0
-                        tarinfo.uname="root"
-                        tarinfo.gname="root"
-                    if tarinfo.isfile():
-                        with open(abs_path, 'rb') as f:
-                            tar.addfile(tarinfo, f)
-                    else:
-                        tar.addfile(tarinfo)
-                hardlinks=emitted_hardlinks(files_sorted, tar.getmembers())
+                written=write_app_files(tar, files, self.config.workdir, self.config.reproducible)
+                hardlinks=emitted_hardlinks(written, tar.getmembers())
             digest, size = _hash_file(tmp)
             final=layers_dir/digest.split(":",1)[1]
             _publish_content_addressed(tmp, final, digest, size)
@@ -2731,7 +2844,7 @@ class ImageBuilder:
                     workdir=self.config.workdir,
                     reproducible=self.config.reproducible,
                     namespace=self.config.cache_identity(),
-                    record_source_files=not bool(self.config.build_args),
+                    record_source_files=not self.config._has_build_argument_values(),
                     hardlinks=hardlinks,
                 )
 

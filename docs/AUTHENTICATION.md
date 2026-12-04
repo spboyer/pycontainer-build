@@ -130,6 +130,10 @@ Token responses that are not valid UTF-8 JSON raise an authentication error.
 Upload replays restore the body's original stream offset before retrying;
 rewind failures propagate outside that handler too.
 
+Registry control requests retain their credentials on same-origin redirects,
+but not when the scheme, host, or effective port changes. Token-exchange and
+blob-download redirects are fetched without credentials, even on the same origin.
+
 #### Auth Methods
 - **Bearer Token**: `Authorization: Bearer <token>`
 - **Basic Auth**: `Authorization: Basic <base64(username:password)>`

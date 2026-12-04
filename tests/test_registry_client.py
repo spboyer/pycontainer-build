@@ -233,16 +233,52 @@ def test_pull_manifest_verifies_digest_and_size(monkeypatch):
     )
     assert manifest["schemaVersion"] == 2
     assert returned_digest == digest
+    assert requests[0][3] == len(body)
     assert "application/vnd.docker.distribution.manifest.list.v2+json" in (
         requests[0][2]["Accept"]
     )
-    assert requests[0][3] == len(body)
 
     with pytest.raises(BlobIntegrityError, match="size"):
         client.pull_manifest(digest, expected_size=len(body) + 1)
 
     with pytest.raises(BlobIntegrityError, match="hashes"):
         client.pull_manifest("sha256:" + "b" * 64, expected_digest="sha256:" + "b" * 64)
+
+
+@pytest.mark.parametrize("size", [None, 1, 32 * 1024 * 1024])
+def test_manifest_response_bound_uses_descriptor_and_ceiling(monkeypatch, size):
+    from pycontainer.registry_client import MAX_MANIFEST_BYTES
+
+    client = RegistryClient("registry.example", "team/app")
+    bounds = []
+
+    def fake_request(method, url, headers=None, max_response_bytes=None):
+        bounds.append(max_response_bytes)
+        return 404, b"", {}
+
+    monkeypatch.setattr(client, "_make_request", fake_request)
+    with pytest.raises(RegistryRequestError):
+        client.pull_manifest("latest", expected_size=size)
+    assert bounds == [MAX_MANIFEST_BYTES if size is None else min(size, MAX_MANIFEST_BYTES)]
+
+
+def test_bearer_retry_preserves_response_bound(monkeypatch):
+    client = RegistryClient("registry.example", "team/app")
+    response = _Response(b"large")
+
+    def open_request(request, timeout):
+        if request.get_header("Authorization"):
+            return response
+        raise _http_error(
+            request.full_url, 401,
+            {"Www-Authenticate": 'Bearer realm="https://auth.example/token"'},
+        )
+
+    monkeypatch.setattr(client, "_get_bearer_token", lambda _: "token")
+    monkeypatch.setattr(client._opener, "open", open_request)
+    with pytest.raises(RegistryRequestError, match="exceeds 2 bytes"):
+        client._make_request("GET", f"{client.base_url}/test", max_response_bytes=2)
+    assert response.read_sizes == [3]
 
 
 def test_pull_manifest_bounds_read_to_expected_size(monkeypatch):
@@ -1842,6 +1878,22 @@ def test_rate_limit_headers_are_logged_and_low_remaining_warns_once(
     assert any("remaining=9" in line and "limit=100" in line for line in debug)
     assert len(warnings) == 1
     assert "9 of 100" in warnings[0]
+
+
+def test_bounded_manifest_response_still_observes_rate_limits(monkeypatch, caplog):
+    client = RegistryClient("registry.example", "team/app")
+    response = _Response(
+        b"{}",
+        headers={"RateLimit-Limit": "100", "RateLimit-Remaining": "9"},
+    )
+    _patch_urlopen(monkeypatch, lambda request, count: response)
+
+    with caplog.at_level(logging.WARNING, logger="pycontainer.registry_client"):
+        manifest, _ = client.pull_manifest("latest", expected_size=2)
+
+    assert manifest == {}
+    assert response.read_sizes == [3]
+    assert "9 of 100" in caplog.text
 
 
 @pytest.mark.parametrize(

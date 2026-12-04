@@ -255,7 +255,7 @@ offline preparation, error behavior and the opt-in acceptance test.
 - ✅ **Distroless detection** — Auto-handles shell-less base images
 
 **Production Features** (Phase 4):
-- ✅ **Framework auto-detection** — FastAPI, Flask, Django automatically configured
+- ✅ **Framework auto-detection** — FastAPI, Flask, Django, Streamlit, Gradio, Jupyter, and Celery
 - ✅ **Configuration files** — Load settings from `pycontainer.toml`
 - ✅ **Configuration templates and wizard** — `pycontainer init` for FastAPI, Flask and generic apps
 - ✅ **SBOM generation** — Create SPDX 2.3 or CycloneDX 1.4 security manifests
@@ -269,6 +269,8 @@ offline preparation, error behavior and the opt-in acceptance test.
 - ✅ **Verbose logging** — Detailed build progress with `--verbose`
 - ✅ **Dry-run mode** — Preview builds with `--dry-run`
 - ✅ **Opt-in local history** — Inspect private build outcomes and phase timings
+- ✅ **Layer inspection** — `pycontainer inspect` reports local image layer sizes, contents, and diffs without a daemon
+- ✅ **Build preview** — `pycontainer preview` compares a planned build with a local or registry image before building
 - ✅ **Deployment artifacts** — Generate Kubernetes, Helm, and Compose
   configuration for an existing image without applying it
 
@@ -426,13 +428,19 @@ available in the [integration examples](examples/editor-task-runners/).
 By default, `pycontainer` auto-detects:
 
 - **Base image**: Python version from `requires-python` in `pyproject.toml` (e.g., `>=3.11` → `python:3.11-slim`)
-- **Entry point**: First `[project.scripts]` entry in `pyproject.toml`
-  (skipped when `cmd` is configured without `entrypoint`: the image then keeps
-  the base image's `Entrypoint` and runs `cmd`, as Docker does; an explicit
-  `entrypoint = []` / `cmd = []` clear the base image's value)
-- **Include paths**: `src/`, `app/`, or `<package>/` dirs + `pyproject.toml`, `requirements.txt`
+- **Entry point**: A detected framework, then a supported project script module or `python -m app`.
+  A configured `cmd` without an `entrypoint` keeps the base image's `Entrypoint`;
+  explicit `entrypoint = []` and `cmd = []` clear the corresponding base values.
+- **Include paths**: `src/`, `app/`, `package/`, root Python files, and project metadata; notebook files are included when Jupyter is declared
 - **Working directory**: `/app/`
 - **Architecture**: `amd64/linux`
+
+[Framework detection](docs/framework-detection.md) documents commands,
+precedence, ambiguous projects, explicit overrides, and Jupyter authentication.
+Detection priority is FastAPI, Flask, Django, Streamlit, Gradio, Jupyter, then
+Celery; Celery defaults to a worker with no exposed ports.
+Detection does not install dependencies or execute application code. For a root
+image user, the generated Jupyter command permits root; prefer a non-root user.
 
 ### Explicit Configuration
 
@@ -869,6 +877,55 @@ pycontainer build --tag app:v1 --base-image docker-archive:./python.tar:python:3
   in their image config,
   even if their name claims to be an official Python image. These settings are
   not required when dependency staging is disabled.
+
+### Inspecting images
+
+`pycontainer inspect` reads a local OCI layout or `docker save` archive without
+a registry, credentials, or a Docker daemon and reports what each layer adds,
+changes, and removes:
+
+```bash
+pycontainer inspect dist/image                         # pycontainer output
+pycontainer inspect oci:./base:3.11-slim --files       # every layer's entries
+pycontainer inspect oci:./base --platform linux/arm64 --layer 3
+pycontainer inspect docker-archive:./app.tar --diff 2 5 # compare filesystem states
+pycontainer inspect dist/image --json                   # machine-readable report
+```
+
+The report lists each layer's compressed and uncompressed size, member count and
+added/modified/deleted paths, the final filesystem totals, and observations:
+content shadowed by later deletions or replacements, duplicate files, Python
+bytecode, pip and APT caches, VCS metadata, and the largest files. Observation
+sizes are uncompressed tar-header sizes, not measured registry or disk savings.
+Inspection verifies every layer's DiffID and fails with an explicit error,
+never a partial report, on unsafe paths, entries beneath symlinks, malformed or
+mislabeled layers, or an ambiguous multi-platform index without `--platform`.
+It does not start the image; use the opt-in runtime check for that. See
+[Image inspection](docs/inspection.md).
+
+### Previewing a build
+
+`pycontainer preview` compares the image a build *would* produce with an
+existing image, without building, caching, or running anything. Name the
+baseline explicitly; local baselines are read offline, and a registry image
+requires the `docker://` prefix:
+
+```bash
+pycontainer preview --baseline dist/image                        # last local build
+pycontainer preview --baseline docker-archive:./app.tar:app:v1 --json
+pycontainer preview --baseline docker://ghcr.io/me/app:v1 --base-image python:3.12-slim
+```
+
+It accepts planning flags from `build`, including `--config`, `--build-arg`,
+`--base-image`, `--context`, `--include`, `--exclude`, `--include-deps`,
+`--squash`, and a single `--platform`; see `pycontainer preview --help`.
+The report compares the base, dependency and application components, files,
+and image settings. Anything the evidence cannot establish is `unknown`,
+never unchanged, and environment values are redacted. Squashed dependency
+layers, mirrored registry bases, and bases with required trust policies cannot
+be determined. File changes without exact provenance are marked `inferred`.
+Baseline and project reads are size-bounded; see [Build preview](docs/preview.md)
+for provenance, redaction and accuracy limits.
 
 ### Base image trust
 
@@ -1380,14 +1437,27 @@ SBOM formats, system-package declarations, `healthcheck` and other settings do n
 are not rescanned, defaults do not reference other arguments, and no host
 environment lookup, expression evaluation or shell execution occurs.
 Direct `BuildConfig` callers opt into interpolation by supplying `build_args`;
-without it, existing literal dollar expressions are preserved.
+without it, existing literal dollar expressions are preserved. Copying or
+serializing a config does not re-interpolate already expanded or
+framework-generated values, even if its arguments change. Unexpanded user
+fields and changed values, including edits made after construction, expand once
+on a copy with arguments; copies without arguments defer their expansion. List
+entries are matched by value and count, preserving earlier matching entries.
+An override identical to an existing value is indistinguishable from an
+unchanged copy and remains literal. Construct a fresh config from unexpanded
+values to re-interpolate it. The config remembers nonempty argument values when
+it resolves them, redacts output, or is copied or serialized. An in-place value
+inserted and removed before any of these observations cannot be recovered.
+Serialized configs, including `dataclasses.asdict` and JSON snapshots, retain
+observed values for diagnostic redaction even after arguments are cleared;
+treat these snapshots as sensitive.
 
 Arguments are **not secrets** and are not automatically runtime environment
 variables. Only explicit interpolation into persisted image fields (including
 labels, environment, command or workdir) stores a value in image metadata.
 Configuration/source files selected for the app layer are still copied normally;
 exclude files containing defaults if they should not be shipped.
-Diagnostic output redacts nonempty argument values. Cache metadata contains
+Diagnostic output redacts known nonempty argument values. Cache metadata contains
 hashed resolved configuration/target/backend identity, not argument values;
 argument builds omit source-path metadata. Unused argument changes do not
 invalidate the app-layer cache. The cache stores actual layer contents, not
@@ -1495,7 +1565,7 @@ explicit entrypoint if the intended module comes from elsewhere.
 
 ### ✅ **Phase 4: Polish & Production Readiness** (COMPLETE)
 
-- [x] Framework auto-detection (FastAPI, Flask, Django)
+- [x] Framework auto-detection (FastAPI, Flask, Django, Streamlit, Gradio, Jupyter, Celery)
 - [x] `pycontainer.toml` configuration schema
 - [x] SBOM (Software Bill of Materials) generation
 - [x] Reproducible builds (deterministic layer creation)
@@ -1547,7 +1617,7 @@ Works in GitHub Codespaces, Dev Box, locked-down environments — anywhere Pytho
 
 Known limitations and future enhancements:
 
-- **Framework detection** — Supports FastAPI, Flask, Django only (easy to extend)
+- **Framework detection** — Static heuristics cannot infer every dynamic factory or entrypoint; configure ambiguous projects explicitly
 - **SBOM scope** — Python distributions staged by pycontainer; does not scan host or base-image packages
 - **System packages** — Verification is advisory; installing apt/apk packages
   is not available. See [system packages](docs/system-packages.md).
@@ -1682,6 +1752,8 @@ This style is intentional for the experimental phase.
 
 - **[Local Development Guide](docs/local-development.md)** — Complete guide for using pycontainer-build locally
 - **[Build History](docs/build-history.md)** — Opt-in timing, privacy, retention, and deletion
+- **[Image inspection](docs/inspection.md)** — Daemon-free layer sizes, contents, diffs, and observations
+- **[Build preview](docs/preview.md)** — Compare a planned build with an existing image before building
 - **[Azure Developer CLI Integration](docs/azd-integration.md)** — Deploy to Azure with azd
 - **[GitHub Actions Guide](docs/github-actions.md)** — Automate builds in CI/CD
 - **[Layer Analysis and Squashing](docs/layer-squashing.md)** — Opt-in layer report and builder-layer squashing trade-offs
