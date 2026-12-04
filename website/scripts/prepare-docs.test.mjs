@@ -1,15 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { selectContent, resolveLink } from './prepare-docs.mjs';
-import { base } from '../site.config.mjs';
+import { base, pages } from '../site.config.mjs';
 
 test('published guides and README sections resolve to subpath-safe routes', () => {
   const documents = [
     { source: 'docs/validation.md', slug: 'docs/reference/validation', anchors: new Set(['rules']) },
+    { source: 'docs/preview.md', slug: 'docs/build/preview', anchors: new Set() },
     { source: 'README.md', slug: 'docs/build/configuration', section: 'Configuration', anchors: new Set(['configuration', 'explicit-configuration']) },
   ];
   assert.equal(resolveLink('validation.md#rules', 'docs/quickstart.md', documents),
     `${base}docs/reference/validation/#rules`);
+  assert.ok(pages.some((page) => page.source === 'docs/preview.md' && page.slug === 'docs/build/preview'));
+  assert.equal(resolveLink('preview.md', 'docs/inspection.md', documents),
+    `${base}docs/build/preview/`);
   assert.equal(resolveLink('../README.md#configuration', 'docs/quickstart.md', documents),
     `${base}docs/build/configuration/`);
   assert.equal(resolveLink('../../README.md#explicit-configuration', 'docs/ci/jenkins.md', documents),
