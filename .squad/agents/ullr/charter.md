@@ -17,7 +17,7 @@
 
 ## Current Codebase
 
-Start with `.squad/feature-map.md`, each plugin's README and tests, `src/pycontainer/deployment.py`, and `docs/deployment-artifacts.md`.
+Start with `docs/features.md`, each plugin's README and tests, `src/pycontainer/deployment.py`, and `docs/deployment-artifacts.md`.
 
 ## How I Work
 

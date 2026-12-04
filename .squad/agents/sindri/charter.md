@@ -17,7 +17,7 @@
 
 ## Current Codebase
 
-Start with `.squad/feature-map.md`, `src/pycontainer/dependencies.py`, `src/pycontainer/lockfiles.py`, `docs/images-and-dependencies.md`, and `tests/fixtures/lockfiles/`.
+Start with `docs/features.md`, `src/pycontainer/dependencies.py`, `src/pycontainer/lockfiles.py`, `docs/images-and-dependencies.md`, and `tests/fixtures/lockfiles/`.
 
 ## How I Work
 

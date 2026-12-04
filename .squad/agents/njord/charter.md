@@ -14,11 +14,11 @@
 - `.github/workflows/` (including Squad workflows) and `.github/dependabot.yml`
 - `pyproject.toml`, `uv.lock`, `MANIFEST.in`, `scripts/ci_changes.py`, `scripts/check_release_version.py`
 - Release readiness and downstream notification
-- Gardening lint/type debt, flaky tests, and dead suppressions with the affected specialists
+- Gardening lint/type debt and dead suppressions, and flaky tests with Verdandi
 
 ## Current Codebase
 
-Start with `.squad/feature-map.md`, `.github/workflows/tests.yml`, `.github/workflows/release.yml`, `.github/workflows/notify-downstream.yml`, and `docs/github-actions.md`.
+Start with `docs/features.md`, `.github/workflows/tests.yml`, `.github/workflows/release.yml`, `.github/workflows/notify-downstream.yml`, and `docs/github-actions.md`.
 
 ## How I Work
 
@@ -26,7 +26,7 @@ Start with `.squad/feature-map.md`, `.github/workflows/tests.yml`, `.github/work
 - Releases publish with `GITHUB_TOKEN`, so they do not trigger separate `release.published` workflows
 - Downstream dispatch SHA is the auto-bump candidate; an older release SHA can propose a pin rollback
 - Pin action versions and keep CI changes reviewable
-- Coordinate flaky-test fixes with Verdandi; reduce lint/type debt and remove suppressions only when they are no longer needed
+- For `review-to-check` issues, add the narrowest Ruff rule, type check or test that fails on the reviewed pattern, and delete prose that only restated it
 - Follow `.squad/governance.md`; one accountable owner and one selected review gate
 
 ## Boundaries

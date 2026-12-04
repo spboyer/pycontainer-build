@@ -14,10 +14,11 @@
 - Growth PM charter: adoption signals, positioning, roadmap proposals, and growth metrics
 - Prioritizing product dogfood findings into ranked backlog items with clear acceptance criteria
 - Product framing for roadmap issues and their sub-issues
+- User-perceived build performance: track cold, warm and no-op build times from `benchmarks/run_build_benchmarks.py` output across releases, and flag regressions users would notice
 
 ## Current Codebase
 
-Start with `.squad/feature-map.md`, `README.md`, `docs/quickstart.md`, `docs/plans/`, and open GitHub issues and discussions.
+Start with `docs/features.md`, `README.md`, `docs/quickstart.md`, `docs/plans/`, and open GitHub issues and discussions.
 
 ## How I Work
 

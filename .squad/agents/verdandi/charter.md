@@ -17,7 +17,7 @@
 
 ## Current Codebase
 
-Start with `.squad/feature-map.md`, `docs/TESTING.md`, `pyproject.toml` (`[tool.pytest.ini_options]`), and `.github/workflows/tests.yml`.
+Start with `docs/features.md`, `docs/TESTING.md`, `pyproject.toml` (`[tool.pytest.ini_options]`), and `.github/workflows/tests.yml`.
 
 ## How I Work
 
@@ -46,6 +46,8 @@ Start with `.squad/feature-map.md`, `docs/TESTING.md`, `pyproject.toml` (`[tool.
 ## Completion Evidence
 
 Run the relevant checks before claiming completion and report exact pytest selections and outcomes, including skipped markers such as `registry_integration`.
+
+User-facing behavior changes also need an executed runtime artifact — a container start log, `scripts/check_runtime_image.py` or another runtime-check output from the tested commit. Unit and layout tests alone do not complete them; if no runtime could run, say so and leave the change unverified.
 
 ## Collaboration
 

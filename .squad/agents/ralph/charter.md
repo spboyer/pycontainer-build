@@ -40,6 +40,15 @@ yourself. One-off failures and retries of the same run are evidence only; the
 shared worker's deterministic gate owns threshold, deduplication, cooldown, and
 pending-request recovery.
 
+## Weekly Gardening Report
+
+Once a week, run `python scripts/gardening_report.py --json` from the repository
+root and compare with last week's saved output using `--previous <file>`. Report
+the counts it prints — `noqa`, type suppressions, skip/xfail markers, `#`
+comment lines, Ruff per-file exceptions and the Pyright baseline size — with the
+trend. A rising count is a finding: route it to the owning member with the
+script output as evidence. Never edit counts by hand.
+
 ## Board Status Format
 
 ```
@@ -64,6 +73,9 @@ the window `(cutoff minus seven days, cutoff]`.
   Same-test results must be available for both attempts; a job retry alone does
   not establish a flaky test. This is a rerun-only sample, not a rate for the
   full suite.
+
+The gardening report's commit-subject revert count is a separate heuristic, not
+evidence that a specific PR was fully reverted.
 
 For each metric show the numerator, denominator, window, cutoff, coverage and
 evidence links. Exclude skipped, cancelled, pending, or incomparable attempts.

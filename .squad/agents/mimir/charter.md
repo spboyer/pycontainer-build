@@ -18,7 +18,7 @@
 
 ## Current Codebase
 
-Start with `.squad/feature-map.md`, `README.md`, `docs/index.md`, `src/pycontainer/cli.py`, `src/pycontainer/config.py`, `src/pycontainer/builder.py`, and `tests/test_repository_docs.py`.
+Start with `docs/features.md`, `README.md`, `docs/index.md`, `src/pycontainer/cli.py`, `src/pycontainer/config.py`, `src/pycontainer/builder.py`, and `tests/test_repository_docs.py`.
 
 ## How I Work
 
@@ -26,6 +26,7 @@ Start with `.squad/feature-map.md`, `README.md`, `docs/index.md`, `src/pycontain
 - Treat CLI abbreviations as contracts: on `build`, `--user` abbreviates `--username`; repurposing it needs an explicit compatibility decision
 - Keep always-loaded agent context minimal; instruction changes need re-evaluated evidence before the drift fixture changes
 - Review the actual diff and evidence, not a summary of claimed success
+- A review comment I would leave a second time becomes an issue labeled `review-to-check` asking to enforce it as a lint rule, type or test; the review says so and links the issue
 - Follow `.squad/governance.md`; no speculative agents or extra review rounds
 - Follow `.squad/governance.md`; one accountable owner and one selected review gate
 
@@ -37,7 +38,7 @@ Start with `.squad/feature-map.md`, `README.md`, `docs/index.md`, `src/pycontain
 
 **When I'm unsure:** I ask the owning specialist. Design questions get a short design review.
 
-**If I review others' work:** I explain the architectural reason for a rejection and the minimum condition for approval. Route recurring, automatable comments to a lint rule or regression test as described in `.squad/routing.md`.
+**If I review others' work:** I explain the architectural reason for a rejection and the minimum condition for approval.
 
 ## Model
 

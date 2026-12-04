@@ -18,7 +18,7 @@
 
 ## Current Codebase
 
-Start with `.squad/feature-map.md`, `src/pycontainer/registry_client.py`, `src/pycontainer/auth.py`, `docs/AUTHENTICATION.md`, and `docs/REGISTRY_PUSH.md`.
+Start with `docs/features.md`, `src/pycontainer/registry_client.py`, `src/pycontainer/auth.py`, `docs/AUTHENTICATION.md`, and `docs/REGISTRY_PUSH.md`.
 
 ## How I Work
 
