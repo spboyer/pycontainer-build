@@ -2,12 +2,61 @@
 
 ## Current executable checks
 
+### Static analysis and comment policy
+
+The required `Ruff and basic type baseline` job feeds `CI gate` for every
+core-selected change. It runs lint across tracked project Python, checks basic
+Pyright diagnostics in `src/pycontainer`, and checks Python comment tokens:
+
+```shell
+uv sync --python 3.11 --locked --group lint --group test
+uv run --locked --group lint ruff check .
+uv run --python 3.11 --locked --group lint --group test python scripts/check_type_baseline.py
+uv run --locked --group test python -m pytest tests/test_analysis_policy.py -q
+```
+
+Ruff enables E/F/B/BLE, E722, PGH004, RUF100, practical PT rules, ERA001, FIX
+and TID251 import boundaries. Long lines and pytest assertion/parametrization
+style are excluded; TODO/FIXME issue links use the comment-token test instead
+of FIX's unconditional ban. Docstrings and comments explaining real constraints
+stay. Commented-out code and blanket/unused suppressions fail. An inline
+suppression must name rule codes and use `-- reason; https://github.com/OWNER/REPO/issues/N`.
+This applies to `noqa`, `type: ignore[...]` and `pyright: ignore[...]`.
+Type suppressions are permitted only inside the Pyright-checked core; outside
+that scope CI cannot prove they are necessary, so the token check rejects them.
+
+The explicitly listed core integrations may import subprocess/socket/HTTP
+APIs; tests and verification scripts may spawn tools and loopback servers.
+This import boundary complements, rather than replaces, the offline runtime
+audit in `test_core_boundaries.py`. No new runtime dependency is introduced.
+
+Existing lint debt is recorded as file/rule exceptions with issue references
+in `pyproject.toml`; avoid expanding these exceptions. The Pyright baseline
+records file/rule/message/source fingerprints with multiplicity, not line
+numbers: moved statements survive, changed/new errors fail, and resolved
+entries fail as stale. It cannot baseline unused type suppressions.
+Use the locked lint **and test** groups (pip types affect the report).
+Run the type-baseline command on Python 3.11, matching its CI job; the checker
+passes that interpreter explicitly to Pyright so optional standard-library
+imports do not vary with the developer's default Python version.
+After resolving errors, explicitly regenerate and review the deletion-only diff:
+
+```shell
+uv run --python 3.11 --locked --group lint --group test python scripts/check_type_baseline.py --write-baseline
+```
+
+Adding debt needs issue-backed review; never refresh a baseline just to turn CI
+green. Static checks do not prove container startup or user-facing runtime
+behavior. See issues #274-#278 for the initial gardening work.
+
+### Documentation and runtime contracts
+
 The instruction-source check in `tests/test_repository_docs.py` compares the
 tracked instruction set and normalized text hashes with
 `tests/fixtures/agent-context.json`, the selected zero-skills ablation result.
 Changing or adding instructions requires updating that evidence explicitly;
 the checksum detects drift, not instruction quality or experimental validity.
-The always-running CI selection job executes both documentation checks with
+The always-running CI selection job executes the documentation checks with
 `python tests/test_repository_docs.py`, including on documentation-only PRs.
 
 The current pytest suite is under `tests/`. Real-registry tests carry the

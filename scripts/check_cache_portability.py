@@ -19,9 +19,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from pycontainer.builder import ImageBuilder  # noqa: E402
-from pycontainer.config import BuildConfig  # noqa: E402
-from pycontainer.fs_utils import iter_files  # noqa: E402
+from pycontainer.builder import ImageBuilder
+from pycontainer.config import BuildConfig
+from pycontainer.fs_utils import iter_files
 
 _SYNTHETIC_BASE_CONFIG = {
     "architecture": "amd64",

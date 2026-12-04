@@ -28,7 +28,7 @@ from pycontainer.lockfiles import (
 )
 
 from test_dependency_staging import BASE_CONFIG, _builder
-from test_lockfiles import _ambient_pip, _layer_names, _named_wheel, indexes  # noqa: F401
+from test_lockfiles import _ambient_pip, _layer_names, _named_wheel, indexes
 
 trustme = pytest.importorskip("trustme")
 

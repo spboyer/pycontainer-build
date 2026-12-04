@@ -58,6 +58,17 @@ def test_agent_instruction_text_matches_evaluated_sources():
     )
 
 
+def test_squad_policy_text_matches_reviewed_sources():
+    evidence = json.loads((ROOT / "tests" / "fixtures" / "agent-context.json").read_text(encoding="utf-8"))
+    for name, expected in evidence["squad_policy_sources"].items():
+        assert name.startswith(".squad/") and name.endswith(".md"), name
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert hashlib.sha256(text.encode("utf-8")).hexdigest() == expected, (
+            f"Re-review changed Squad policy before updating its pin: {name}"
+        )
+
+
 if __name__ == "__main__":
     test_markdown_documents_are_not_byte_identical_copies()
     test_agent_instruction_text_matches_evaluated_sources()
+    test_squad_policy_text_matches_reviewed_sources()

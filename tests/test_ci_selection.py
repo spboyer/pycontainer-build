@@ -93,7 +93,7 @@ def test_every_core_job_uses_selection_and_summary():
     assert {"keyless-signing-preflight", "keyless-signing"} <= gate_dependencies
     assert "KEYLESS_SELECTED: ${{ github.event_name == 'workflow_dispatch' && inputs['keyless-signing'] || 'off' }}" in gate
     for name in (
-        "tests", "package-smoke", "poetry-plugin", "hatch-plugin",
+        "ruff", "tests", "package-smoke", "poetry-plugin", "hatch-plugin",
         "vscode-extension", "reusable-workflow-smoke", "runtime-check",
         "cache-portability-populate", "cache-portability-verify",
     ):
@@ -112,7 +112,7 @@ def check_gate(monkeypatch, *, core="true", fork=False, results=None,
     needs = {
         "changes": {"result": selection_result, "outputs": {"core": core}},
         **{name: {"result": "success" if core == "true" else "skipped"} for name in (
-            "tests", "package-smoke", "poetry-plugin", "hatch-plugin", "vscode-extension",
+            "ruff", "tests", "package-smoke", "poetry-plugin", "hatch-plugin", "vscode-extension",
         )},
         **{name: {"result": "success" if core == "true" and not fork else "skipped"}
            for name in ("runtime-check", "reusable-workflow-smoke")},
@@ -147,6 +147,8 @@ def test_summary_accepts_only_expected_successes_and_skips(monkeypatch, kwargs):
     {"results": {"runtime-check": "skipped"}},
     {"results": {"tests": "cancelled"}},
     {"results": {"poetry-plugin": "failure"}},
+    {"results": {"ruff": "failure"}},
+    {"results": {"ruff": "skipped"}},
     {"core": "false", "results": {"tests": "success"}},
     {"registry": True, "results": {"registry-integration": "skipped"}},
     {"benchmark": True, "results": {"performance-baseline": "failure"}},
