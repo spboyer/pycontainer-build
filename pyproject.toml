@@ -128,6 +128,8 @@ ignore = ["E501", "PT006", "PT009", "PT012", "PT018", "FIX001", "FIX002"]
 "tests/test_provenance.py" = ["E731"]
 "tests/test_python_matrix.py" = ["PT011"]
 "tests/test_registry_client.py" = ["F401", "PT011", "PT016"]
+# Main's remote-cache test harness/fixture debt: https://github.com/spboyer/pycontainer-build/issues/278.
+"tests/test_remote_cache.py" = ["B018", "BLE001", "F401", "F811"]
 "tests/test_runtime_check_script.py" = ["PT011"]
 "tests/test_runtime_config.py" = ["F401", "PT011"]
 "tests/test_runtime_verification.py" = ["F541"]
