@@ -23,6 +23,10 @@
     ".github/skills/squad-version-check/SKILL.md": "f75495722a6bfc3a5008b03c1c18228f01966e48fc24ee07f3f2521f2bdf52fd",
     ".github/skills/squad/SKILL.md": "5e4c08f0c9b297b194baf5ad73cafae644fead47a929ef4286cd0c3c58b5c142"
   },
+  "squad_policy_review": "2026-12-04: Approved P1/P2 executable-rule rollout; governance retains constraint comments/docstrings, requires coded issue-backed reasons and delegates enforcement to Ruff/types/tests. AGENTS.md and ablation evidence unchanged.",
+  "squad_policy_sources": {
+    ".squad/governance.md": "cecbb26ac93e2efe816595f46ef98b4ad61651c5a5a819f84b2357dcc915aa6f"
+  },
   "evidence": {
     "confirmation_registered_at": "2026-12-04T03:35:03.779354+00:00",
     "baseline_commit": "ed204cd0c0ff7ea38865d1da602f0822df5aee4a",

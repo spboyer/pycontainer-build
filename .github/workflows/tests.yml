@@ -56,6 +56,25 @@ jobs:
         id: select
         run: python3 scripts/ci_changes.py
 
+  ruff:
+    name: Ruff and basic type baseline
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.6"
+      - run: uv sync --locked --group lint --group test
+      - run: uv run --locked --group lint ruff check .
+      - run: uv run --locked --group lint --group test python scripts/check_type_baseline.py
+      - run: uv run --locked --group test python -m pytest tests/test_analysis_policy.py -q
+
   tests:
     name: Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
     needs: changes
@@ -484,7 +503,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [changes, tests, package-smoke, poetry-plugin, hatch-plugin, vscode-extension, reusable-workflow-smoke, runtime-check, registry-integration, performance-baseline, keyless-signing-preflight, keyless-signing]
+    needs: [changes, ruff, tests, package-smoke, poetry-plugin, hatch-plugin, vscode-extension, reusable-workflow-smoke, runtime-check, registry-integration, performance-baseline, keyless-signing-preflight, keyless-signing]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

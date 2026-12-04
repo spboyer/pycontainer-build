@@ -19,6 +19,13 @@ How the pycontainer-build Squad keeps work focused and reviewable.
 - Report exact commands and outcomes. Hermetic layout tests are not verified runtime behavior.
 - State unexercised paths and remaining uncertainty instead of implying coverage.
 
+## Executable Rules
+
+- Express enforceable rules as lint, types or tests, not repeated prose.
+- Keep docstrings and comments explaining why a real constraint exists; do not narrate code or disguise a workaround. Commented-out code fails Ruff ERA001.
+- Every inline `noqa`, `type: ignore` or `pyright: ignore` needs specific rule codes, `--` followed by a written reason, and a linked GitHub issue. Blanket and unused suppressions fail CI.
+- TODO/FIXME comments need an issue URL. Existing per-file lint exceptions and the basic type baseline are reviewed debt, not permission to add violations; reduce them when their issues are fixed.
+
 ## Agent Context
 
 - `AGENTS.md` is minimized by measured ablation; do not expand it or add always-loaded instruction files without new evidence.

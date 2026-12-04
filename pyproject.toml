@@ -38,6 +38,10 @@ hatch-plugin = [
   "hatch>=1.6.0,<2.0.0",
   "hatchling>=1.18.0,<2.0.0",
 ]
+lint = [
+    "pyright>=1.1.400,<2",
+    "ruff>=0.15,<0.16",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -46,6 +50,10 @@ markers = [
   "registry_integration: requires real registry access and may publish test artifacts",
   "scanner_integration: opt-in real Grype and controlled vulnerability database",
 ]
+
+[[tool.uv.index]]
+url = "https://packagefeedproxy.microsoft.io/pypi/simple/"
+default = true
 
 [project.scripts]
 pycontainer = "pycontainer.cli:main"
@@ -57,3 +65,110 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+extend-exclude = [".squad", ".github", "website"]
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "BLE", "PGH004", "RUF100", "PT", "ERA001", "FIX", "TID"]
+# Formatting and pytest assertion/parametrization style are not behavior checks.
+ignore = ["E501", "PT006", "PT009", "PT012", "PT018", "FIX001", "FIX002"]
+# TODO/FIXME issue links are checked by tests/test_analysis_policy.py.
+
+[tool.ruff.lint.per-file-ignores]
+# Existing lint debt; ratchet down in https://github.com/spboyer/pycontainer-build/issues/278.
+# These are file/rule exceptions, not permission to add inline blanket suppressions.
+"benchmarks/run_build_benchmarks.py" = ["B905", "E402", "TID251"]
+"plugins/hatch-pycontainer/src/hatch_pycontainer/hooks.py" = ["B904", "BLE001"]
+"plugins/poetry-pycontainer/src/poetry_pycontainer/plugin.py" = ["BLE001"]
+"src/pycontainer/__init__.py" = ["F401"]
+"src/pycontainer/_pip_target.py" = ["BLE001"]
+"src/pycontainer/_venv_closure.py" = ["B904", "BLE001"]
+# Credential parsing debt: https://github.com/spboyer/pycontainer-build/issues/274.
+"src/pycontainer/auth.py" = ["E401", "E701", "E722", "TID251"]
+"src/pycontainer/blob_store.py" = ["B904"]
+"src/pycontainer/builder.py" = ["B905", "BLE001", "E401", "E402", "E701", "F541", "F811"]
+"src/pycontainer/cache.py" = ["B905"]
+"src/pycontainer/cli.py" = ["B904", "E401", "E701"]
+"src/pycontainer/config.py" = ["F401"]
+"src/pycontainer/credentials.py" = ["B905"]
+"src/pycontainer/dependency_groups.py" = ["B905"]
+"src/pycontainer/effective_config.py" = ["E731"]
+"src/pycontainer/framework.py" = ["B904", "F402"]
+"src/pycontainer/fs_utils.py" = ["E702"]
+"src/pycontainer/layer_inspect.py" = ["F401"]
+"src/pycontainer/local_image.py" = ["B905"]
+"src/pycontainer/lockfiles.py" = ["B018"]
+"src/pycontainer/oci.py" = ["E701", "E741"]
+"src/pycontainer/project.py" = ["B007", "E401", "E701", "E702"]
+"src/pycontainer/registry_client.py" = ["B018", "TID251"]
+"src/pycontainer/sbom.py" = ["B904"]
+"src/pycontainer/squash.py" = ["B007"]
+"tests/test_auth.py" = ["E401", "E402"]
+"tests/test_base_image.py" = ["B905", "E712", "F401"]
+"tests/test_base_trust.py" = ["PT011"]
+"tests/test_build_args.py" = ["PT011"]
+"tests/test_build_push.py" = ["E401", "F401", "F541"]
+"tests/test_cache.py" = ["E702", "F401"]
+# Shared fixture debt: https://github.com/spboyer/pycontainer-build/issues/275.
+"tests/test_dependency_cache.py" = ["F811"]
+"tests/test_dependency_groups.py" = ["F811"]
+"tests/test_pdm_static_urls.py" = ["F401", "F811"]
+"tests/test_dependency_staging.py" = ["PT011"]
+"tests/test_dockerfile_import.py" = ["PT011"]
+"tests/test_framework_detection.py" = ["PT011"]
+"tests/test_healthcheck.py" = ["E731"]
+"tests/test_init_config.py" = ["PT011"]
+"tests/test_local_base_image.py" = ["B905", "E741", "F401", "F811", "PT011"]
+"tests/test_lockfiles.py" = ["E731", "F541"]
+"tests/test_metadata.py" = ["PT011"]
+"tests/test_multi_platform.py" = ["B007", "B905", "PT011"]
+"tests/test_oci_layout.py" = ["E401", "F401"]
+"tests/test_phase4.py" = ["E712"]
+"tests/test_platform.py" = ["F401"]
+"tests/test_private_index.py" = ["PT011"]
+"tests/test_process_identity.py" = ["F401", "PT011"]
+"tests/test_provenance.py" = ["E731"]
+"tests/test_python_matrix.py" = ["PT011"]
+"tests/test_registry_client.py" = ["F401", "PT011", "PT016"]
+"tests/test_runtime_check_script.py" = ["PT011"]
+"tests/test_runtime_config.py" = ["F401", "PT011"]
+"tests/test_runtime_verification.py" = ["F541"]
+"tests/test_sbom.py" = ["F541"]
+"tests/test_scanning.py" = ["F401", "PT011"]
+"tests/test_security_fragments.py" = ["PT011"]
+"tests/test_signing.py" = ["PT011"]
+"tests/test_skopeo_tag_refs.py" = ["B905"]
+"tests/test_trust_notation.py" = ["E731"]
+"tests/test_trust_real.py" = ["B017", "PT011"]
+"tests/test_type_stub_stripping.py" = ["PT011"]
+"tests/test_validate_image.py" = ["B905"]
+"tests/test_windows_targets.py" = ["PT011"]
+# Test harnesses and verification/CI scripts intentionally spawn tools or loopback servers.
+"tests/**" = ["TID251"]
+"scripts/**" = ["TID251"]
+"plugins/*/tests/**" = ["TID251"]
+"examples/ci/pycontainer_ci.py" = ["TID251"]
+# Reviewed runtime integrations: pip/git tools, trust/signing/scanners and HTTP transport.
+"src/pycontainer/base_trust.py" = ["TID251"]
+"src/pycontainer/dependencies.py" = ["B904", "TID251"]
+"src/pycontainer/dependency_cache.py" = ["TID251"]
+"src/pycontainer/dependency_history.py" = ["TID251"]
+"src/pycontainer/locked_artifacts.py" = ["TID251"]
+"src/pycontainer/provenance.py" = ["F401", "TID251"]
+"src/pycontainer/scanning.py" = ["B905", "TID251"]
+"src/pycontainer/signing.py" = ["TID251"]
+"src/pycontainer/tags.py" = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"subprocess".msg = "External processes belong only in the reviewed integration modules."
+"socket".msg = "Network access belongs only in the reviewed transport modules."
+"urllib.request".msg = "HTTP access belongs only in the reviewed transport modules."
+
+[tool.pyright]
+include = ["src/pycontainer"]
+pythonVersion = "3.11"
+pythonPlatform = "All"
+typeCheckingMode = "basic"
+reportUnnecessaryTypeIgnoreComment = "error"

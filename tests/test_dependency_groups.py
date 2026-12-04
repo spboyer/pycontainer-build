@@ -27,7 +27,7 @@ from pycontainer.config import BuildConfig
 from pycontainer.dependency_groups import plan_groups
 from pycontainer.lockfiles import LockedPackage, LockfileError, LockSelection
 from test_dependency_staging import BASE_CONFIG
-from test_lockfiles import indexes  # noqa: F401 - pytest fixture
+from test_lockfiles import indexes  # noqa: F401 -- pytest fixture discovery; https://github.com/spboyer/pycontainer-build/issues/275
 
 
 @pytest.fixture(autouse=True)
