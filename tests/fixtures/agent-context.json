@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "normalization": "UTF-8 text with universal newlines",
+  "sources": {
+    "AGENTS.md": "6b2fb026ea22e73e6fcb366cfdf735cbe07612bf5dfab89b27f428aa037ea50d"
+  },
+  "evidence": {
+    "confirmation_registered_at": "2026-12-04T03:35:03.779354+00:00",
+    "baseline_commit": "ed204cd0c0ff7ea38865d1da602f0822df5aee4a",
+    "task": "Extend optional healthcheck timing metadata through config, OCI serialization, tests and documentation",
+    "agent_model": "mai-code-2-flash",
+    "judge_model": "mai-code-2",
+    "recorded_cli_runtime": "1.0.115-5",
+    "launcher_version": "1.0.119-3",
+    "replicates_per_condition": 3,
+    "valid_confirmation_runs": 9,
+    "enabled_skills": 0,
+    "scores": {
+      "A": [10, 10, 10],
+      "B": [10, 10, 10],
+      "C": [10, 10, 10]
+    },
+    "failed_probe_groups": {"A": 0, "B": 0, "C": 0},
+    "selected_condition": "C",
+    "prune_rule": "Keep a larger set only with a median advantage of at least two points and no more failed objective probe groups",
+    "confirmation_registration_sha256": "a78463fe23ce6ac44502b84b72ab9d83f3cbf7f7e67fb54391dc061d4bf0c778",
+    "original_registration_sha256": "fb4bac11bbdc51bbf39ce0a438c736f0a0c9887abcf16f509df68a0ca3b687a2",
+    "raw_scorecard_sha256": "6668d26704856445123e718e309b024dd029689cd01038908c41f7d3dce4ad79",
+    "limits": "One bounded task and one model pair; no significance, general-safety, zero-root or container-runtime claim. Nine earlier contaminated runs are excluded."
+  }
+}
