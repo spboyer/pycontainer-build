@@ -1451,10 +1451,11 @@ Configuration/source files selected for the app layer are still copied normally;
 exclude files containing defaults if they should not be shipped.
 Diagnostic output redacts nonempty resolved argument values even if a direct
 caller later changes `build_args`. Cache metadata contains hashed resolved
-configuration/target/backend identity, not argument values. With supplied or
-retained arguments, newly stored and successfully reused application and
-dependency entries omit source-path metadata. Other existing entries are not
-scrubbed, and builds without arguments may record paths in a shared cache.
+configuration/target/backend identity, not argument values. When at least one
+argument is supplied or a nonempty value is retained, newly stored and
+successfully reused application and dependency entries omit source-path metadata.
+Other existing entries are not scrubbed, and builds without arguments may
+record paths in a shared cache.
 Inspect or replace a restored cache before sharing if those paths are sensitive.
 Unused argument changes do not invalidate the app-layer cache. The cache stores
 actual layer contents, not encrypted data.
