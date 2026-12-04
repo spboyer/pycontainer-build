@@ -38,10 +38,10 @@ registry mirrors, preview does not resolve it and reports the base as
 When a required base-image trust policy is configured, preview does not
 resolve the planned base or verify the policy and reports the base as
 `unknown`; a subsequent build performs the required verification.
-Credentials are sent only to the registry origin: a redirect keeps them only
-when it stays on the same scheme, host and port, and they are dropped on any
-cross-origin or port-changing redirect. HTTPS-to-HTTP redirects are rejected.
-Blob-storage redirects are always followed without credentials. Manifests are
+Registry control-request redirects keep credentials only when they stay on the
+same scheme, host and port; cross-origin and port-changing redirects drop them.
+HTTPS-to-HTTP redirects are rejected. Token-exchange and blob-storage redirects
+are always followed without credentials. Manifests are
 capped at 16 MiB (or their descriptor size, if smaller) and blobs are verified
 against their descriptor digest and size.
 

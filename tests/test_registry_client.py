@@ -2471,6 +2471,23 @@ def test_same_origin_then_cross_origin_redirect_never_forwards_credentials():
     assert other.seen == [("/target", None)]
 
 
+def test_token_exchange_redirect_does_not_forward_credentials(monkeypatch):
+    from pycontainer.registry_client import SafeRedirect
+
+    client = RegistryClient("registry.example", "team/app", username="user", password="synthetic-secret")
+
+    def open_request(request, timeout):
+        assert request.get_header("Authorization").startswith("Basic ")
+        redirected = SafeRedirect().redirect_request(
+            request, None, 302, "Found", {}, "https://auth.example/redirected-token"
+        )
+        assert redirected.get_header("Authorization") is None
+        return _Response(b'{"token":"acquired-token"}')
+
+    monkeypatch.setattr(client._opener, "open", open_request)
+    assert client._get_bearer_token({"realm": "https://auth.example/token"}) == "acquired-token"
+
+
 def test_redirect_handler_strips_credentials_on_port_change():
     from pycontainer.registry_client import SafeRedirect
 
