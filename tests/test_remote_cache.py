@@ -735,16 +735,26 @@ def test_locked_build_remote_cache_excludes_concurrent_staging(
 
 @pytest.mark.parametrize("strategy", ["single", "explicit"])
 @pytest.mark.parametrize(
-    "argument_state", [
-        "none", "present", "cleared", "empty", "restored", "restored-local",
-        "restored-copy", "restored-json", "restored-local-copy", "restored-local-json",
+    ("argument_state", "strip_stubs"), [
+        ("none", False),
+        ("present", False),
+        ("cleared", False),
+        ("empty", False),
+        ("restored", False),
+        ("restored-local", False),
+        ("restored-copy", False),
+        ("restored-json", False),
+        ("restored-local-copy", False),
+        ("restored-local-json", False),
+        ("restored-copy", True),
+        ("restored-local-json", True),
     ]
 )
 def test_remote_app_cache_with_restored_dependency_cache(
-    tmp_path, registry, monkeypatch, indexes, strategy, argument_state
+    tmp_path, registry, monkeypatch, indexes, strategy, argument_state, strip_stubs
 ):
     from pycontainer import dependency_cache
-    from test_dependency_groups import _fixture
+    from test_dependency_groups import _fixture, _stub_fixture
     from test_dependency_staging import BASE_CONFIG as LOCKED_BASE_CONFIG
 
     for name in tuple(os.environ):
@@ -760,11 +770,15 @@ def test_remote_app_cache_with_restored_dependency_cache(
         ImageBuilder, "_pull_base_image",
         lambda self, layers_dir, os_name, arch: ([], LOCKED_BASE_CONFIG),
     )
-    _, _, index = _fixture(tmp_path, indexes)
+    if strip_stubs:
+        _, index = _stub_fixture(tmp_path, indexes, stub_only=True)
+    else:
+        _, _, index = _fixture(tmp_path, indexes)
     options = {
         "include_deps": True,
         "include_paths": ["app.py"],
         "dependency_layer_strategy": strategy,
+        "strip_type_stubs": strip_stubs,
     }
     if argument_state != "none":
         options["build_args"] = (
@@ -835,6 +849,10 @@ def test_remote_app_cache_with_restored_dependency_cache(
         assert any(method == "GET" and "/manifests/" in path for _, method, path, _ in registry.requests)
     assert [layer.digest for layer in reader.layers] == [layer.digest for layer in writer.layers]
     assert reader._app_layer.digest == writer._app_layer.digest
+    if strip_stubs:
+        for layer in reader.layers[:-1]:
+            with tarfile.open(layer.tar_path) as archive:
+                assert not any(name.endswith(".pyi") for name in archive.getnames())
     if argument_state != "none":
         metadata = reader.cache.index_file.read_text(encoding="utf-8")
         assert "uv.lock" not in metadata

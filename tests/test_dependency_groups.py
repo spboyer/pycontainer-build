@@ -1,15 +1,19 @@
 import base64
 import contextlib
 import csv
+import errno
 import hashlib
 import io
 import json
+import logging
 import multiprocessing
 import os
 import subprocess
 import sys
 import tarfile
+import traceback
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -730,7 +734,7 @@ def test_group_cache_ineligible_sources_are_explicit_misses(
     assert len(calls) == 2
 
 
-def test_grouping_strips_stubs_and_caches_the_result(tmp_path, monkeypatch, indexes):
+def _stub_fixture(tmp_path, indexes, *, stub_only):
     context, wheels, index = _fixture(tmp_path, indexes)
     for name in ("stable-dep", "frequent-dep"):
         files = {"stable_dep/__init__.pyi": b"value: int\n"} if name == "stable-dep" else {}
@@ -740,7 +744,7 @@ def test_grouping_strips_stubs_and_caches_the_result(tmp_path, monkeypatch, inde
         )
         index.add(wheels[name])
     wheels["shared-dep"] = _wheel(
-        context / "wheelhouse", "types-test", "1.0", stub_only=True,
+        context / "wheelhouse", "types-test", "1.0", stub_only=stub_only,
         files={"types_test/__init__.pyi": b"value: int\n"},
     )
     index.add(wheels["shared-dep"])
@@ -750,6 +754,11 @@ def test_grouping_strips_stubs_and_caches_the_result(tmp_path, monkeypatch, inde
         lock.read_text(encoding="utf-8").replace("shared-dep", "types-test"),
         encoding="utf-8",
     )
+    return context, index
+
+
+def test_grouping_strips_stubs_and_caches_the_result(tmp_path, monkeypatch, indexes):
+    context, _ = _stub_fixture(tmp_path, indexes, stub_only=True)
     options = dict(dependency_layer_strategy="explicit", stable_dependencies=["types-test"])
     original = builder_module.install_locked_requirements
     installs = []
@@ -781,6 +790,55 @@ def test_grouping_strips_stubs_and_caches_the_result(tmp_path, monkeypatch, inde
     assert [layer.digest for layer in unstripped_warm.layers] == [
         layer.digest for layer in unstripped.layers
     ]
+
+
+@pytest.mark.parametrize("retained", [False, True, "copy"])
+def test_grouping_redacts_kept_stub_warning(tmp_path, monkeypatch, indexes, caplog, retained):
+    context, _ = _stub_fixture(tmp_path, indexes, stub_only=False)
+    builder = _builder(
+        tmp_path, monkeypatch, context, "grouped-warning",
+        dependency_layer_strategy="explicit", strip_type_stubs=True,
+        build_args={"STUB": "types_test"},
+    )
+    if retained == "copy":
+        builder = ImageBuilder(replace(builder.config, build_args=None))
+    elif retained:
+        builder.config.build_args = None
+
+    with caplog.at_level(logging.WARNING):
+        builder.build()
+
+    assert "Keeping <redacted>-1.0.dist-info" in caplog.text
+    assert "types_test" not in caplog.text
+
+
+@pytest.mark.parametrize("retained", [False, True, "copy"])
+def test_grouping_redacts_stub_errors(tmp_path, monkeypatch, indexes, retained):
+    context, _ = _stub_fixture(tmp_path, indexes, stub_only=True)
+    builder = _builder(
+        tmp_path, monkeypatch, context, "grouped-error",
+        dependency_layer_strategy="explicit", strip_type_stubs=True,
+        build_args={"STUB": "types_test"},
+    )
+    if retained == "copy":
+        builder = ImageBuilder(replace(builder.config, build_args=None))
+    elif retained:
+        builder.config.build_args = None
+    original_rmtree = dependencies_module.shutil.rmtree
+
+    def fail(path, *args, **kwargs):
+        if Path(path).name == "types_test-1.0.dist-info":
+            raise PermissionError(errno.EACCES, "Access is denied", str(path))
+        return original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(dependencies_module.shutil, "rmtree", fail)
+    with pytest.raises(PermissionError) as caught:
+        builder.build()
+
+    assert caught.value.errno == errno.EACCES
+    assert caught.value.filename.endswith("<redacted>-1.0.dist-info")
+    assert "types_test" not in "".join(traceback.format_exception(caught.value))
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
 
 
 def test_grouped_layers_can_be_squashed(tmp_path, monkeypatch, indexes):
