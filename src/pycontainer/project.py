@@ -7,6 +7,7 @@ from .fs_utils import (
     VIRTUALENV_EXCLUDES,
     iter_files,
     path_is_excluded,
+    read_text_limited,
     relative_context_path,
     context_file_path,
     conda_prefix,
@@ -27,7 +28,7 @@ class MissingRequirementsFileError(FileNotFoundError):
 
 
 def _read_pyproject(path):
-    content = path.read_text(encoding="utf-8")
+    content = read_text_limited(path, encoding="utf-8")
     try:
         return tomllib.loads(content)
     except tomllib.TOMLDecodeError as error:
@@ -256,7 +257,7 @@ def declared_dependency_names(
     setup_cfg = selected_file("setup.cfg")
     if setup_cfg:
         parser = configparser.ConfigParser(interpolation=None)
-        content = setup_cfg.read_text(encoding="utf-8")
+        content = read_text_limited(setup_cfg, encoding="utf-8")
         try:
             parser.read_string(content)
         except configparser.Error as error:
@@ -351,7 +352,7 @@ def detect_python_version(context_dir):
     """Detect Python version from pyproject.toml requires-python field."""
     ctx=Path(context_dir); py=context_file_path(ctx, ctx/'pyproject.toml')
     if py.exists():
-        data=tomllib.loads(py.read_text())
+        data=tomllib.loads(read_text_limited(py))
         proj=data.get("project",{})
         if not isinstance(proj, dict):
             raise ValueError("[project] must be a TOML table.")

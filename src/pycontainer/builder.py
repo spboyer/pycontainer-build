@@ -300,6 +300,35 @@ def _configured_streamlit_port(arguments):
     return port
 
 
+def write_app_files(tar, files, workdir: str, reproducible: bool, opener=None) -> List[Tuple[Path, Path]]:
+    """Write application files to ``tar`` exactly as the application layer stores them.
+
+    ``opener`` replaces ``open(path, "rb")`` so callers can observe the content as it is written.
+    Returns the written files in member order, for ``emitted_hardlinks``.
+    """
+    opener = opener or (lambda path, _info: open(path, "rb"))
+    written = []
+    for abs_path, rel in ordered_app_files(files, reproducible):
+        info = tar.gettarinfo(abs_path, arcname=app_layer_arcname(workdir, rel))
+        if info is None:
+            raise ValueError(f"Selected application file {rel.as_posix()!r} has an unsupported type.")
+        written.append((abs_path, rel))
+        if info.issym():
+            info.linkname = info.linkname.replace(os.sep, "/")
+        if reproducible:
+            info.mtime = 0
+            info.uid = 0
+            info.gid = 0
+            info.uname = "root"
+            info.gname = "root"
+        if info.isreg():
+            with opener(abs_path, info) as source:
+                tar.addfile(info, source)
+        else:
+            tar.addfile(info)
+    return written
+
+
 UNCOMPRESSED_LAYER_MEDIA_TYPE = "application/vnd.oci.image.layer.v1.tar"
 SQUASH_HISTORY_CREATOR = "pycontainer-build --squash"
 
@@ -551,6 +580,81 @@ class ImageBuilder:
         except BaseException as error:
             # Recording must never replace the original build failure.
             logger.error("Build history could not be saved or confirmed: %s", config.redact(str(error)))
+
+    def _runtime_command_settings(self, entry, base_config):
+        """Return the entrypoint, exposed ports and environment the image config records."""
+        image_env = dict(self.config.env)
+        base_env = {
+            item.split("=", 1)[0]: item.split("=", 1)[1]
+            for item in (base_config or {}).get("config", {}).get("Env", [])
+            if "=" in item
+        }
+        detection = getattr(self.config, "_framework_detection", None)
+        if detection and detection.name == "Gradio":
+            for name, value in getattr(self.config, "_framework_default_env", {}).items():
+                if name not in image_env and name not in base_env:
+                    image_env[name] = value
+
+        exposed_ports = (
+            self.config.exposed_ports if self.config.has_exposed_ports() else None
+        )
+        generated_entrypoint = (
+            getattr(self.config, "_framework_entrypoint_generated", False)
+            and entry is getattr(self.config, "_framework_generated_entrypoint", None)
+            and not getattr(entry, "specified", False)
+            and tuple(entry) == getattr(self.config, "_framework_entrypoint_snapshot", ())
+        )
+        generated_ports = (
+            getattr(self.config, "_framework_ports_generated", False)
+            and exposed_ports is getattr(self.config, "_framework_generated_ports", None)
+            and not getattr(exposed_ports, "specified", False)
+            and tuple(exposed_ports) == getattr(self.config, "_framework_ports_snapshot", ())
+        )
+        if (
+            detection and detection.name == "Jupyter" and entry
+            and generated_entrypoint
+        ):
+            image_user = self.config.user or (base_config or {}).get("config", {}).get("User", "")
+            if image_user.partition(":")[0] in ("", "0", "root"):
+                entry = [*entry, "--allow-root"]
+        if detection and detection.name == "Streamlit":
+            command_port = (
+                _configured_streamlit_port([*(entry or []), *(self.config.cmd or [])])
+                if generated_ports and not generated_entrypoint else None
+            )
+            base_port = None
+            if (
+                "STREAMLIT_SERVER_PORT" not in self.config.env
+                and "STREAMLIT_SERVER_PORT" in base_env
+                and (
+                    generated_ports and command_port is None
+                    or generated_entrypoint and exposed_ports == []
+                )
+            ):
+                base_port = _environment_port(base_env["STREAMLIT_SERVER_PORT"], "STREAMLIT_SERVER_PORT")
+            if generated_entrypoint:
+                entry = list(entry)
+                if base_port is not None and (generated_ports or exposed_ports == []):
+                    entry[-1] = f"--server.port={base_port}"
+                if (
+                    "STREAMLIT_SERVER_ADDRESS" not in self.config.env
+                    and "STREAMLIT_SERVER_ADDRESS" in base_env
+                ):
+                    entry[-2] = f"--server.address={base_env['STREAMLIT_SERVER_ADDRESS']}"
+            if generated_ports:
+                if command_port is not None:
+                    exposed_ports = [command_port]
+                elif base_port is not None:
+                    exposed_ports = [base_port]
+        if (
+            detection and detection.name == "Gradio"
+            and not detection.port_from_source
+            and generated_ports
+            and "GRADIO_SERVER_PORT" not in self.config.env
+            and "GRADIO_SERVER_PORT" in base_env
+        ):
+            exposed_ports = [_environment_port(base_env["GRADIO_SERVER_PORT"], "GRADIO_SERVER_PORT")]
+        return entry, exposed_ports, image_env, base_env
 
     def _time_history_phase(self, name):
         timing = self._history_timer.get() if self._history_timer else None
@@ -966,77 +1070,8 @@ class ImageBuilder:
         
         all_layers=base_layers+app_layers
 
-        image_env = dict(self.config.env)
-        base_env = {
-            item.split("=", 1)[0]: item.split("=", 1)[1]
-            for item in (base_config or {}).get("config", {}).get("Env", [])
-            if "=" in item
-        }
+        entry, exposed_ports, image_env, base_env = self._runtime_command_settings(entry, base_config)
         detection = getattr(self.config, "_framework_detection", None)
-        if detection and detection.name == "Gradio":
-            for name, value in getattr(self.config, "_framework_default_env", {}).items():
-                if name not in image_env and name not in base_env:
-                    image_env[name] = value
-
-        exposed_ports = (
-            self.config.exposed_ports if self.config.has_exposed_ports() else None
-        )
-        generated_entrypoint = (
-            getattr(self.config, "_framework_entrypoint_generated", False)
-            and entry is getattr(self.config, "_framework_generated_entrypoint", None)
-            and not getattr(entry, "specified", False)
-            and tuple(entry) == getattr(self.config, "_framework_entrypoint_snapshot", ())
-        )
-        generated_ports = (
-            getattr(self.config, "_framework_ports_generated", False)
-            and exposed_ports is getattr(self.config, "_framework_generated_ports", None)
-            and not getattr(exposed_ports, "specified", False)
-            and tuple(exposed_ports) == getattr(self.config, "_framework_ports_snapshot", ())
-        )
-        if (
-            detection and detection.name == "Jupyter" and entry
-            and generated_entrypoint
-        ):
-            image_user = self.config.user or (base_config or {}).get("config", {}).get("User", "")
-            if image_user.partition(":")[0] in ("", "0", "root"):
-                entry = [*entry, "--allow-root"]
-        if detection and detection.name == "Streamlit":
-            command_port = (
-                _configured_streamlit_port([*(entry or []), *(self.config.cmd or [])])
-                if generated_ports and not generated_entrypoint else None
-            )
-            base_port = None
-            if (
-                "STREAMLIT_SERVER_PORT" not in self.config.env
-                and "STREAMLIT_SERVER_PORT" in base_env
-                and (
-                    generated_ports and command_port is None
-                    or generated_entrypoint and exposed_ports == []
-                )
-            ):
-                base_port = _environment_port(base_env["STREAMLIT_SERVER_PORT"], "STREAMLIT_SERVER_PORT")
-            if generated_entrypoint:
-                entry = list(entry)
-                if base_port is not None and (generated_ports or exposed_ports == []):
-                    entry[-1] = f"--server.port={base_port}"
-                if (
-                    "STREAMLIT_SERVER_ADDRESS" not in self.config.env
-                    and "STREAMLIT_SERVER_ADDRESS" in base_env
-                ):
-                    entry[-2] = f"--server.address={base_env['STREAMLIT_SERVER_ADDRESS']}"
-            if generated_ports:
-                if command_port is not None:
-                    exposed_ports = [command_port]
-                elif base_port is not None:
-                    exposed_ports = [base_port]
-        if (
-            detection and detection.name == "Gradio"
-            and not detection.port_from_source
-            and generated_ports
-            and "GRADIO_SERVER_PORT" not in self.config.env
-            and "GRADIO_SERVER_PORT" in base_env
-        ):
-            exposed_ports = [_environment_port(base_env["GRADIO_SERVER_PORT"], "GRADIO_SERVER_PORT")]
 
         dependency_site = getattr(self, "_dependency_site_packages", False)
         source_root = detection.source_root if detection and detection.name == "Celery" else None
@@ -2769,26 +2804,10 @@ class ImageBuilder:
                 return self._publish_cached_layer(layers_dir, *cached, "app-cache")
 
         tmp=_create_temporary_file(layers_dir,"app-layer")
-        files_sorted=ordered_app_files(files, self.config.reproducible)
         try:
             with tarfile.open(tmp,'w') as tar:
-                for abs_path, rel in files_sorted:
-                    arc=app_layer_arcname(self.config.workdir, rel)
-                    tarinfo=tar.gettarinfo(abs_path, arcname=arc)
-                    if tarinfo.issym():
-                        tarinfo.linkname=tarinfo.linkname.replace(os.sep, "/")
-                    if self.config.reproducible:
-                        tarinfo.mtime=0
-                        tarinfo.uid=0
-                        tarinfo.gid=0
-                        tarinfo.uname="root"
-                        tarinfo.gname="root"
-                    if tarinfo.isfile():
-                        with open(abs_path, 'rb') as f:
-                            tar.addfile(tarinfo, f)
-                    else:
-                        tar.addfile(tarinfo)
-                hardlinks=emitted_hardlinks(files_sorted, tar.getmembers())
+                written=write_app_files(tar, files, self.config.workdir, self.config.reproducible)
+                hardlinks=emitted_hardlinks(written, tar.getmembers())
             digest, size = _hash_file(tmp)
             final=layers_dir/digest.split(":",1)[1]
             _publish_content_addressed(tmp, final, digest, size)

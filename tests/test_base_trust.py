@@ -472,7 +472,9 @@ def test_manifest_redirect_does_not_forward_registry_authorization(monkeypatch):
     ],
 )
 @pytest.mark.parametrize("unredirected", [True, False])
-def test_redirect_retains_authorization_only_on_the_same_origin(target, authorized, unredirected):
+def test_unmarked_redirect_only_forwards_regular_authorization_on_same_origin(
+    target, authorized, unredirected
+):
     request = urllib.request.Request("https://registry.example/v2/team/base")
     if unredirected:
         request.add_unredirected_header("Authorization", "Bearer secret")

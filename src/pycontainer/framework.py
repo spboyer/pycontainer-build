@@ -11,7 +11,8 @@ from .config import (
     _DefaultPorts, _GeneratedLabels, _GeneratedList, _is_generated_field,
     _is_generated_label,
 )
-from .fs_utils import DEFAULT_CONTEXT_EXCLUDES, iter_files, path_is_excluded
+from . import fs_utils
+from .fs_utils import DEFAULT_CONTEXT_EXCLUDES, FileTooLargeError, iter_files, path_is_excluded
 from .project import declared_dependency_names, default_include_paths
 
 
@@ -636,12 +637,18 @@ def _parse_source(path, context_dir, dependencies, log_redact=str):
     content = bytearray()
     tail = b""
     overlap = max(map(len, markers.values())) - 1
+    size = 0
+    limit = fs_utils.MAX_PROJECT_FILE_BYTES
     try:
         with path.open("rb") as source:
             while chunk := source.read(64 * 1024):
+                size += len(chunk)
                 part = tail + chunk.lower()
                 hints.update(name for name, marker in markers.items() if marker in part)
                 tail = part[-overlap:]
+                if hints and size > limit:
+                    relative = path.relative_to(context_dir).as_posix()
+                    raise FileTooLargeError(log_redact(f"{relative} is larger than {limit} bytes."))
                 if content is not None:
                     content.extend(chunk)
                     if len(content) > MAX_FRAMEWORK_SOURCE_BYTES:
