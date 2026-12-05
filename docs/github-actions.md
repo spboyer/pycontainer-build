@@ -62,6 +62,43 @@ A GitHub release alone is not proof of PyPI availability: confirm that the
 publishing job succeeded and both files and attestations appear on PyPI.
 This keeps failures in GitHub release creation ahead of immutable PyPI uploads.
 
+After both GitHub release creation and PyPI publication succeed, the release
+workflow sends a best-effort `pycontainer-released` repository dispatch to
+`spboyer/PyContainer.Aspire.Hosting`. The payload is:
+
+```json
+{
+  "tag": "v0.4.0",
+  "sha": "40-hex release commit",
+  "version": "0.4.0"
+}
+```
+
+`sha` is the commit named by the release tag, not the later tip of `main`.
+Annotated tags are peeled to that commit. The final job is intentionally
+non-blocking and is skipped when `DOWNSTREAM_DISPATCH_TOKEN` is absent or when
+the release/PyPI prerequisites did not succeed. Dispatch delivery is not durable
+deduplication: rerunning a completed release notification sends the event again,
+and an old release tag still names its original commit. Downstream consumers must
+tolerate those repeats and verify the payload against their own state.
+
+The separate `notify-downstream.yml` path for relevant pushes to `main` remains a
+`pycontainer-updated` event containing `sha`. A human-published GitHub release
+also sends `pycontainer-released` after resolving the release tag through the
+GitHub API. That path runs the notification script from the default branch,
+so publishing an older tag does not require the script to exist in that tag.
+Releases created by `github-actions[bot]` are skipped there because
+the final release workflow job already handles automated releases and
+`GITHUB_TOKEN`-created releases do not otherwise trigger `release.published`.
+
+Configure the optional `DOWNSTREAM_DISPATCH_TOKEN` repository secret only if
+automated downstream notifications are wanted. Use a least-privilege,
+fine-grained token limited to `spboyer/PyContainer.Aspire.Hosting` with
+Contents read/write permission, which GitHub requires to create a repository
+dispatch. Missing credentials produce an explicit workflow skip; dispatch
+failures are visible in the best-effort notification job but never invalidate a
+successful GitHub/PyPI release.
+
 The owner must register the PyPI pending trusted publisher with project
 `pycontainer-build`, GitHub owner `spboyer`, repository `pycontainer-build`,
 workflow filename `release.yml`, and environment `pypi` (case-sensitive).
@@ -77,7 +114,9 @@ and action definition. Attestations are explicitly enabled.
 `skip-existing` bypass: an existing filename fails rather than concealing a
 different artifact. If failure occurred before any PyPI upload, correct external
 publisher/approval settings and re-run **all** jobs, not failed jobs alone, so
-runtime evidence matches the new attempt. Build artifacts replace the earlier
+runtime evidence matches the new attempt. This also replays the final downstream
+notification after publication; there is no hidden deduplication store. Build
+artifacts replace the earlier
 attempt's artifact. If any upload succeeded or its outcome is uncertain, inspect
 PyPI's file list, SHA-256 digests and attestations against the downloaded `dist`
 artifact first. Do not delete/re-upload files or replay the workflow. Preserve
