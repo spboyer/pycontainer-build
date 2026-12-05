@@ -82,7 +82,7 @@ ignore = ["E501", "PT006", "PT009", "PT012", "PT018", "FIX001", "FIX002"]
 "src/pycontainer/_pip_target.py" = ["BLE001"]
 "src/pycontainer/_venv_closure.py" = ["B904", "BLE001"]
 # Credential parsing debt: https://github.com/spboyer/pycontainer-build/issues/274.
-"src/pycontainer/auth.py" = ["E401", "E701", "E722", "TID251"]
+"src/pycontainer/auth.py" = ["E401", "E701", "TID251"]
 "src/pycontainer/blob_store.py" = ["B904"]
 "src/pycontainer/builder.py" = ["B905", "BLE001", "E401", "E402", "E701", "F541", "F811"]
 "src/pycontainer/cache.py" = ["B905"]

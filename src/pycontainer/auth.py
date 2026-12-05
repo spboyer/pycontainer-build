@@ -101,12 +101,15 @@ class DockerConfigAuthProvider(AuthProvider):
     def _load_config(self) -> Optional[Dict]:
         if not self.config_path.exists(): return None
         try:
-            return json.loads(read_text_limited(self.config_path))
+            config=json.loads(read_text_limited(
+                self.config_path, encoding='utf-8'
+            ))
         except FileTooLargeError as error:
             raise FileTooLargeError(
                 f"Docker credential file is too large to read safely: {error}"
             ) from error
-        except: return None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError): return None
+        return config if isinstance(config, dict) else None
     
     def _decode_auth(self, auth_str: str) -> Tuple[str, str]:
         """Decode base64 auth string to (username, password)."""
