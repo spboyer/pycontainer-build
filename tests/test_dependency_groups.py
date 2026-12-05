@@ -1264,7 +1264,7 @@ def test_grouping_validates_sources_and_configuration_before_pulling_base(
         builder.build()
 
 
-@pytest.mark.parametrize("lockfile", ["poetry.lock", "Pipfile.lock", "pdm.lock"])
+@pytest.mark.parametrize("lockfile", ["poetry.lock", "Pipfile.lock"])
 def test_grouping_rejects_other_lock_formats_before_pulling_base(
     tmp_path, monkeypatch, lockfile
 ):

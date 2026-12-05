@@ -46,6 +46,7 @@ class ContainerBuildHook(BuildHookInterface):
         env = dict(self.config.get("env", {}))
         labels = dict(self.config.get("labels", {}))
         use_cache = not self.config["no-cache"] if "no-cache" in self.config else True
+        allow_pdm_filename_only = self.config.get("allow-pdm-filename-only", False)
 
         # Add build metadata to labels
         labels["org.opencontainers.image.version"] = project_version
@@ -68,6 +69,7 @@ class ContainerBuildHook(BuildHookInterface):
             verbose=verbose,
             dry_run=dry_run,
             use_cache=use_cache,
+            allow_pdm_filename_only=allow_pdm_filename_only,
         )
 
         # Build the image

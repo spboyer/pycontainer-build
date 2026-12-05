@@ -157,6 +157,9 @@ dry_run = false
 # Disable layer caching
 no_cache = false
 
+# Deprecated: allow a pdm.lock without static_urls (removed in v0.5.0)
+allow_pdm_filename_only = false
+
 # Environment variables to set in the container
 [tool.pycontainer.env]
 ENV = "production"

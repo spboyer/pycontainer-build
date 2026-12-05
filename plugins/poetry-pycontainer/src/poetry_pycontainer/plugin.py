@@ -133,6 +133,7 @@ class ContainerBuildCommand(Command):
             verbose=verbose,
             dry_run=dry_run,
             use_cache=not no_cache,
+            allow_pdm_filename_only=tool_config.get("allow_pdm_filename_only", False),
         )
         
         # Build the image

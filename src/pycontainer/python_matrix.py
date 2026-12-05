@@ -182,6 +182,8 @@ class PythonMatrixBuilder:
             child_config.file_rules = config.file_rules
             child_config._conditional_includes, child_config._conditional_excludes = file_selection
             child = ImageBuilder(child_config)
+            if getattr(config, "_pdm_filename_only_warning_emitted", False):
+                child._pdm_filename_only_warning_suppressed = True
             child.release_notes_labels = notes.copy()
             if "framework" in notes and "framework" not in (config.labels or {}) and child.config.labels:
                 child.config.labels.pop("framework", None)

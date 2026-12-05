@@ -449,6 +449,7 @@ class BuildConfig:
     requirements_file: Optional[str] = None
     lockfile: Optional[str] = None
     use_lockfile: bool = True
+    allow_pdm_filename_only: bool = False
     dependency_layer_strategy: str = "single"
     stable_dependencies: List[str] = field(default_factory=list)
     frequent_dependencies: List[str] = field(default_factory=list)

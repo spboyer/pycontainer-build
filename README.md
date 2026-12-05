@@ -592,6 +592,11 @@ pycontainer build \
 - `--lockfile FILE` — Stage dependencies from `poetry.lock`, `Pipfile.lock`,
   `pdm.lock`, or `uv.lock` (`[build] lockfile`). `--no-lockfile`
   (`use-lockfile = false`) ignores auto-detected lockfiles.
+- `--allow-pdm-filename-only` — Temporarily allow a PDM lock without the
+  `static_urls` strategy (`[build] allow_pdm_filename_only = true`, or
+  `allow_pdm_filename_only` under `[tool.pycontainer]`). This deprecated opt-out
+  emits one warning and is removed in v0.5.0. Relock with
+  `pdm lock --strategy static_urls` instead.
 - `--extra NAME` — Also stage the project's `NAME` optional-dependency extra
   from `uv.lock` (`[build] root-extras = ["NAME"]`). Repeat it to select
   several extras; CLI values replace the TOML list, and `--no-extras` clears
@@ -659,6 +664,16 @@ is added as a dependency:
    `pip --no-deps --require-hashes` as target wheels and included in the SBOM.
    Pip does not resolve transitive dependencies in this mode: the lock must
    record the complete target graph and a matching wheel hash for each target.
+
+PDM locks require `static_urls` by default. Each locked wheel must record a
+plain HTTPS artifact URL and hash, so the builder installs that exact origin
+rather than resolving the filename through one index. Credential-bearing URLs,
+queries, fragments, placeholders and redirects are rejected. Private artifact
+hosts that require injected credentials, headers or cookies are unsupported in
+static-URL mode. Signed or expiring query URLs are also rejected; use a stable
+public artifact URL. Filename-only PDM locks fail unless the temporary
+`--allow-pdm-filename-only` opt-out is explicitly selected. That opt-out keeps
+the old single-index behavior, warns once per build, and is removed in v0.5.0.
 
 The build context must be writable: temporary `.pycontainer-lockfile-*`
 directories hold generated requirements, are excluded from images, and are
@@ -808,13 +823,16 @@ unmodified without `assume-unchanged` or `skip-worktree` flags, the repository
 must not be shallow or partial, and at least two distinct lock snapshots must
 be available. Missing evidence is an error, not an inferred classification.
 
-Grouping currently supports only `uv.lock`: Poetry, Pipenv, PDM, plain
-requirements, and virtualenv sources are rejected rather than silently grouped.
-The single-layer mode still supports those sources as described above. Grouping
-installs the selected graph once, verifies distribution file ownership, and
-rejects collisions or unowned files. The application cannot overwrite the
-reserved `<workdir>/.python` directory. Namespace packages, console scripts,
-metadata and SBOM inventory remain part of the selected installation.
+Grouping supports `uv.lock` and PDM `static_urls` locks. Poetry, Pipenv,
+filename-only PDM locks, plain requirements and virtualenv sources are rejected
+rather than silently grouped. The single-layer mode supports the filename-only
+PDM migration opt-out described above. Grouping installs the selected graph
+once, verifies distribution file ownership, and rejects collisions or unowned
+files. The application cannot overwrite the reserved `<workdir>/.python`
+directory. Namespace packages, console scripts, metadata and SBOM inventory
+remain part of the selected installation. PDM `static_urls` grouped builds
+bypass dependency-cache reads and writes because recorded URLs are not covered
+by the cache key.
 
 A complete verified group-cache hit skips pip and package-index requests.
 The cache keys include the full manifest roots and extras, target environment,

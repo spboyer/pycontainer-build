@@ -537,6 +537,7 @@ def _verify_image_index(
 class ImageBuilder:
     def __init__(self, config: BuildConfig):
         self._base_config_blobs=set()
+        self._pdm_filename_only_warning_suppressed = False
         config.validate_build_platforms()
         config.validate_metadata()
         config.validate_healthcheck()
@@ -810,6 +811,7 @@ class ImageBuilder:
         return timing.phase(name) if timing else nullcontext()
 
     def build(self):
+        self._pdm_filename_only_warning_emitted = False
         self.config.validate_git_tag()
         self.config.validate_build_platforms()
         validate_exposed_ports(self.config.exposed_ports)
@@ -836,6 +838,38 @@ class ImageBuilder:
                     self._check_conda_dependencies()
                     if self.config.dependency_layer_strategy != "single":
                         self._grouped_dependency_source()
+                    try:
+                        kind, value = self._dependency_source()
+                    except FileNotFoundError:
+                        kind = value = None
+                    if kind == "lock":
+                        assert isinstance(value, Path)
+                        filename_only = preflight_lockfile(
+                            Path(self.config.context_dir), value,
+                            root_extras=tuple(self.config.root_extras),
+                            allow_pdm_filename_only=self.config.allow_pdm_filename_only,
+                        )
+                        if (
+                            filename_only
+                            and self.config.dependency_layer_strategy != "single"
+                        ):
+                            raise LockfileError(
+                                "Grouped PDM dependency layers require the static_urls strategy."
+                            )
+                        if (
+                            filename_only
+                            and not getattr(self, "_pdm_filename_only_warning_emitted", False)
+                            and not getattr(self, "_pdm_filename_only_warning_suppressed", False)
+                        ):
+                            logger.warning(
+                                "--allow-pdm-filename-only / allow_pdm_filename_only is "
+                                "deprecated and will be removed in v0.5.0. The pdm.lock "
+                                "filename-only entries lack per-artifact provenance; artifacts "
+                                "are resolved from the single index by filename, so the lock does "
+                                "not pin where they come from."
+                            )
+                            self._pdm_filename_only_warning_emitted = True
+                            self.config._pdm_filename_only_warning_emitted = True
                 if self.dry_run:
                     if self.config.python_versions:
                         from .python_matrix import PythonMatrixBuilder
@@ -2156,7 +2190,11 @@ class ImageBuilder:
                 if self.config.root_extras:
                     self._preflight_root_extras()
                 elif kind == "lock":
-                    preflight_lockfile(Path(self.config.context_dir), value)
+                    assert isinstance(value, Path)
+                    preflight_lockfile(
+                        Path(self.config.context_dir), value,
+                        allow_pdm_filename_only=self.config.allow_pdm_filename_only,
+                    )
                 if kind == "lock" and self.config.dependency_layer_strategy == "history":
                     from .dependency_history import read_dependency_history
 
@@ -2256,8 +2294,10 @@ class ImageBuilder:
                 "Root extras require a uv.lock dependency source; "
                 f"the selected source is {kind}. Remove --extra/root_extras or use uv.lock."
             )
+        assert isinstance(value, Path)
         preflight_lockfile(
-            Path(self.config.context_dir), value, root_extras=tuple(self.config.root_extras)
+            Path(self.config.context_dir), value, root_extras=tuple(self.config.root_extras),
+            allow_pdm_filename_only=self.config.allow_pdm_filename_only,
         )
 
     def _lock_selection(self, base_config, os_name, arch, *, variant=None, base_image_tag_verified=False):
@@ -2280,6 +2320,7 @@ class ImageBuilder:
             cache[key] = load_lockfile(
                 Path(self.config.context_dir), relative, environment,
                 root_extras=tuple(self.config.root_extras),
+                allow_pdm_filename_only=self.config.allow_pdm_filename_only,
             )
         return cache[key]
 
@@ -2337,10 +2378,15 @@ class ImageBuilder:
 
     def _grouped_dependency_source(self):
         source_kind, source_value = self._dependency_source()
-        if source_kind != "lock" or source_value.name != "uv.lock":
+        if (
+            source_kind != "lock"
+            or not isinstance(source_value, Path)
+            or source_value.name not in ("uv.lock", "pdm.lock")
+        ):
             raise ValueError(
-                "Grouped dependency layers currently require uv.lock; requirements, "
-                "other lock formats, and virtualenv grouping are not supported."
+                "Grouped dependency layers currently require uv.lock or a PDM static_urls "
+                "lock; requirements, other lock formats, and virtualenv grouping are "
+                "not supported."
             )
         return source_kind, source_value
 
@@ -2722,7 +2768,12 @@ class ImageBuilder:
         cache_key = None
         verification_roots = None
         scoped_keys = {}
-        if self.cache:
+        if self.cache and selection.static_urls:
+            self._print(
+                "Dependency layer cache bypassed: the lockfile records artifact URLs, "
+                "which the dependency cache does not key yet."
+            )
+        elif self.cache:
             try:
                 cache_key, verification_roots = self._dependency_cache_key(
                     source_kind, source_value, base_config, os_name, arch, version,
@@ -2767,12 +2818,26 @@ class ImageBuilder:
             stage_root = Path(stage)
             site_packages = stage_root / "site-packages"
             self._print(f"Staging {len(selection.packages)} locked packages from {selection.path.as_posix()}...")
-            install_locked_requirements(
-                selection.requirement_sets(), site_packages, ctx,
-                os_name, arch, version, base_image_name, base_config,
-                variant=variant, base_image_tag_verified=base_image_tag_verified,
-                environment_snapshot=cache_key.environment if cache_key else None,
-            )
+            if selection.static_urls:
+                install_locked_artifacts(
+                    selection.packages,
+                    site_packages,
+                    ctx,
+                    os_name,
+                    arch,
+                    version,
+                    base_image_name,
+                    base_config,
+                    variant=variant,
+                    base_image_tag_verified=base_image_tag_verified,
+                )
+            else:
+                install_locked_requirements(
+                    selection.requirement_sets(), site_packages, ctx,
+                    os_name, arch, version, base_image_name, base_config,
+                    variant=variant, base_image_tag_verified=base_image_tag_verified,
+                    environment_snapshot=cache_key.environment if cache_key else None,
+                )
             verify_locked_installation(
                 selection, ctx, site_packages, environment,
                 verification_roots=verification_roots,

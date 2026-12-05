@@ -287,6 +287,12 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
     b.add_argument("--requirements",dest="requirements_file",help="Requirements file for dependency layer (takes precedence over auto-detected lockfiles and venvs)")
     b.add_argument("--lockfile",help="poetry.lock, Pipfile.lock, pdm.lock or uv.lock to stage dependencies from")
     b.add_argument("--no-lockfile",dest="use_lockfile",action="store_false",default=None,help="Ignore auto-detected lockfiles")
+    b.add_argument(
+        "--allow-pdm-filename-only",
+        action="store_true",
+        default=None,
+        help="Temporarily allow PDM filename-only locks (deprecated; removed in v0.5.0)",
+    )
     b.add_argument("--dependency-layer-strategy",choices=DEPENDENCY_LAYER_STRATEGIES,help="Dependency grouping strategy (default: single)")
     b.add_argument("--stable-dependency",dest="stable_dependencies",action="append",help="Assign a distribution to the stable group (repeatable)")
     b.add_argument("--frequent-dependency",dest="frequent_dependencies",action="append",help="Assign a distribution to the frequent group (repeatable)")
@@ -490,6 +496,7 @@ def main():
             'requirements_file': args.requirements_file,
             'lockfile': args.lockfile,
             'use_lockfile': args.use_lockfile,
+            'allow_pdm_filename_only': args.allow_pdm_filename_only,
             'dependency_layer_strategy': args.dependency_layer_strategy,
             'stable_dependencies': args.stable_dependencies,
             'frequent_dependencies': args.frequent_dependencies,
@@ -642,6 +649,7 @@ def main():
         'requirements_file': args.requirements_file,
         'lockfile': args.lockfile,
         'use_lockfile': args.use_lockfile,
+        'allow_pdm_filename_only': args.allow_pdm_filename_only,
         'dependency_layer_strategy': args.dependency_layer_strategy,
         'stable_dependencies': args.stable_dependencies,
         'frequent_dependencies': args.frequent_dependencies,
