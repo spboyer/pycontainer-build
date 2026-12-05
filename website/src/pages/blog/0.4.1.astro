@@ -1,0 +1,44 @@
+---
+import ReleaseShell from '../../components/ReleaseShell.astro';
+import { base, repository } from '../../../site.config.mjs';
+---
+
+<ReleaseShell title="v0.4.1: fail closed without losing the upgrade path" description="Why pycontainer-build 0.4.1 changes PDM filename-only locks, locked provenance, Docker config errors and release notification." pathname="blog/0.4.1/">
+  <article class="release-prose">
+    <header class="release-hero">
+      <p class="eyebrow">RELEASE POST / 2026-12-05</p>
+      <h1>v0.4.1: fail closed.<br /><em>Upgrade deliberately.</em></h1>
+      <p class="release-deck">This patch fixes four places where an output could be accepted without enough evidence or where a completed release was not observable downstream.</p>
+    </header>
+
+    <section>
+      <h2>Make locked provenance honest</h2>
+      <p>A lockfile tells the builder which names, versions and hashes it may install, but a hash in a lock is not observation of the wheel bytes installed into an image. v0.4.1 now marks grouped locked dependencies incomplete just like single-layer locked dependencies.</p>
+      <p>Normal provenance statements remain available for review. Builds that require complete evidence continue to fail before image layout references or tags are written, including warm cache hits.</p>
+    </section>
+
+    <section>
+      <h2>Migrate PDM filename-only locks</h2>
+      <p>A filename-only <code>pdm.lock</code> cannot prove the origin of the selected artifact. The default now fails closed. The migration path is to record exact artifact URLs:</p>
+      <pre><code>pdm lock --strategy static_urls</code></pre>
+      <p>Static URLs must be stable, public HTTPS locations. The builder rejects credentials, queries, fragments, placeholders and redirects. That protects the lock's source identity, but it means authenticated or expiring package URLs cannot use this mode.</p>
+      <p>For a temporary compatibility window, single-layer builds can set <code>--allow-pdm-filename-only</code> or <code>allow_pdm_filename_only = true</code>. The legacy install remains hash-checked and resolves artifacts by filename from one configured index, but that fallback does not prove source provenance. It warns once per build and is removed in v0.5.0.</p>
+    </section>
+
+    <section>
+      <h2>Only expected config errors are ignored</h2>
+      <p>A missing, unreadable, malformed, invalid UTF-8 or non-object <code>~/.docker/config.json</code> means no Docker config credentials are available. v0.4.1 now ignores only those expected local configuration failures. Unexpected exceptions and oversized files still surface as errors, so an unrelated defect cannot silently become an authentication miss.</p>
+    </section>
+
+    <section>
+      <h2>Observe completed releases downstream</h2>
+      <p>GitHub release creation and PyPI publication use the immutable <code>v0.4.1</code> tag. Once both succeed, the release workflow sends a best-effort <code>pycontainer-released</code> repository dispatch carrying the tag, tagged commit SHA and version.</p>
+      <p>The optional <code>DOWNSTREAM_DISPATCH_TOKEN</code> repository secret enables this notification. Without it, release creation and publication still succeed. Manual release events use the same payload and resolve the tagged commit explicitly.</p>
+    </section>
+
+    <div class="release-links">
+      <a class="button primary" href={`${base}releases/0.4.1/`}>Open release notes <span aria-hidden="true">↗</span></a>
+      <a class="button dark" href={`${repository}/releases/tag/v0.4.1`}>GitHub release <span aria-hidden="true">↗</span></a>
+    </div>
+  </article>
+</ReleaseShell>

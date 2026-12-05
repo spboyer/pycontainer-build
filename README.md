@@ -50,7 +50,7 @@ python -m pip install --no-deps -e .
 uv pip install --no-deps -e .
 
 # Or run a pinned release with uvx (see docs/uv.md for all uv workflows)
-uvx --from git+https://github.com/spboyer/pycontainer-build@v0.4.0 pycontainer build --tag myapp:latest
+uvx --from git+https://github.com/spboyer/pycontainer-build@v0.4.1 pycontainer build --tag myapp:latest
 ```
 
 See [Run pycontainer-build with uv](docs/uv.md) for tool installs, project
@@ -673,7 +673,9 @@ hosts that require injected credentials, headers or cookies are unsupported in
 static-URL mode. Signed or expiring query URLs are also rejected; use a stable
 public artifact URL. Filename-only PDM locks fail unless the temporary
 `--allow-pdm-filename-only` opt-out is explicitly selected. That opt-out keeps
-the old single-index behavior, warns once per build, and is removed in v0.5.0.
+the old single-index behavior. Artifacts are still hash-checked, but the lock
+does not prove their source; the build warns once and the opt-out is removed in
+v0.5.0. Grouped dependency layers never accept filename-only PDM locks.
 
 The build context must be writable: temporary `.pycontainer-lockfile-*`
 directories hold generated requirements, are excluded from images, and are

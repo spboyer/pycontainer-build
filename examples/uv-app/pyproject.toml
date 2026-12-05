@@ -12,7 +12,7 @@ dev = ["pycontainer-build"]
 package = false
 
 [tool.uv.sources]
-# Pin to a release tag (v0.4.0 or later) or a verified commit, never a moving branch.
+# Pin to a release tag (v0.4.1 or later) or a verified commit, never a moving branch.
 pycontainer-build = { git = "https://github.com/spboyer/pycontainer-build", rev = "96306a92f80114ea3d855988c45c0bf80c34a0f8" }
 
 [tool.pycontainer]

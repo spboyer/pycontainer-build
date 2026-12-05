@@ -44,7 +44,7 @@ Build containers directly from VS Code with UI commands and configuration.
 
 ```
 Install from VS Code Marketplace or:
-code --install-extension vscode-pycontainer-0.1.0.vsix
+code --install-extension vscode-pycontainer-0.4.1.vsix
 ```
 
 **Features:**

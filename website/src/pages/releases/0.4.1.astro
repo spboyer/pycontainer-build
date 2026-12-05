@@ -1,0 +1,45 @@
+---
+import ReleaseShell from '../../components/ReleaseShell.astro';
+import { base, repository } from '../../../site.config.mjs';
+---
+
+<ReleaseShell title="v0.4.1 release notes" description="pycontainer-build 0.4.1 fixes provenance completeness, Docker config error handling, PDM lock safety and downstream release dispatch." pathname="releases/0.4.1/">
+  <header class="release-hero">
+    <p class="eyebrow">PATCH RELEASE / 2026-12-05</p>
+    <h1>v0.4.1<br /><em>Safe by default.</em></h1>
+    <p class="release-deck">A correctness release for dependency provenance, lockfile migration, credential config handling and post-publication notification.</p>
+    <div class="release-meta">
+      <span>Core 0.4.1</span>
+      <span>Plugins 0.4.1</span>
+      <span>Python 3.11+</span>
+    </div>
+  </header>
+
+  <div class="release-grid">
+    <article class="release-card">
+      <p class="eyebrow">PROVENANCE</p>
+      <h2>Grouped locks report the same evidence limits</h2>
+      <p>Locked wheel installs do not observe installed-wheel hashes. Grouped, single-layer, cold and cached builds now mark that dependency evidence incomplete consistently. Strict builds fail closed.</p>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">PDM</p>
+      <h2>Filename-only locks require an explicit migration choice</h2>
+      <p>Relock with <code>pdm lock --strategy static_urls</code>, or temporarily select <code>--allow-pdm-filename-only</code>. The opt-out remains single-layer only and disappears in v0.5.0.</p>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">AUTHENTICATION</p>
+      <h2>Bad local Docker config stays a credential miss</h2>
+      <p>Missing, unreadable, malformed, invalid UTF-8 and non-object JSON configuration no longer hides unrelated failures. Oversized files and unexpected errors remain explicit.</p>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">RELEASE AUTOMATION</p>
+      <h2>Downstream consumers learn when a release lands</h2>
+      <p>Successful automated releases send a best-effort <code>pycontainer-released</code> dispatch with the tag, tagged commit and version. Configure <code>DOWNSTREAM_DISPATCH_TOKEN</code> to enable it.</p>
+    </article>
+  </div>
+
+  <div class="release-links">
+    <a class="button primary" href={`${base}blog/0.4.1/`}>Read the release post <span aria-hidden="true">↗</span></a>
+    <a class="button dark" href={`${repository}/blob/main/CHANGELOG.md#041---2026-12-05`}>Read the changelog <span aria-hidden="true">↗</span></a>
+  </div>
+</ReleaseShell>

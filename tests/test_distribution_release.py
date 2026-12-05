@@ -1,6 +1,8 @@
 import importlib.util
 import io
+import json
 from pathlib import Path
+import shutil
 import tarfile
 import tomllib
 import zipfile
@@ -41,6 +43,60 @@ def test_release_requires_exact_project_tag(tag):
     else:
         with pytest.raises(ValueError, match="must equal"):
             release.check_tag(tag)
+
+
+def test_release_metadata_uses_one_version():
+    assert release.check_release_versions() == VERSION
+
+
+@pytest.fixture
+def release_tree(tmp_path):
+    required_files = (
+        "pyproject.toml",
+        "plugins/hatch-pycontainer/pyproject.toml",
+        "plugins/poetry-pycontainer/pyproject.toml",
+        "plugins/hatch-pycontainer/src/hatch_pycontainer/__init__.py",
+        "plugins/poetry-pycontainer/src/poetry_pycontainer/__init__.py",
+        "plugins/vscode-pycontainer/package.json",
+        "plugins/vscode-pycontainer/package-lock.json",
+    )
+    for relative in required_files:
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / relative, target)
+    assert release.check_release_versions(tmp_path) == VERSION
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "plugins/hatch-pycontainer/pyproject.toml",
+        "plugins/poetry-pycontainer/src/poetry_pycontainer/__init__.py",
+        "plugins/vscode-pycontainer/package.json",
+    ],
+)
+def test_release_rejects_package_or_module_version_mismatch(release_tree, relative):
+    target = release_tree / relative
+    original = target.read_text(encoding="utf-8")
+    target.write_text(original.replace(f'"{VERSION}"', '"0.0.0"', 1), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="must equal core version") as error:
+        release.check_release_versions(release_tree)
+    assert relative in str(error.value)
+    assert "'0.0.0'" in str(error.value)
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["lock-version", "root-package-version"])
+def test_release_rejects_vscode_lock_version_mismatch(release_tree, nested):
+    target = release_tree / "plugins/vscode-pycontainer/package-lock.json"
+    lock = json.loads(target.read_text(encoding="utf-8"))
+    entry = lock["packages"][""] if nested else lock
+    entry["version"] = "0.0.0"
+    target.write_text(json.dumps(lock), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="package-lock.json versions.*must equal core version"):
+        release.check_release_versions(release_tree)
 
 
 def make_artifact(tmp_path, kind, *, replace=None, license_text=None, include_license=True):

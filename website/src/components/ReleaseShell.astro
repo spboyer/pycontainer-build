@@ -1,0 +1,59 @@
+---
+import Brand from './Brand.astro';
+import '../styles/release.css';
+import { base, origin, repository } from '../../site.config.mjs';
+
+interface Props {
+  title: string;
+  description: string;
+  pathname: string;
+}
+
+const { title, description, pathname } = Astro.props;
+const canonical = `${origin}${base}${pathname}`;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#1a1f2b" />
+    <title>{title} — pycontainer</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href={canonical} />
+    <link rel="icon" type="image/svg+xml" href={`${base}favicon.svg`} />
+    <meta property="og:title" content={`${title} — pycontainer`} />
+    <meta property="og:description" content={description} />
+    <meta property="og:type" content="article" />
+    <meta property="og:url" content={canonical} />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href={base} aria-label="Pycontainer home"><Brand /></a>
+        <nav aria-label="Main navigation">
+          <a href={`${base}#features`}>Features</a>
+          <a href={`${base}docs/start/quickstart/`}>Docs</a>
+          <a href={`${base}releases/`}>Releases</a>
+          <a href={`${base}blog/`}>Blog</a>
+          <a class="github-link" href={repository}>GitHub <span aria-hidden="true">↗</span></a>
+        </nav>
+      </div>
+    </header>
+    <main id="main" class="release-main container">
+      <slot />
+    </main>
+    <footer class="container site-footer">
+      <a class="brand" href={base} aria-label="Pycontainer home"><Brand /></a>
+      <p>Python-native. Daemon-free. Open source.</p>
+      <nav aria-label="Footer navigation">
+        <a href={`${base}docs/start/quickstart/`}>Documentation</a>
+        <a href={`${base}releases/`}>Releases</a>
+        <a href={`${repository}/issues`}>Issues</a>
+        <a href={repository}>Source <span aria-hidden="true">↗</span></a>
+      </nav>
+    </footer>
+  </body>
+</html>
