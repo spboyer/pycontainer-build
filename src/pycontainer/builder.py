@@ -995,6 +995,12 @@ class ImageBuilder:
         if self.config.provenance:
             self._evidence_incomplete.append({"material": material, "reason": reason})
 
+    def _mark_locked_evidence_incomplete(self) -> None:
+        self._mark_incomplete(
+            f"dependencies:{self._evidence_platform}",
+            "locked installation does not report installed wheel hashes",
+        )
+
     def _provenance_external_parameters(self) -> Dict:
         local=parse_local_image_reference(self.config.base_image)
         parameters={
@@ -2403,10 +2409,7 @@ class ImageBuilder:
             [] if self.config.provenance and source_kind == "requirements" else None
         )
         if source_kind == "lock":
-            self._mark_incomplete(
-                f"dependencies:{self._evidence_platform}",
-                "locked installation does not report installed wheel hashes",
-            )
+            self._mark_locked_evidence_incomplete()
         elif source_kind == "venv":
             self._mark_incomplete(
                 f"dependencies:{self._evidence_platform}",
@@ -2672,6 +2675,7 @@ class ImageBuilder:
 
     def _create_grouped_deps_layers(self, layers_dir, *, base_config, os_name, arch, variant=None):
         source_kind, source_value = self._grouped_dependency_source()
+        self._mark_locked_evidence_incomplete()
         validate_target_platform(os_name, arch, variant)
         if base_config and (
             base_config.get("os") != os_name
