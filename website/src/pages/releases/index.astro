@@ -1,0 +1,19 @@
+---
+import ReleaseShell from '../../components/ReleaseShell.astro';
+import { base } from '../../../site.config.mjs';
+---
+
+<ReleaseShell title="Releases" description="pycontainer-build release notes and upgrade guidance." pathname="releases/">
+  <header class="release-hero">
+    <p class="eyebrow">RELEASE NOTES</p>
+    <h1>Small releases.<br /><em>Clear upgrades.</em></h1>
+    <p class="release-deck">Compatibility changes, migration guidance and the exact scope of each pycontainer-build release.</p>
+  </header>
+  <div class="release-index">
+    <a href={`${base}releases/0.4.1/`}>
+      <span>2026-12-05</span>
+      <strong>v0.4.1 — fail closed, keep provenance honest</strong>
+      <b aria-hidden="true">↗</b>
+    </a>
+  </div>
+</ReleaseShell>

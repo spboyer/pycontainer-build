@@ -1,0 +1,19 @@
+---
+import ReleaseShell from '../../components/ReleaseShell.astro';
+import { base } from '../../../site.config.mjs';
+---
+
+<ReleaseShell title="Blog" description="Engineering notes from the pycontainer-build project." pathname="blog/">
+  <header class="release-hero">
+    <p class="eyebrow">ENGINEERING NOTES</p>
+    <h1>Behind the<br /><em>container.</em></h1>
+    <p class="release-deck">Release context and migration detail for teams building Python images without a Docker daemon.</p>
+  </header>
+  <div class="release-index">
+    <a href={`${base}blog/0.4.1/`}>
+      <span>2026-12-05</span>
+      <strong>v0.4.1: fail closed without losing the upgrade path</strong>
+      <b aria-hidden="true">↗</b>
+    </a>
+  </div>
+</ReleaseShell>

@@ -29,7 +29,7 @@ const reading = [
   { title: 'Fit your existing workflow', text: 'GitHub Actions, Poetry, Hatch, Skaffold and Tilt.', link: docs('integrations/github-actions'), number: '04' },
 ];
 const buildCommand = 'pycontainer build --tag myapp:latest';
-const installCommands = `git clone https://github.com/spboyer/pycontainer-build.git\ncd pycontainer-build\npython -m pip install --no-deps -e .`;
+const installCommands = 'python -m pip install pycontainer-build==0.4.1';
 ---
 
 <!doctype html>
@@ -55,6 +55,8 @@ const installCommands = `git clone https://github.com/spboyer/pycontainer-build.
         <nav aria-label="Main navigation">
           <a href="#features">Features</a>
           <a href={docs('start/quickstart')}>Docs</a>
+          <a href={`${base}releases/`}>Releases</a>
+          <a href={`${base}blog/`}>Blog</a>
           <a class="github-link" href={repository}>GitHub <span aria-hidden="true">↗</span></a>
         </nav>
       </div>
@@ -121,9 +123,9 @@ const installCommands = `git clone https://github.com/spboyer/pycontainer-build.
         </div>
         <div class="workflow-grid">
           <div class="install-panel">
-            <div class="command-label"><span>01 / INSTALL FROM SOURCE</span><button type="button" data-copy="install-command" aria-label="Copy source installation commands">Copy</button></div>
+            <div class="command-label"><span>01 / INSTALL V0.4.1</span><button type="button" data-copy="install-command" aria-label="Copy installation command">Copy</button></div>
             <pre><code id="install-command">{installCommands}</code></pre>
-            <p>Python 3.11+ required. Package publication is pending; start from a repository checkout.</p>
+            <p>Python 3.11+ required. Pin a reviewed release for repeatable builds.</p>
           </div>
           <div class="workflow-steps">
             <div><span>02</span><div><h3>Build from your project</h3><code>pycontainer build --tag myapp:latest</code><p>Choose your target and stage dependencies explicitly.</p></div></div>
@@ -179,6 +181,8 @@ const installCommands = `git clone https://github.com/spboyer/pycontainer-build.
       <p>Python-native. Daemon-free. Open source.</p>
       <nav aria-label="Footer navigation">
         <a href={docs('start/quickstart')}>Documentation</a>
+        <a href={`${base}releases/`}>Releases</a>
+        <a href={`${base}blog/`}>Blog</a>
         <a href={`${repository}/issues`}>Issues</a>
         <a href={repository}>Source <span aria-hidden="true">↗</span></a>
       </nav>
