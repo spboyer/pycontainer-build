@@ -97,16 +97,22 @@ context-relative `requirementsFile` when dependencies are included.
 | `installed-wheel` | sha256 of the wheel file that was installed | See below |
 | `build-context-layer` | sha256 of the uncompressed application layer tar | Computed from the files that were packaged |
 
-**Installed wheels.** With provenance enabled, dependency staging downloads
-wheels into an evidence directory, hashes each file, installs **only those
-files** offline (`--no-index --no-deps`), re-hashes them to confirm they did not
-change, and requires a one-to-one match between the wheels and the installed
-distributions. Download resolution evaluates environment markers for the
-target and fails closed if a required target value is unknown. Every hashed
-`RECORD` entry, except relocated console scripts,
-must match the installed file. A lock
-file, requirements file or SBOM inventory is never treated as proof of what was
-installed.
+**Installed wheels.** With provenance enabled, requirements-file staging
+downloads wheels into an evidence directory, hashes each file, installs **only
+those files** offline (`--no-index --no-deps`), re-hashes them to confirm they
+did not change, and requires a one-to-one match between the wheels and the
+installed distributions. Download resolution evaluates environment markers
+for the target and fails closed if a required target value is unknown. Every
+hashed `RECORD` entry, except relocated console scripts, must match the installed
+file. A lock file, requirements file or SBOM inventory is never treated as proof
+of what was installed.
+
+Locked installations do not report observed installed-wheel hashes, whether
+they use a single dependency layer or grouped layers, and whether layers are
+newly installed or reused from cache. Their `dependencies:<platform>` evidence
+is marked incomplete with reason
+`locked installation does not report installed wheel hashes`; lockfile hashes
+are not claimed as installed-wheel evidence.
 
 **byproducts.** Each platform manifest (`manifest:<os>/<arch>`, annotated with
 its config digest), each dependency layer, and `sbom.json` when an SBOM is
@@ -118,14 +124,18 @@ materials with reasons. Evidence is marked incomplete, never invented, when:
 - the base image digest could not be observed (for example a stubbed pull);
 - the base is a `docker save` archive, which carries no registry digest;
 - dependencies are copied from an existing virtualenv rather than installed;
-- the installer could not report installed wheel hashes.
+- a locked installation, grouped or single-layer, does not report installed
+  wheel hashes;
+- another installer could not report installed wheel hashes.
 
 The completeness policy (`provenance_require_complete` locally,
-`--require-complete` in `verify-provenance`) fails closed. Locally it fails
-before `index.json` or tag refs are written, and any stale statement is
-removed at the start of each build. When verifying, every matching verified
-attestation must record complete evidence, so an older incomplete attestation
-cannot be shadowed by a newer complete one.
+`--require-complete` in `verify-provenance`) fails closed. Strict local builds
+with locked dependencies therefore fail for single or grouped layers, whether
+cold or cached. Locally the check fails before `oci-layout`, `index.json` or tag
+refs are written; output directories and content-addressed blobs may already
+exist. Any stale statement is removed at the start of each build. When
+verifying, every matching verified attestation must record complete evidence,
+so an older incomplete attestation cannot be shadowed by a newer complete one.
 
 **Excluded.** Environment variables, labels, entrypoint and command,
 credentials, package index URLs, requirements file contents, absolute host

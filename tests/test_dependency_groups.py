@@ -21,13 +21,18 @@ import pytest
 import pycontainer.builder as builder_module
 import pycontainer.dependency_cache as dependency_cache_module
 import pycontainer.dependencies as dependencies_module
+from pycontainer import provenance
 from pycontainer.builder import ImageBuilder
 from pycontainer.cache import LayerCache
 from pycontainer.config import BuildConfig
 from pycontainer.dependency_groups import plan_groups
 from pycontainer.lockfiles import LockedPackage, LockfileError, LockSelection
+from pycontainer.provenance import IncompleteProvenanceError
 from test_dependency_staging import BASE_CONFIG
 from test_lockfiles import indexes  # noqa: F401 -- pytest fixture discovery; https://github.com/spboyer/pycontainer-build/issues/275
+from test_provenance import _observed_base
+
+LOCKED_EVIDENCE_REASON = "locked installation does not report installed wheel hashes"
 
 
 @pytest.fixture(autouse=True)
@@ -168,7 +173,7 @@ def _allow_frequent_updates(context, version):
     )
 
 
-def _builder(tmp_path, monkeypatch, context, name, **options):
+def _builder(tmp_path, monkeypatch, context, name, *, generate_sbom=True, **options):
     monkeypatch.setattr(
         ImageBuilder, "_pull_base_image", lambda self, *_args: ([], BASE_CONFIG)
     )
@@ -179,10 +184,16 @@ def _builder(tmp_path, monkeypatch, context, name, **options):
             cache_dir=str(tmp_path / "cache"),
             include_paths=["app.py"],
             include_deps=True,
-            generate_sbom=True,
+            generate_sbom=generate_sbom,
             **options,
         )
     )
+
+
+def _observed_builder(tmp_path, monkeypatch, context, name, **options):
+    builder = _builder(tmp_path, monkeypatch, context, name, provenance=True, **options)
+    monkeypatch.setattr(ImageBuilder, "_pull_base_image", _observed_base)
+    return builder
 
 
 def _layer_files(layers):
@@ -201,6 +212,195 @@ def _image_json(builder, digest):
     return json.loads((output / "blobs" / "sha256" / digest.split(":", 1)[1]).read_text())
 
 
+def test_grouped_locked_provenance_matches_single_on_cold_and_warm_builds(
+    tmp_path, monkeypatch, indexes
+):
+    context, _wheels, index = _fixture(tmp_path, indexes)
+    single = _observed_builder(tmp_path, monkeypatch, context, "single", use_cache=False)
+    single.build()
+    options = dict(
+        dependency_layer_strategy="explicit",
+        stable_dependencies=["stable-dep"],
+        frequent_dependencies=["frequent-dep"],
+        use_cache=True,
+    )
+    lookup = ImageBuilder._cached_group_bundle
+    cache_hits = []
+
+    def record_lookup(self, *args, **kwargs):
+        result = lookup(self, *args, **kwargs)
+        cache_hits.append(result is not None)
+        return result
+
+    monkeypatch.setattr(ImageBuilder, "_cached_group_bundle", record_lookup)
+    cold = _observed_builder(tmp_path, monkeypatch, context, "cold", **options)
+    cold.build()
+    assert cache_hits == [False]
+    requests = list(index.requests)
+
+    def unexpected_install(*_args, **_kwargs):
+        pytest.fail("warm grouped cache hit attempted another locked install")
+
+    monkeypatch.setattr(builder_module, "install_locked_requirements", unexpected_install)
+    warm = _observed_builder(tmp_path, monkeypatch, context, "warm", **options)
+    warm.build()
+
+    assert cache_hits == [False, True]
+    assert index.requests == requests
+    assert [layer.digest for layer in cold.layers] == [layer.digest for layer in warm.layers]
+    expected = {
+        "complete": False,
+        "incomplete": [{
+            "material": "dependencies:linux/amd64",
+            "reason": LOCKED_EVIDENCE_REASON,
+        }],
+    }
+    evidence = []
+    for image in (single, cold, warm):
+        path = Path(image.config.output_dir) / "provenance.intoto.json"
+        statement = json.loads(path.read_text(encoding="utf-8"))
+        assert statement == image.provenance_statement
+        predicate = provenance.validate_statement(statement, image.manifest_digest)
+        definition = predicate["buildDefinition"]
+        evidence.append(definition["internalParameters"]["evidence"])
+        kinds = [item["annotations"]["kind"] for item in definition["resolvedDependencies"]]
+        assert sorted(kinds) == ["base-image", "build-context-layer"]
+        with pytest.raises(IncompleteProvenanceError, match="records incomplete evidence"):
+            provenance.validate_statement(
+                statement, image.manifest_digest, require_complete_evidence=True
+            )
+    assert evidence == [expected, expected, expected]
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+def test_grouped_locked_strict_provenance_fails_before_layout_write(
+    tmp_path, monkeypatch, indexes, warm
+):
+    context, _wheels, _index = _fixture(tmp_path, indexes)
+    options = dict(
+        dependency_layer_strategy="explicit",
+        stable_dependencies=["stable-dep"],
+        frequent_dependencies=["frequent-dep"],
+        use_cache=True,
+    )
+    if warm:
+        priming = _observed_builder(tmp_path, monkeypatch, context, "priming", **options)
+        priming.build()
+
+    lookup = ImageBuilder._cached_group_bundle
+    cache_hits = []
+
+    def record_lookup(self, *args, **kwargs):
+        result = lookup(self, *args, **kwargs)
+        cache_hits.append(result is not None)
+        return result
+
+    install = builder_module.install_locked_requirements
+    install_calls = []
+
+    def record_install(*args, **kwargs):
+        install_calls.append(None)
+        if warm:
+            pytest.fail("warm grouped cache hit attempted another locked install")
+        return install(*args, **kwargs)
+
+    def unexpected_layout():
+        pytest.fail("strict incomplete provenance reached OCI layout creation")
+
+    monkeypatch.setattr(ImageBuilder, "_cached_group_bundle", record_lookup)
+    monkeypatch.setattr(builder_module, "install_locked_requirements", record_install)
+    monkeypatch.setattr(builder_module, "build_oci_layout", unexpected_layout)
+    strict = _observed_builder(
+        tmp_path, monkeypatch, context, "strict",
+        provenance_require_complete=True, **options,
+    )
+    with pytest.raises(IncompleteProvenanceError, match=LOCKED_EVIDENCE_REASON):
+        strict.build()
+
+    assert cache_hits == [warm]
+    assert len(install_calls) == (0 if warm else 1)
+    assert strict._evidence_incomplete == [{
+        "material": "dependencies:linux/amd64",
+        "reason": LOCKED_EVIDENCE_REASON,
+    }]
+    output = Path(strict.config.output_dir)
+    assert not (output / "oci-layout").exists()
+    assert not (output / "index.json").exists()
+    assert not (output / "provenance.intoto.json").exists()
+    assert not list((output / "refs" / "tags").iterdir())
+
+
+def test_grouped_locked_multi_platform_provenance_is_incomplete(
+    tmp_path, monkeypatch, indexes
+):
+    context, wheels, _index = _fixture(tmp_path, indexes)
+    installs = []
+
+    def install(_requirements, destination, *_args, **kwargs):
+        installs.append(kwargs["variant"])
+        destination.mkdir(parents=True, exist_ok=True)
+        for wheel in wheels.values():
+            with zipfile.ZipFile(wheel) as archive:
+                archive.extractall(destination)
+
+    monkeypatch.setattr(builder_module, "install_locked_requirements", install)
+    platforms = ("linux/amd64", "linux/arm64", "linux/arm/v7")
+    options = dict(
+        platform=",".join(platforms),
+        dependency_layer_strategy="explicit",
+        stable_dependencies=["stable-dep"],
+        frequent_dependencies=["frequent-dep"],
+        generate_sbom=False,
+        use_cache=True,
+    )
+    image = _observed_builder(tmp_path, monkeypatch, context, "multi", **options)
+    image.build()
+    assert installs == [None, None, "v7"]
+    definition = image.provenance_statement["predicate"]["buildDefinition"]
+    expected = [
+        {"material": f"dependencies:{platform}", "reason": LOCKED_EVIDENCE_REASON}
+        for platform in platforms
+    ]
+    assert definition["internalParameters"]["evidence"] == {
+        "complete": False, "incomplete": expected,
+    }
+    kinds = [item["annotations"]["kind"] for item in definition["resolvedDependencies"]]
+    assert kinds.count("base-image") == len(platforms)
+    assert "installed-wheel" not in kinds
+    with pytest.raises(IncompleteProvenanceError, match="records incomplete evidence"):
+        provenance.validate_statement(
+            image.provenance_statement, image.manifest_digest, require_complete_evidence=True
+        )
+
+    lookup = ImageBuilder._cached_group_bundle
+    cache_hits = []
+
+    def record_lookup(self, *args, **kwargs):
+        result = lookup(self, *args, **kwargs)
+        cache_hits.append(result is not None)
+        return result
+
+    def unexpected_layout():
+        pytest.fail("strict incomplete provenance reached OCI layout creation")
+
+    monkeypatch.setattr(ImageBuilder, "_cached_group_bundle", record_lookup)
+    monkeypatch.setattr(builder_module, "build_oci_layout", unexpected_layout)
+    strict = _observed_builder(
+        tmp_path, monkeypatch, context, "strict-multi",
+        provenance_require_complete=True, **options,
+    )
+    with pytest.raises(IncompleteProvenanceError, match=LOCKED_EVIDENCE_REASON):
+        strict.build()
+    assert cache_hits == [True] * len(platforms)
+    assert installs == [None, None, "v7"]
+    assert strict._evidence_incomplete == expected
+    output = Path(strict.config.output_dir)
+    assert not (output / "oci-layout").exists()
+    assert not (output / "index.json").exists()
+    assert not (output / "provenance.intoto.json").exists()
+    assert not list((output / "refs" / "tags").iterdir())
+
+
 def test_grouped_lock_preserves_image_and_reuses_unchanged_groups(
     tmp_path, monkeypatch, indexes, capsys
 ):
@@ -216,6 +416,8 @@ def test_grouped_lock_preserves_image_and_reuses_unchanged_groups(
     grouped = _builder(tmp_path, monkeypatch, context, "grouped", **options)
     grouped.build()
 
+    assert grouped._evidence_incomplete == []
+    assert grouped.provenance_statement is None
     assert len(single.layers) == 2
     assert len(grouped.layers) == 3
     assert _layer_files(single.layers) == _layer_files(grouped.layers)
