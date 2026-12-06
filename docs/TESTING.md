@@ -153,6 +153,10 @@ runtime dependencies. It also checks package name/version, PEP 639 MIT license
 metadata and the LICENSE contents in both archives. `--dist-dir dist` tests
 existing artifacts without rebuilding; the tag release workflow uploads only
 these smoke-tested files.
+`python -m pytest tests/test_downstream_dispatch.py -q` hermetically checks the
+release notification payload, tag resolution and annotated-tag peeling,
+workflow ordering, missing-token behavior, bot-release skip and repeat/rerun
+semantics without contacting GitHub or dispatching an event.
 
 Run `python benchmarks/run_build_benchmarks.py --repetitions 3` to write a JSON
 trend report. It measures app-layer creation and full local OCI assembly for

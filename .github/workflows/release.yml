@@ -188,3 +188,33 @@ jobs:
         with:
           packages-dir: dist/
           attestations: true
+
+  notify-downstream:
+    name: Notify downstream release
+    runs-on: ubuntu-latest
+    needs: [release, publish-pypi]
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Dispatch pycontainer-released
+        env:
+          GH_TOKEN: ${{ secrets.DOWNSTREAM_DISPATCH_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "DOWNSTREAM_DISPATCH_TOKEN is not set; skipping downstream notification."
+            exit 0
+          fi
+          RELEASE_VERSION=${RELEASE_VERSION#v}
+          RELEASE_SHA=$(git rev-parse "$GITHUB_REF^{commit}")
+          python3 scripts/dispatch_downstream.py \
+            --tag "$RELEASE_TAG" \
+            --version "$RELEASE_VERSION" \
+            --sha "$RELEASE_SHA"

@@ -1,6 +1,6 @@
 name: Notify downstream integrations
 
-# Asks spboyer/PyContainer.Aspire.Hosting to re-test against this commit.
+# Asks spboyer/PyContainer.Aspire.Hosting to re-test main commits and releases.
 # Requires the DOWNSTREAM_DISPATCH_TOKEN secret: a fine-grained token with
 # Contents read/write on that repository. Without it, this job is a no-op and
 # the downstream repository still checks pycontainer main on a daily schedule.
@@ -17,7 +17,8 @@ permissions:
   contents: read
 
 jobs:
-  aspire-hosting:
+  aspire-hosting-main:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -33,3 +34,31 @@ jobs:
           gh api repos/spboyer/PyContainer.Aspire.Hosting/dispatches \
             -f event_type=pycontainer-updated \
             -f "client_payload[sha]=$SHA"
+
+  aspire-hosting-release:
+    if: >-
+      github.event_name == 'release' &&
+      github.event.release.author.login != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Dispatch pycontainer-released
+        env:
+          GH_TOKEN: ${{ secrets.DOWNSTREAM_DISPATCH_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_VERSION: ${{ github.event.release.tag_name }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "DOWNSTREAM_DISPATCH_TOKEN is not set; skipping downstream notification."
+            exit 0
+          fi
+          RELEASE_VERSION=${RELEASE_VERSION#v}
+          python3 scripts/dispatch_downstream.py \
+            --tag "$RELEASE_TAG" \
+            --version "$RELEASE_VERSION" \
+            --source-repository "$GITHUB_REPOSITORY" \
+            --resolve-tag
