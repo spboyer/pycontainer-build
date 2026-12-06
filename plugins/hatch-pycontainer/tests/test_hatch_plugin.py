@@ -80,6 +80,7 @@ def test_hook_maps_build_and_push_options(monkeypatch, tmp_path):
         "sbom": "spdx",
         "dry-run": True,
         "no-cache": True,
+        "allow-pdm-filename-only": True,
         "env": {"APP_MODE": "test"},
         "labels": labels,
         "user": "1000:staff",
@@ -103,6 +104,7 @@ def test_hook_maps_build_and_push_options(monkeypatch, tmp_path):
     assert builder.config.generate_sbom == "spdx"
     assert builder.config.dry_run is True
     assert builder.config.use_cache is False
+    assert builder.config.allow_pdm_filename_only is True
     assert builder.config.env == {"APP_MODE": "test"}
     assert builder.config.labels["custom.label"] == "kept"
     assert builder.config.user == "1000:staff"

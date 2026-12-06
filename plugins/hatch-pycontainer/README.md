@@ -122,6 +122,9 @@ verbose = true
 # Disable layer caching
 no-cache = false
 
+# Deprecated: allow a pdm.lock without static_urls (removed in v0.5.0)
+allow-pdm-filename-only = false
+
 # Preview without building
 dry-run = false
 

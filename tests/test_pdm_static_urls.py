@@ -360,6 +360,41 @@ def test_static_lock_bypasses_dependency_cache_reads_and_writes(tmp_path, monkey
     assert "Dependency layer cache bypassed" in capsys.readouterr().out
 
 
+def test_grouped_static_lock_bypasses_dependency_cache_cold_and_warm(
+    tmp_path, monkeypatch, artifact_server, capsys
+):
+    server = artifact_server()
+    context, wheel = _hosted_project(tmp_path, server)
+    for method in (
+        "_dependency_cache_key",
+        "_cached_group_bundle",
+        "_store_dependency_layer",
+    ):
+        monkeypatch.setattr(
+            ImageBuilder, method,
+            lambda *args, _method=method, **kwargs: pytest.fail(f"{_method} ran"),
+        )
+    monkeypatch.setattr(
+        ImageBuilder, "_pull_base_image",
+        lambda self, layers_dir, os_name, arch: ([], BASE_CONFIG),
+    )
+
+    for run in ("cold", "warm"):
+        builder = ImageBuilder(BuildConfig(
+            context_dir=str(context), output_dir=str(tmp_path / run),
+            cache_dir=str(tmp_path / "cache"),
+            base_image="python:3.11-slim-bookworm", include_deps=True,
+            dependency_layer_strategy="explicit",
+            include_paths=["app.py"], stable_dependencies=["fixture-one"],
+        ))
+        assert builder.cache is not None
+        builder.build()
+
+    output = capsys.readouterr().out
+    assert output.count("Dependency layer cache bypassed") == 2
+    assert server.requests == [f"/artifacts/{wheel.name}", f"/artifacts/{wheel.name}"]
+
+
 def test_static_lock_rejects_inactive_sdist_only_entries(tmp_path):
     url = "https://files.example.invalid/fixture_one-1.0-py3-none-any.whl"
     context = _write_static_project(tmp_path, [_url_entry(url, "sha256:" + "1" * 64)])

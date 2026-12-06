@@ -41,7 +41,7 @@ Use `--include-deps`. Dependency selection follows this order:
 Explicit lockfile and requirements-file options are mutually exclusive.
 Poetry, Pipenv, PDM and uv locks are read without running their respective tools.
 Stale locks, unverifiable package sources or incompatible target selections fail
-closed. PDM static-URL locks and package/file URL rows are not supported.
+closed.
 With a `uv.lock`, `--extra NAME` (repeatable, or `[build] root-extras`) also
 stages selected project extras for each target; other sources reject extras.
 See [uv root extras](../README.md#uv-root-extras).
@@ -54,6 +54,27 @@ packages only and requires the same Python minor version as the target.
 See [configuration](../README.md#explicit-configuration) for supported selectors
 and [private package indexes](AUTHENTICATION.md#private-package-indexes) for
 credential handling.
+
+PDM locks must be created with `pdm lock --strategy static_urls`. Those locks
+record an HTTPS URL and hash for every artifact, so installation does not guess
+the artifact origin from an index. Recorded URLs cannot contain credentials,
+queries, fragments or placeholders, and redirects are rejected rather than
+followed. The static-URL downloader does not inject credentials, headers,
+cookies or query parameters. Private artifacts that require authentication are
+therefore unsupported in this mode. Signed URLs are also unsupported because
+query-bearing lock entries are rejected; use a stable public artifact URL or
+temporarily use filename-only index resolution where the index supports the
+existing authentication mechanisms.
+
+Legacy PDM filename-only locks fail closed because they record filenames but not
+where each artifact comes from. The temporary migration opt-out is
+`--allow-pdm-filename-only` or `[tool.pycontainer] allow_pdm_filename_only =
+true` (also accepted in `pycontainer.toml`'s `[build]` table). It preserves the
+old single-index-by-filename behavior and emits one deprecation warning per
+build. The opt-out is deprecated and will be removed in v0.5.0; relock with
+`pdm lock --strategy static_urls` instead. The flag and configuration value do
+not affect the dependency cache key, and the fail-closed check runs before any
+dependency-cache lookup.
 
 ## Base-image metadata matters
 

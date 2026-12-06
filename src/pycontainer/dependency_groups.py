@@ -180,11 +180,16 @@ def plan_groups(
     environment: Optional[Dict[str, Optional[str]]] = None,
     report: Callable[[str], None] = print,
 ) -> GroupPlan:
-    if selection.kind != "uv":
+    if not (
+        selection.kind == "uv"
+        or selection.kind == "pdm" and selection.static_urls
+    ):
         raise ValueError(
-            "Grouped dependency layers currently require a target-selected uv.lock; "
-            "other lock formats are not yet supported."
+            "Grouped dependency layers require a target-selected uv.lock or PDM "
+            "static_urls lock; other lock formats are not yet supported."
         )
+    if strategy == "history" and selection.kind != "uv":
+        raise ValueError("PDM grouped dependency layers support only the explicit strategy.")
     stable_names = tuple(sorted(canonical_name(name) for name in stable))
     frequent_names = tuple(sorted(canonical_name(name) for name in frequent))
     names = {package.name for package in selection.packages}

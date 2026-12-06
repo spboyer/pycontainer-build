@@ -34,11 +34,11 @@ from pycontainer.lockfiles import (
     LockSelection,
     _finalize,
     detect_lockfile,
-    load_lockfile,
+    load_lockfile as _load_lockfile,
     pdm_content_hash,
     pipfile_hash,
     poetry_content_hash,
-    preflight_lockfile,
+    preflight_lockfile as _preflight_lockfile,
     target_environment,
     verify_locked_installation,
 )
@@ -68,6 +68,18 @@ EXPECTED_311 = {
     "socksio": "1.0.0",
     "typing-extensions": "4.16.0",
 }
+
+
+def load_lockfile(context_dir, relative, environment, **options):
+    if Path(relative).name == "pdm.lock":
+        options.setdefault("allow_pdm_filename_only", True)
+    return _load_lockfile(context_dir, relative, environment, **options)
+
+
+def preflight_lockfile(context_dir, relative, **options):
+    if Path(relative).name == "pdm.lock":
+        options.setdefault("allow_pdm_filename_only", True)
+    return _preflight_lockfile(context_dir, relative, **options)
 
 
 def _copy(tmp_path, kind):
@@ -111,10 +123,10 @@ def test_lock_reader_uses_the_manifest_captured_for_roots(tmp_path, monkeypatch,
     original_manifest = manifest_path.read_text(encoding="utf-8")
     reader = getattr(lockfile_module, f"_load_{kind}")
 
-    def read_after_manifest_change(path, environment, context_dir, manifest=None):
+    def read_after_manifest_change(path, environment, context_dir, manifest=None, **options):
         manifest_path.write_text("[packages]\n", encoding="utf-8")
         try:
-            return reader(path, environment, context_dir, manifest)
+            return reader(path, environment, context_dir, manifest, **options)
         finally:
             manifest_path.write_text(original_manifest, encoding="utf-8")
 
@@ -899,11 +911,96 @@ def test_pdm_malformed_strategy_or_files_fail_closed(tmp_path, malformed):
         preflight_lockfile(context, Path("pdm.lock"))
 
 
-def test_pdm_filename_only_locks_are_unaffected(tmp_path):
+def test_pdm_filename_only_locks_fail_closed_by_default(tmp_path):
+    context = _copy(tmp_path, "pdm")
+
+    expected = (
+        "pdm.lock filename-only entries lack per-artifact provenance. "
+        "Use --allow-pdm-filename-only (config: allow_pdm_filename_only) as a temporary "
+        "opt-out, or relock with `pdm lock --strategy static_urls`."
+    )
+    with pytest.raises(LockfileError) as preflight_error:
+        _preflight_lockfile(context, Path("pdm.lock"))
+    with pytest.raises(LockfileError) as load_error:
+        _load_lockfile(context, Path("pdm.lock"), PY311)
+
+    assert str(preflight_error.value) == expected
+    assert str(load_error.value) == expected
+    assert not any(name in expected for name in EXPECTED_311)
+
+
+def test_pdm_filename_only_lock_temporary_opt_out_preserves_single_index(tmp_path):
     context = _copy(tmp_path, "pdm")
 
     preflight_lockfile(context, Path("pdm.lock"))
     assert _selected(load_lockfile(context, Path("pdm.lock"), PY311)) == EXPECTED_311
+
+
+@pytest.mark.parametrize("cache_state", ["cold", "warm"])
+def test_pdm_filename_only_gate_precedes_dependency_cache_lookup(
+    tmp_path, monkeypatch, cache_state
+):
+    context = _copy(tmp_path, "pdm")
+    (context / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    cache_dir = tmp_path / "cache"
+    if cache_state == "warm":
+        cache_dir.mkdir()
+        (cache_dir / "index.json").write_text(
+            '{"warm-dependency-entry": {"kind": "sentinel"}}\n', encoding="utf-8"
+        )
+    for method in ("_dependency_cache_key", "_cached_dependency_layer"):
+        monkeypatch.setattr(
+            ImageBuilder, method,
+            lambda *args, _method=method, **kwargs: pytest.fail(
+                f"{_method} consulted before the PDM gate"
+            ),
+        )
+    monkeypatch.setattr(
+        ImageBuilder, "_pull_base_image",
+        lambda self, layers_dir, os_name, arch: pytest.fail("base pull followed the PDM gate"),
+    )
+    builder = ImageBuilder(BuildConfig(
+        context_dir=str(context), output_dir=str(tmp_path / cache_state),
+        include_deps=True, allow_pdm_filename_only=False,
+        use_cache=True, cache_dir=str(cache_dir),
+    ))
+
+    with pytest.raises(LockfileError, match="--allow-pdm-filename-only"):
+        builder.build()
+
+
+@pytest.mark.parametrize(
+    "matrix_options",
+    [
+        {"platform": "linux/amd64,linux/arm64"},
+        {"python_versions": ["3.11", "3.12"]},
+    ],
+    ids=["platform-matrix", "python-matrix"],
+)
+def test_pdm_filename_only_opt_out_warns_once_per_build(
+    tmp_path, monkeypatch, caplog, matrix_options
+):
+    context = _copy(tmp_path, "pdm")
+    (context / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    builder = ImageBuilder(BuildConfig(
+        context_dir=str(context), output_dir=str(tmp_path / "output"),
+        include_deps=True, dry_run=True, allow_pdm_filename_only=True,
+        include_paths=["app.py"], **matrix_options,
+    ))
+    warning = (
+        "--allow-pdm-filename-only / allow_pdm_filename_only is deprecated and will be "
+        "removed in v0.5.0. The pdm.lock filename-only entries lack per-artifact provenance; "
+        "artifacts are resolved from the single index by filename, so the lock does not pin "
+        "where they come from."
+    )
+
+    with caplog.at_level(logging.WARNING, logger="pycontainer.builder"):
+        builder.build()
+
+    assert [
+        record.message for record in caplog.records
+        if record.message == warning
+    ] == [warning]
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
@@ -1500,7 +1597,9 @@ def test_pipenv_build_rejects_missing_target_transitive_dependency(tmp_path, mon
         registry=index.url,
     )
     index.add(context / "wheelhouse" / "marker_root-1.0-py3-none-any.whl")
-    builder = _builder(tmp_path, monkeypatch, context=context, include_deps=True)
+    builder = _builder(
+        tmp_path, monkeypatch, context=context, include_deps=True,
+    )
 
     with pytest.raises(LockfileError, match="marker-root.*missing-child"):
         builder.build()
@@ -1837,7 +1936,10 @@ files = [{{file = "{wheel.name}", hash = "sha256:{digest}"}}]
 ''',
         encoding="utf-8",
     )
-    builder = _builder(tmp_path, monkeypatch, context=context, include_deps=True)
+    builder = _builder(
+        tmp_path, monkeypatch, context=context, include_deps=True,
+        allow_pdm_filename_only=True,
+    )
 
     with pytest.raises(LockfileError, match="marker-root.*missing-child"):
         builder.build()
@@ -2982,7 +3084,10 @@ def test_dry_run_rejects_stale_lock_offline(tmp_path, kind, monkeypatch):
     manifest.write_text(manifest.read_text().replace("8.1", "8.2"))
     output = tmp_path / "out"
     builder = ImageBuilder(
-        BuildConfig(context_dir=str(context), output_dir=str(output), include_deps=True, dry_run=True)
+        BuildConfig(
+            context_dir=str(context), output_dir=str(output), include_deps=True, dry_run=True,
+            allow_pdm_filename_only=kind == "pdm",
+        )
     )
     monkeypatch.setattr(builder, "_pull_base_image", lambda *args: pytest.fail("dry-run pulled the base"))
 

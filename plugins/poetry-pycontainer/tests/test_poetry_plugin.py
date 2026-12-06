@@ -86,6 +86,7 @@ def test_command_maps_build_and_push_options(monkeypatch, tmp_path):
                     "sbom": "cyclonedx",
                     "dry_run": True,
                     "no_cache": True,
+                    "allow_pdm_filename_only": True,
                     "env": {"APP_MODE": "test"},
                     "labels": config_labels,
                     "user": "app",
@@ -149,6 +150,7 @@ def test_command_maps_build_and_push_options(monkeypatch, tmp_path):
     assert builder.config.generate_sbom == "cyclonedx"
     assert builder.config.dry_run is True
     assert builder.config.use_cache is False
+    assert builder.config.allow_pdm_filename_only is True
     assert builder.config.env == {"APP_MODE": "test"}
     assert builder.config.labels["custom.label"] == "kept"
     assert builder.config.user == ""

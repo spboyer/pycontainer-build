@@ -370,6 +370,27 @@ frequent-dependencies = ["frequent-from-file"]
     assert config.frequent_dependencies == ["frequent-cli"]
 
 
+@pytest.mark.parametrize("table", ["build", "tool.pycontainer"])
+def test_pdm_filename_only_cli_config_precedence(tmp_path, monkeypatch, table):
+    config_path = tmp_path / "pycontainer.toml"
+    key = "allow-pdm-filename-only" if table == "build" else "allow_pdm_filename_only"
+    config_path.write_text(f"[{table}]\n{key} = true\n")
+
+    configured = _capture_config(monkeypatch, ["build", "--config", str(config_path)])
+    assert configured.allow_pdm_filename_only is True
+
+    config_path.write_text(f"[{table}]\n{key} = false\n")
+    overridden = _capture_config(
+        monkeypatch,
+        ["build", "--config", str(config_path), "--allow-pdm-filename-only"],
+    )
+    assert overridden.allow_pdm_filename_only is True
+
+    monkeypatch.setattr(effective_config, "detect_python_version", lambda context: "3.12")
+    default = _capture_config(monkeypatch, ["build"])
+    assert default.allow_pdm_filename_only is False
+
+
 def test_cli_uses_build_config_defaults_without_a_config_file(monkeypatch):
     monkeypatch.setattr(effective_config, "detect_python_version", lambda context: "3.12")
 
