@@ -1,12 +1,14 @@
 """Tests for authentication providers."""
 import json, tempfile, os
 from pathlib import Path
+from pycontainer import fs_utils
 import pycontainer.auth as auth_module
 from pycontainer.auth import (
     EnvironmentAuthProvider,
     DockerConfigAuthProvider,
     AzureCLIAuthProvider,
     ChainAuthProvider,
+    FileTooLargeError,
     get_auth_for_registry,
     get_registry_auth,
 )
@@ -79,6 +81,26 @@ def test_docker_config_base64_decode():
         provider=DockerConfigAuthProvider(config_path)
         creds=provider.get_credentials('test.io')
         assert creds==('user','pass')
+
+def test_docker_config_utf8_credentials_round_trip(tmp_path):
+    config_path=tmp_path/'config.json'
+    expected=('synthetic-usér','synthetic-pässwörd-€')
+    config={
+        "auths":{
+            "registry.example":{
+                "username":expected[0],
+                "password":expected[1],
+            }
+        }
+    }
+    contents=json.dumps(config, ensure_ascii=False).encode('utf-8')
+    assert any(byte >= 0x80 for byte in contents)
+    assert b'\\u' not in contents
+    config_path.write_bytes(contents)
+
+    assert DockerConfigAuthProvider(config_path).get_credentials(
+        'registry.example'
+    )==expected
 
 def test_docker_config_password_is_not_a_bearer_token(tmp_path, monkeypatch):
     config_path=tmp_path/'config.json'
@@ -184,6 +206,81 @@ def test_azure_cli_provider_non_acr():
     assert creds is None
 
 import pytest
+
+def test_unreadable_docker_config_is_unavailable(tmp_path, monkeypatch):
+    config_path=tmp_path/'config.json'
+    config_path.write_text('{}', encoding='utf-8')
+
+    def unreadable(*args, **kwargs):
+        raise PermissionError("synthetic permission failure")
+
+    monkeypatch.setattr(auth_module, 'read_text_limited', unreadable)
+
+    assert DockerConfigAuthProvider(config_path).get_credentials('registry.example') is None
+
+def test_invalid_docker_config_utf8_is_unavailable_on_every_platform(
+    tmp_path, monkeypatch
+):
+    config_path=tmp_path/'config.json'
+    config_path.write_bytes(
+        b'{"auths":{"registry.example":{"username":"user","password":"\xff"}}}'
+    )
+    encodings=[]
+    original_read=auth_module.read_text_limited
+
+    def read_with_encoding(path, *args, **kwargs):
+        encodings.append(kwargs.get('encoding'))
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(auth_module, 'read_text_limited', read_with_encoding)
+
+    assert DockerConfigAuthProvider(config_path).get_credentials('registry.example') is None
+    assert encodings==['utf-8']
+
+def test_invalid_docker_config_json_is_unavailable(tmp_path):
+    config_path=tmp_path/'config.json'
+    config_path.write_text('{"auths":', encoding='utf-8')
+
+    assert DockerConfigAuthProvider(config_path).get_credentials('registry.example') is None
+
+@pytest.mark.parametrize('root', [[1], 'credentials', 1, True, None])
+def test_non_dictionary_docker_config_is_unavailable(tmp_path, root):
+    config_path=tmp_path/'config.json'
+    config_path.write_text(json.dumps(root), encoding='utf-8')
+
+    assert DockerConfigAuthProvider(config_path).get_credentials('registry.example') is None
+
+def test_oversized_docker_config_preserves_wrapped_cause(tmp_path, monkeypatch):
+    config_path=tmp_path/'config.json'
+    config_path.write_text('{}', encoding='utf-8')
+    monkeypatch.setattr(fs_utils, 'MAX_PROJECT_FILE_BYTES', 1)
+
+    with pytest.raises(
+        FileTooLargeError,
+        match='Docker credential file is too large to read safely',
+    ) as raised:
+        DockerConfigAuthProvider(config_path).get_credentials('registry.example')
+
+    cause=raised.value.__cause__
+    assert isinstance(cause, FileTooLargeError)
+    assert cause is not raised.value
+    assert str(cause)==f'{config_path} is larger than 1 bytes.'
+    assert str(cause) in str(raised.value)
+
+def test_unexpected_docker_config_error_propagates(tmp_path, monkeypatch):
+    config_path=tmp_path/'config.json'
+    config_path.write_text('{}', encoding='utf-8')
+    unexpected=RuntimeError('synthetic unexpected failure')
+
+    def fail_unexpectedly(*args, **kwargs):
+        raise unexpected
+
+    monkeypatch.setattr(auth_module, 'read_text_limited', fail_unexpectedly)
+
+    with pytest.raises(RuntimeError) as raised:
+        DockerConfigAuthProvider(config_path).get_credentials('registry.example')
+
+    assert raised.value is unexpected
 
 UNSCOPED_REGISTRIES=[
     'ghcr.io.example.com',

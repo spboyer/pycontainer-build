@@ -119,6 +119,9 @@ Reads `~/.docker/config.json`:
 - Handles both encoded and plain credentials
 - Tries multiple registry key formats
 - Returns decoded username/password as Basic credentials, never as a bearer token
+- Reads the config as UTF-8. Missing, unreadable, malformed, invalid UTF-8, and
+  non-object JSON configs provide no credentials. Oversized configs remain an
+  explicit error.
 
 #### `AzureCLIAuthProvider`
 For Azure Container Registry login servers (optionally with HTTPS port 443):
