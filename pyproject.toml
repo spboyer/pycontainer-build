@@ -28,7 +28,7 @@ build = [
   "build>=1.2.2,<2.0.0",
   "editables>=0.5,<1.0",
   "setuptools==84.2.1",
-  "twine>=6.2.0,<7",
+  "twine>=6.2.0,<8",
 ]
 poetry-plugin = [
   "cleo>=2.0.0,<3.0.0",
