@@ -40,7 +40,7 @@ hatch-plugin = [
 ]
 lint = [
     "pyright>=1.1.400,<2",
-    "ruff>=0.15,<0.16",
+    "ruff>=0.15,<0.18",
 ]
 
 [tool.pytest.ini_options]
