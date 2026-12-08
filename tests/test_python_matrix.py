@@ -829,6 +829,26 @@ def test_matrix_override_failure_reports_destination_without_retry(tmp_path, mon
     assert not any(call[1] in ("v1.2", "v1", "latest") for call in push.calls)
 
 
+def test_matrix_planned_push_rejects_tag_too_long_after_version_suffix(
+    tmp_path, monkeypatch
+):
+    build, _, _ = matrix(tmp_path, monkeypatch)
+    destination = "mirror.example/other/app:" + "x" * 128
+
+    with pytest.raises(ValueError, match="invalid tag"):
+        build.planned_push_targets(destination)
+
+
+def test_matrix_planned_push_rejects_generated_alias_collision(tmp_path, monkeypatch):
+    build, _, _ = matrix(tmp_path, monkeypatch, tags=["stable"])
+    destination = "mirror.example/other/app:stable-py3.11"
+
+    with pytest.raises(
+        ValueError, match="aliases collide with generated version tags"
+    ):
+        build.planned_push_targets(destination)
+
+
 @pytest.mark.parametrize("destination", [
     "mirror.example/other/app:" + "x" * 125,
     "mirror.example/other/app@sha256:" + "a" * 64,

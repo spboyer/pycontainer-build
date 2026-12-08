@@ -2,6 +2,15 @@
 
 This document shows how to use pycontainer-build to push images to various container registries.
 
+To inspect a push plan without publishing, add `--dry-run`. The command prints
+resolved and redacted targets but performs no authentication, network,
+registry-validation, cache, history or output work. A dry run is not evidence
+that credentials or the registry are usable.
+
+```bash
+pycontainer build --tag ghcr.io/your-username/myapp:v1.0.0 --push --dry-run
+```
+
 ## Prerequisites
 
 - pycontainer-build installed from the repository checkout root:

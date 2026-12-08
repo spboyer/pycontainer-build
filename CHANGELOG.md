@@ -10,6 +10,9 @@ All notable changes to this project are documented here.
   console-script argument and exit semantics, with static root/`src/` module
   resolution and actionable metadata errors for invalid or unresolvable
   declarations (#285).
+- `build --dry-run --push` now remains a no-mutation preview, reports resolved
+  redacted push targets without requiring authentication, and no longer claims
+  that an image was built, including Python version matrices (#286).
 
 ## 0.4.1 - 2026-12-05
 

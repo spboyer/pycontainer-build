@@ -329,3 +329,30 @@ class PythonMatrixBuilder:
                 if show_progress:
                     print(self.config.redact(f"Confirmed {operation.kind}: {operation.reference}"))
         return f"{repository}:{tag}"
+
+    def planned_push_targets(self, registry_url=None):
+        """Resolve matrix publication tags without registry or credential access."""
+        _reject_unsupported(self.config)
+        target = registry_url or self.config.tag
+        explicit = resolve_tags(target, [
+            parse_image_reference(ref)[2]
+            for ref in resolve_tags(self.config.tag, self.config.tags)[1:]
+        ])
+        aliases = resolve_tags(target, [
+            parse_image_reference(ref)[2] for ref in self.config.all_tags()[1:]
+        ])
+        version_refs = {
+            version: [f"{ref}-py{version}" for ref in explicit]
+            for version in self.children
+        }
+        suffixed = {ref for refs in version_refs.values() for ref in refs}
+        for ref in suffixed:
+            resolve_tags(ref)
+        if suffixed & set(aliases):
+            raise ValueError("Python matrix aliases collide with generated version tags.")
+        references = []
+        for version in self.children:
+            references.extend(version_refs[version])
+            if version == self.default:
+                references.extend(aliases)
+        return list(dict.fromkeys(references))

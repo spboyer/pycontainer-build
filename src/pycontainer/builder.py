@@ -1769,9 +1769,7 @@ class ImageBuilder:
                     return self._push_image(registry_url, auth_token, username, password, show_progress, snapshot, descriptor)
         return self._push_image(registry_url, auth_token, username, password, show_progress)
 
-    def _push_image(self, registry_url, auth_token, username, password, show_progress, output=None, descriptor=None):
-        output=output or Path(self.config.output_dir)
-        layers_dir=output/'blobs'/'sha256'
+    def _push_destination(self, registry_url=None):
         target=registry_url or self.config.tag
         if registry_url and self.config.tag_from_git:
             from .tags import replace_primary_tag
@@ -1792,6 +1790,21 @@ class ImageBuilder:
         for tag_ref in self.config.all_tags()[1:]:
             extra_tag=parse_image_reference(tag_ref)[2]
             if extra_tag not in push_tags: push_tags.append(extra_tag)
+        return target, registry, repo, push_tags
+
+    def planned_push_targets(self, registry_url=None):
+        """Resolve push references without checking credentials or contacting a registry."""
+        if hasattr(self, "_python_matrix"):
+            return self._python_matrix.planned_push_targets(registry_url)
+        target, registry, repo, push_tags = self._push_destination(registry_url)
+        del target
+        return [f"{registry}/{repo}:{tag}" for tag in push_tags]
+
+    def _push_image(self, registry_url, auth_token, username, password, show_progress, output=None, descriptor=None):
+        output=output or Path(self.config.output_dir)
+        layers_dir=output/'blobs'/'sha256'
+        target, registry, repo, push_tags = self._push_destination(registry_url)
+        tag = push_tags[0]
 
         signer=None
         attestor=None

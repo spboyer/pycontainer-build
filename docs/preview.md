@@ -79,6 +79,20 @@ instead of omitting it.
 
 No user code, `pip`, or container runtime is executed.
 
+## Build dry run
+
+`pycontainer build --dry-run` uses build configuration to report the planned
+base, platform, command, selected files and other locally verifiable settings.
+It does not pull a base image, stage dependencies, write output, history or
+cache data, or claim that an image was built.
+
+`--dry-run --push` is also accepted. It prints the resolved tag set that a
+subsequent push would target, redacts configured build-argument values, and
+does not read push credentials, authenticate, contact a registry or validate
+that the destination exists. It remains a build-plan preview, not evidence of
+successful registry publication. Python version matrices list every resolved
+version and alias target in the same no-mutation mode.
+
 ## Provenance
 
 File-level changes depend on identifying the baseline's application layer:

@@ -619,8 +619,6 @@ def main():
     push=devloop or getattr(args,"push",False)
     username=getattr(args,"username",None)
     password=getattr(args,"password",None)
-    if push and username and not (password or os.getenv('REGISTRY_PASSWORD')):
-        parser.error("--username requires --password or REGISTRY_PASSWORD.")
 
     registry_mirrors=_registry_mirror_overrides(parser, args.registry_mirrors)
 
@@ -774,6 +772,8 @@ def main():
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
+    if push and not cfg.dry_run and username and not (password or os.getenv('REGISTRY_PASSWORD')):
+        parser.error("--username requires --password or REGISTRY_PASSWORD.")
     if cfg.sign and not push:
         parser.error("--sign requires --push; local-only image signing is not supported.")
     if cfg.sign and cfg.dry_run:
@@ -844,7 +844,16 @@ def main():
                 parser, cfg.redact(str(exc)),
                 suppress_context=cfg._needs_build_argument_redaction(),
             )
-        print("Built:", cfg.redact(str(out)))
+        if cfg.dry_run:
+            if push:
+                try:
+                    targets = builder.planned_push_targets(push_target)
+                except (OSError, ValueError) as exc:
+                    parser.error(cfg.redact(str(exc)))
+                for target in targets:
+                    print("DRY RUN: Would push image to", cfg.redact(target))
+        else:
+            print("Built:", cfg.redact(str(out)))
 
         with ExitStack() as stack:
             if validate:

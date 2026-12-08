@@ -117,16 +117,17 @@ def test_validate_config_attributes_image_user(tmp_path, monkeypatch, capsys):
     assert "CLI option --image-user" in capsys.readouterr().err
 
 
-def test_legacy_user_abbreviation_still_selects_registry_username(monkeypatch, capsys):
+def test_legacy_user_abbreviation_dry_run_needs_no_registry_password(monkeypatch, capsys):
     monkeypatch.delenv("REGISTRY_PASSWORD", raising=False)
     monkeypatch.setattr(
         "sys.argv",
         ["pycontainer", "build", "--user", "synthetic", "--push", "--dry-run", "--tag", "audit:local"],
     )
-    with pytest.raises(SystemExit) as exc:
-        cli.main()
-    assert exc.value.code == 2
-    assert "--username requires --password" in capsys.readouterr().err
+    cli.main()
+    output = capsys.readouterr()
+    assert "Built:" not in output.out
+    assert "DRY RUN: Would push image to docker.io/library/audit:local" in output.out
+    assert not output.err
 
 
 def test_build_arguments_expand_and_redact(tmp_path):
