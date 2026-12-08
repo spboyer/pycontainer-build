@@ -49,6 +49,8 @@ Start with `docs/features.md`, `.github/workflows/tests.yml`, `.github/workflows
 
 Run applicable workflow checks or local equivalents and report exact outcomes before claiming completion. Never tag, publish, or merge without explicit authorization.
 
+Release, CI and automation steps are safe to re-run: a re-run after partial failure must not duplicate tags, releases, PRs or publishes, and each step checks existing state first. (adapted from pstack make-operations-idempotent, cursor/plugins@ecaecf2, MIT)
+
 ## Collaboration
 
 Before starting work, run `git rev-parse --show-toplevel` to find the repo root, or use the `TEAM ROOT` provided in the spawn prompt. All `.squad/` paths must be resolved relative to this root — do not assume CWD is the repo root (you may be in a worktree or subdirectory).
