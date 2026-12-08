@@ -50,7 +50,7 @@ python -m pip install --no-deps -e .
 uv pip install --no-deps -e .
 
 # Or run a pinned release with uvx (see docs/uv.md for all uv workflows)
-uvx --from git+https://github.com/spboyer/pycontainer-build@v0.4.1 pycontainer build --tag myapp:latest
+uvx --from git+https://github.com/spboyer/pycontainer-build@v0.4.2 pycontainer build --tag myapp:latest
 ```
 
 See [Run pycontainer-build with uv](docs/uv.md) for tool installs, project

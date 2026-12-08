@@ -1,6 +1,6 @@
 [project]
 name = "poetry-pycontainer"
-version = "0.4.1"
+version = "0.4.2"
 description = "Poetry plugin for building OCI container images with pycontainer-build"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -1,0 +1,37 @@
+---
+import ReleaseShell from '../../components/ReleaseShell.astro';
+import { base, repository } from '../../../site.config.mjs';
+---
+
+<ReleaseShell title="v0.4.2 release notes" description="pycontainer-build 0.4.2 fixes callable project scripts in src layouts and no-mutation dry-run push previews." pathname="releases/0.4.2/">
+  <header class="release-hero">
+    <p class="eyebrow">PATCH RELEASE / 2026-12-08</p>
+    <h1>v0.4.2<br /><em>Less guesswork.</em></h1>
+    <p class="release-deck">Two focused fixes: use the script your project declares, and keep a preview distinct from a completed build.</p>
+    <div class="release-meta">
+      <span>Core 0.4.2</span>
+      <span>Plugin metadata 0.4.2</span>
+      <span>Python 3.11+</span>
+    </div>
+  </header>
+
+  <div class="release-grid">
+    <article class="release-card">
+      <p class="eyebrow">PROJECT SCRIPTS</p>
+      <h2>Call the declared function, including in src layouts</h2>
+      <p>The first declared <code>[project.scripts]</code> callable now gets console-script argument and exit semantics. Selected root and <code>src/</code> modules are resolved statically; unsupported or unresolved declarations produce actionable errors rather than an unrelated <code>python -m app</code> fallback.</p>
+      <a class="text-link" href={`${repository}/issues/285`}>Issue #285</a>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">PUSH PREVIEW</p>
+      <h2>A dry run does not claim it built an image</h2>
+      <p><code>build --dry-run --push</code> previews resolved publication targets without authentication or artifact/registry mutation. It no longer prints <code>Built:</code>, including Python version matrices. A preview does not validate registry access or publish anything.</p>
+      <a class="text-link" href={`${repository}/issues/286`}>Issue #286</a>
+    </article>
+  </div>
+
+  <div class="release-links">
+    <a class="button primary" href={`${base}docs/integrations/uv/`}>Install a pinned release</a>
+    <a class="button dark" href={`${repository}/blob/main/CHANGELOG.md#042---2026-12-08`}>Read the changelog</a>
+  </div>
+</ReleaseShell>
