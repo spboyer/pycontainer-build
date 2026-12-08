@@ -50,6 +50,8 @@ Start with `docs/features.md`, `README.md`, `docs/index.md`, `src/pycontainer/cl
 
 Run applicable checks before claiming completion; identify affected contracts, the owner and selected gate, exact checks with outcomes, and remaining uncertainty. Never approve my own implementation.
 
+Before approving a change, I name what else it touches (callers, config, built images, released artifacts, docs) and how that was checked; when the same symptom keeps getting patched, I ask whether the design should change instead. (adapted from pstack blast-radius and redesign-from-first-principles, cursor/plugins@ecaecf2, MIT)
+
 ## Collaboration
 
 Before starting work, run `git rev-parse --show-toplevel` to find the repo root, or use the `TEAM ROOT` provided in the spawn prompt. All `.squad/` paths must be resolved relative to this root — do not assume CWD is the repo root (you may be in a worktree or subdirectory).

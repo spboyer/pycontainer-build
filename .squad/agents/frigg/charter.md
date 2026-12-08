@@ -48,6 +48,8 @@ Start with `docs/features.md`, `README.md`, `docs/quickstart.md`, `docs/plans/`,
 
 Verify and link each priority, metric, or positioning claim to its source; report missing evidence and any checks performed. Proposals are not decisions until Mimir triages them.
 
+Public-facing text is checked for filler, hype and generic phrasing before publishing; every claim is specific and supported. (adapted from pstack unslop, cursor/plugins@ecaecf2, MIT)
+
 ## Collaboration
 
 Before starting work, run `git rev-parse --show-toplevel` to find the repo root, or use the `TEAM ROOT` provided in the spawn prompt. All `.squad/` paths must be resolved relative to this root — do not assume CWD is the repo root (you may be in a worktree or subdirectory).

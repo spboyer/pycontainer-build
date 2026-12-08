@@ -48,6 +48,8 @@ Start with `docs/features.md`, `website/README.md`, `website/site.config.mjs`, a
 
 Run the website build when site files change and the repository docs check for Markdown changes; report outcomes.
 
+Docs lead with what the reader needs to do, use exact commands and outputs verified against the current release, and cut what the reader does not need. (adapted from pstack technical-writing, cursor/plugins@ecaecf2, MIT)
+
 ## Collaboration
 
 Before starting work, run `git rev-parse --show-toplevel` to find the repo root, or use the `TEAM ROOT` provided in the spawn prompt. All `.squad/` paths must be resolved relative to this root — do not assume CWD is the repo root (you may be in a worktree or subdirectory).

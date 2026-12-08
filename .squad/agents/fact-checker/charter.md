@@ -69,3 +69,7 @@ revision pairing.
 - **Preferred:** mai-code-2
 - **Rationale:** Independent claim and evidence verification.
 - **Fallback:** Follow `.squad/model-policy.md`; report an unavailable review model instead of silently substituting the author's model.
+
+## Completion Evidence
+
+A claim counts as verified only with the exact command or source that proves it, its actual output or quote, and the expected result. Anything else is reported as unverified, never as fact. (adapted from pstack interrogate, cursor/plugins@ecaecf2, MIT)

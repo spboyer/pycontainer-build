@@ -49,6 +49,8 @@ Run the relevant checks before claiming completion and report exact pytest selec
 
 User-facing behavior changes also need an executed runtime artifact — a container start log, `scripts/check_runtime_image.py` or another runtime-check output from the tested commit. Unit and layout tests alone do not complete them; if no runtime could run, say so and leave the change unverified.
 
+Tests assert observable behavior through public interfaces, not internals; a regression fix includes a test that fails before the fix and passes after. (adapted from pstack test-behavior-not-implementation, cursor/plugins@ecaecf2, MIT)
+
 ## Collaboration
 
 Before starting work, run `git rev-parse --show-toplevel` to find the repo root, or use the `TEAM ROOT` provided in the spawn prompt. All `.squad/` paths must be resolved relative to this root — do not assume CWD is the repo root (you may be in a worktree or subdirectory).

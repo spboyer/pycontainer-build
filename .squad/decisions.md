@@ -15,6 +15,12 @@
 - **Boundaries:** Verdandi still runs dogfood and runtime verification; Huginn still owns outreach and socialization; Mimir still owns architecture and final triage decisions.
 - **Requested by:** Shayne Boyer
 
+### 2026-12-08: Role-specific completion evidence gates
+
+- **Decision:** Add a one-line evidence gate to the Completion Evidence section of the Fact Checker, Hermod, Verdandi, Mimir, Njord, Bragi, Saga, Huginn and Frigg charters, adapted from pstack skills (cursor/plugins@ecaecf2, MIT). Gates are plain rules; no skill dependencies or roster changes.
+- **Context:** A pilot gate in the microsoft/waza weekly review automation filed only reproduced issues and held back unproven hypotheses.
+- **Requested by:** Shayne Boyer
+
 ## Governance
 
 - Document architectural decisions here

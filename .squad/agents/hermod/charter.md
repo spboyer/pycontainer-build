@@ -46,6 +46,8 @@ Start with `docs/features.md`, `src/pycontainer/cache.py`, `benchmarks/run_build
 
 Report benchmark commands, environment, and before/after numbers; never fabricate improvements.
 
+Any benchmark or performance number I report states how it was measured (command, inputs, sample size, environment), the baseline it is compared against, and why it moved. Numbers without that are labeled unexplained. (adapted from pstack explain-the-number and benchmark-checklist, cursor/plugins@ecaecf2, MIT)
+
 ## Collaboration
 
 Before starting work, run `git rev-parse --show-toplevel` to find the repo root, or use the `TEAM ROOT` provided in the spawn prompt. All `.squad/` paths must be resolved relative to this root — do not assume CWD is the repo root (you may be in a worktree or subdirectory).
