@@ -13,8 +13,8 @@ and runs the builder inside the project's environment. See the
 
 The `[tool.uv.sources]` entry pins pycontainer-build to a verified commit.
 For a released install, use a release tag such as
-`{ git = "https://github.com/spboyer/pycontainer-build", tag = "v0.4.1" }`, or
-the PyPI requirement `pycontainer-build==0.4.1` in the `dev` group.
+`{ git = "https://github.com/spboyer/pycontainer-build", tag = "v0.4.2" }`, or
+the PyPI requirement `pycontainer-build==0.4.2` in the `dev` group.
 
 ## Build
 

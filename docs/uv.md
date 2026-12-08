@@ -15,10 +15,10 @@ Always pin pycontainer-build to a release tag or a verified commit SHA, never a
 moving branch such as `main`. A pin makes builds repeatable and lets you review
 each upgrade.
 
-- **Current PyPI release:** `pycontainer-build==0.4.1`. PyPI publication starts
+- **Current PyPI release:** `pycontainer-build==0.4.2`. PyPI publication starts
   at 0.4.0; earlier versions are not
   on PyPI.
-- **Git tag:** `git+https://github.com/spboyer/pycontainer-build@v0.4.1`.
+- **Git tag:** `git+https://github.com/spboyer/pycontainer-build@v0.4.2`.
 - **Git commit:** `git+https://github.com/spboyer/pycontainer-build@<40-character SHA>`.
   Use a full SHA you have reviewed, not an abbreviated one.
 
@@ -32,10 +32,10 @@ Install once and run `pycontainer` from any directory:
 
 ```bash
 # From PyPI, 0.4.0 or later
-uv tool install pycontainer-build==0.4.1
+uv tool install pycontainer-build==0.4.2
 
 # Or from a release tag
-uv tool install git+https://github.com/spboyer/pycontainer-build@v0.4.1
+uv tool install git+https://github.com/spboyer/pycontainer-build@v0.4.2
 
 pycontainer build --tag myapp:latest
 ```
@@ -52,10 +52,10 @@ it:
 
 ```bash
 # From PyPI, 0.4.0 or later
-uvx --from pycontainer-build==0.4.1 pycontainer-build build --tag myapp:latest
+uvx --from pycontainer-build==0.4.2 pycontainer-build build --tag myapp:latest
 
 # From a release tag
-uvx --from git+https://github.com/spboyer/pycontainer-build@v0.4.1 pycontainer build --tag myapp:latest
+uvx --from git+https://github.com/spboyer/pycontainer-build@v0.4.2 pycontainer build --tag myapp:latest
 ```
 
 The distribution is named `pycontainer-build`, so from 0.4.0 the matching
@@ -69,10 +69,10 @@ Add the builder to a uv-managed project's `dev` dependency group:
 
 ```bash
 # From PyPI, 0.4.0 or later
-uv add --dev pycontainer-build==0.4.1
+uv add --dev pycontainer-build==0.4.2
 
 # Or from a release tag
-uv add --dev "pycontainer-build @ git+https://github.com/spboyer/pycontainer-build@v0.4.1"
+uv add --dev "pycontainer-build @ git+https://github.com/spboyer/pycontainer-build@v0.4.2"
 ```
 
 The git form records a `[tool.uv.sources]` entry. You can also write it by
@@ -83,7 +83,7 @@ hand:
 dev = ["pycontainer-build"]
 
 [tool.uv.sources]
-pycontainer-build = { git = "https://github.com/spboyer/pycontainer-build", tag = "v0.4.1" }
+pycontainer-build = { git = "https://github.com/spboyer/pycontainer-build", tag = "v0.4.2" }
 ```
 
 Use `rev = "<40-character SHA>"` instead of `tag` to pin a verified commit.
@@ -121,7 +121,7 @@ jobs:
         with:
           version: "0.13.6"
       - name: Build image layout
-        run: uvx --from pycontainer-build==0.4.1 pycontainer-build build --tag myapp:${{ github.sha }}
+        run: uvx --from pycontainer-build==0.4.2 pycontainer-build build --tag myapp:${{ github.sha }}
 ```
 
 To avoid relying on PyPI, use the git form with a verified commit:
