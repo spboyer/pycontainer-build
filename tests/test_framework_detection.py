@@ -1,5 +1,6 @@
 import json
 import logging
+import subprocess
 import sys
 import tarfile
 import traceback
@@ -15,7 +16,7 @@ from pycontainer.config import BuildConfig
 from pycontainer.dependencies import MAX_REQUIREMENTS_BYTES
 from pycontainer.framework import apply_framework_defaults, detect_framework
 from pycontainer.fs_utils import iter_files
-from pycontainer.project import default_include_paths
+from pycontainer.project import ProjectMetadataError, default_include_paths
 
 
 def write_file(context, name, content):
@@ -1740,6 +1741,181 @@ def image_config_from_build(tmp_path, monkeypatch, config, base_env=None):
 
     manifest = blob(index["manifests"][0]["digest"])
     return blob(manifest["config"]["digest"])["config"]
+
+
+@pytest.mark.parametrize(
+    ("module_file", "target"),
+    [
+        ("cli.py", "cli:main"),
+        ("src/demo/__init__.py", "demo:main"),
+        ("src/demo/cli.py", "demo.cli:commands.run"),
+    ],
+)
+def test_project_script_callable_builds_stdlib_launcher_and_resolves_source_root(
+    tmp_path, monkeypatch, module_file, target
+):
+    context = tmp_path / "context"
+    write_file(
+        context,
+        "pyproject.toml",
+        f'[project]\nname = "demo"\n[project.scripts]\ndemo = "{target}"\n',
+    )
+    write_file(context, module_file, "def main():\n    return 0\n")
+    config = BuildConfig(
+        context_dir=str(context),
+        output_dir=str(tmp_path / "image"),
+        use_cache=False,
+        workdir="/srv/demo",
+    )
+
+    image = image_config_from_build(
+        tmp_path, monkeypatch, config, base_env=["PYTHONPATH=/base/packages"]
+    )
+
+    assert image["Entrypoint"][:2] == ["python", "-c"]
+    assert image["Entrypoint"][3:] == [
+        "demo",
+        target.partition(":")[0],
+        target.partition(":")[2],
+    ]
+    expected_path = "/base/packages"
+    if module_file.startswith("src/"):
+        expected_path = "/srv/demo/src:/base/packages"
+    env = dict(item.split("=", 1) for item in image["Env"])
+    assert env["PYTHONPATH"] == expected_path
+
+
+def test_project_script_launcher_preserves_name_args_and_exit_status(tmp_path):
+    script = tmp_path / "cli.py"
+    script.write_text(
+        "import sys\n"
+        "class commands:\n"
+        "    @staticmethod\n"
+        "    def run():\n"
+        "        print(sys.argv[0])\n"
+        "        print('|'.join(sys.argv[1:]))\n"
+        "        return 7\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\n[project.scripts]\ndemo = "cli:commands.run"\n',
+        encoding="utf-8",
+    )
+    builder = ImageBuilder(BuildConfig(
+        context_dir=str(tmp_path),
+        include_paths=["cli.py", "pyproject.toml"],
+    ))
+
+    entrypoint = builder._entrypoint()
+    completed = subprocess.run(
+        [sys.executable, *entrypoint[1:], "first", "two words"],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert completed.returncode == 7
+    assert completed.stdout.splitlines() == ["demo", "first|two words"]
+
+
+def test_project_script_callable_clears_inherited_base_cmd(
+    tmp_path, monkeypatch
+):
+    context = tmp_path / "context"
+    write_file(
+        context,
+        "pyproject.toml",
+        '[project]\nname = "demo"\n[project.scripts]\ndemo = "cli:main"\n',
+    )
+    write_file(
+        context,
+        "cli.py",
+        "import sys\n"
+        "def main():\n"
+        "    print(sys.argv[0])\n"
+        "    print('|'.join(sys.argv[1:]))\n"
+        "    return 7\n",
+    )
+    config = BuildConfig(
+        context_dir=str(context),
+        output_dir=str(tmp_path / "image"),
+        use_cache=False,
+    )
+
+    image = image_config_from_build(tmp_path, monkeypatch, config)
+    entrypoint = image["Entrypoint"]
+    assert entrypoint[:2] == ["python", "-c"]
+    assert entrypoint[3:] == ["demo", "cli", "main"]
+
+    without_user_args = subprocess.run(
+        [sys.executable, *entrypoint[1:], *(image.get("Cmd") or [])],
+        cwd=context,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert without_user_args.returncode == 7
+    assert without_user_args.stdout.splitlines() == ["demo", ""]
+    assert not image.get("Cmd")
+
+    with_user_args = subprocess.run(
+        [sys.executable, *entrypoint[1:], "first", "two words"],
+        cwd=context,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert with_user_args.returncode == 7
+    assert with_user_args.stdout.splitlines() == ["demo", "first|two words"]
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["bad-module:main", "demo:bad-name", "demo::main", "demo:", ":main"],
+)
+def test_project_script_rejects_malformed_module_or_callable(tmp_path, target):
+    write_file(
+        tmp_path,
+        "pyproject.toml",
+        f'[project]\nname = "demo"\n[project.scripts]\ndemo = "{target}"\n',
+    )
+    write_file(tmp_path, "demo.py", "")
+
+    with pytest.raises(ProjectMetadataError, match="Project script.*valid.*identifier"):
+        ImageBuilder(BuildConfig(
+            context_dir=str(tmp_path),
+            include_paths=["pyproject.toml", "demo.py"],
+        ))._entrypoint()
+
+
+@pytest.mark.parametrize(
+    ("files", "include_paths", "message"),
+    [
+        ({"demo.py": ""}, ["pyproject.toml"], "not selected"),
+        ({}, ["pyproject.toml"], "not found"),
+        (
+            {"demo.py": "", "src/demo.py": ""},
+            ["pyproject.toml", "demo.py", "src/demo.py"],
+            "ambiguous",
+        ),
+    ],
+)
+def test_project_script_rejects_unresolved_callable_module(
+    tmp_path, files, include_paths, message
+):
+    write_file(
+        tmp_path,
+        "pyproject.toml",
+        '[project]\nname = "demo"\n[project.scripts]\ndemo = "demo:main"\n',
+    )
+    for name, content in files.items():
+        write_file(tmp_path, name, content)
+
+    with pytest.raises(ProjectMetadataError, match=message):
+        ImageBuilder(BuildConfig(
+            context_dir=str(tmp_path), include_paths=include_paths
+        ))._entrypoint()
 
 
 def test_gradio_default_preserves_an_inherited_bind_address(tmp_path, monkeypatch):
