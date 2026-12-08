@@ -5,6 +5,7 @@ import sys
 import pytest
 
 from pycontainer import cli, effective_config
+from pycontainer.builder import ImageBuilder
 from pycontainer.security import KUBERNETES_FRAGMENT, render_security_fragments
 
 
@@ -89,6 +90,112 @@ def test_cli_matrix_validation_fails_before_build(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         _capture_config(monkeypatch, ["build", "--python-version", "3.11,3.12", "--validate"])
     assert "--validate is not supported for Python version matrices" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("matrix", [False, True], ids=["single", "matrix"])
+@pytest.mark.parametrize("dry_run_source", ["cli", "config"])
+def test_dry_run_push_is_no_mutation_preview_without_auth(
+    tmp_path, monkeypatch, capsys, matrix, dry_run_source
+):
+    context = tmp_path / "context"
+    context.mkdir()
+    (context / "app.py").write_text("def main():\n    return 0\n")
+    (context / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\n[project.scripts]\ndemo = "app:main"\n'
+    )
+    output = tmp_path / "output"
+    output.mkdir()
+    sentinel = output / "sentinel.txt"
+    sentinel.write_text("keep me")
+    cache = tmp_path / "cache"
+    history = tmp_path / "history"
+    config = tmp_path / "pycontainer.toml"
+    matrix_settings = (
+        'python_versions = ["3.11", "3.12"]\ndefault_python_version = "3.12"\n'
+        if matrix else ""
+    )
+    dry_setting = "dry_run = true\n" if dry_run_source == "config" else ""
+    config.write_text(
+        "[build]\n"
+        'tag = "registry.example/team/app:${RELEASE}"\n'
+        'tags = ["stable"]\n'
+        f"record_history = true\nhistory_dir = \"{history.as_posix()}\"\n"
+        f"use_cache = true\ncache_dir = \"{cache.as_posix()}\"\n"
+        f"{matrix_settings}{dry_setting}"
+        '[build.build_args]\nRELEASE = "required"\n'
+    )
+    monkeypatch.setattr(
+        ImageBuilder, "push",
+        lambda *_args, **_kwargs: pytest.fail("dry run called push"),
+    )
+    monkeypatch.setattr(
+        ImageBuilder, "_pull_base_image",
+        lambda *_args, **_kwargs: pytest.fail("dry run pulled a base image"),
+    )
+    monkeypatch.setattr(
+        ImageBuilder, "_registry_client",
+        lambda *_args, **_kwargs: pytest.fail("dry run created a registry client"),
+    )
+    argv = [
+        "build", "--config", str(config), "--context", str(context),
+        "--output", str(output), "--build-arg", "RELEASE=private-release",
+        "--push", "--username", "preview-user",
+    ]
+    if dry_run_source == "cli":
+        argv.append("--dry-run")
+
+    _run_cli(monkeypatch, argv)
+
+    captured = capsys.readouterr()
+    output_text = captured.out + captured.err
+    assert "Built:" not in output_text
+    assert "Traceback" not in output_text
+    assert "private-release" not in output_text
+    assert "DRY RUN: Would push" in output_text
+    assert "registry.example/team/app:<redacted>" in output_text
+    assert sentinel.read_text() == "keep me"
+    assert list(output.iterdir()) == [sentinel]
+    assert not cache.exists()
+    assert not history.exists()
+
+
+def test_normal_build_keeps_built_output(monkeypatch, capsys):
+    class FakeImageBuilder:
+        def __init__(self, config):
+            self.config = config
+
+        def build(self):
+            return "registry.example/team/app:v1"
+
+    monkeypatch.setattr(cli, "ImageBuilder", FakeImageBuilder)
+
+    _run_cli(monkeypatch, ["build", "--tag", "registry.example/team/app:v1"])
+
+    assert capsys.readouterr().out == "Built: registry.example/team/app:v1\n"
+
+
+def test_dry_run_rejects_invalid_push_target_without_mutation(
+    tmp_path, monkeypatch, capsys
+):
+    output = tmp_path / "output"
+    output.mkdir()
+    sentinel = output / "sentinel.txt"
+    sentinel.write_text("keep me")
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(SystemExit) as error:
+        _run_cli(monkeypatch, [
+            "build", "--tag", "demo:local", "--output", str(output),
+            "--push", "--registry", "invalid target", "--dry-run",
+        ])
+
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert "Built:" not in captured.out
+    assert "Traceback" not in captured.err
+    assert "Image references must not include" in captured.err
+    assert list(output.iterdir()) == [sentinel]
+    assert sentinel.read_text() == "keep me"
 
 
 def test_cli_preserves_required_base_image_trust(tmp_path, monkeypatch):

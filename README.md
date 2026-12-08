@@ -97,6 +97,9 @@ pycontainer build --tag myapp:latest --platform linux/amd64
 # Dry-run to preview (verbose mode)
 pycontainer build --tag test:latest --dry-run --verbose
 
+# Preview resolved push targets without credentials, registry access or writes
+pycontainer build --tag ghcr.io/user/myapp:v1 --push --dry-run
+
 # Preview pruning old versions (dry run by default; --execute to delete)
 pycontainer registry prune ghcr.io/user/myapp --keep 5
 ```
@@ -1106,7 +1109,9 @@ error handling, and custom-directory inspection.
   `--image-user ""` inherits the base value. `--user` remains an abbreviation
   of the registry `--username` option
 - `--verbose` / `-v` — Detailed build progress
-- `--dry-run` — Preview build without creating artifacts
+- `--dry-run` — Preview build without creating artifacts. With `--push`, print
+  the resolved push targets (with configured values redacted) without
+  requiring credentials or contacting a registry
 - `--no-reproducible` — Disable deterministic builds
 - `--analyze-layers` — Write `layer-analysis.json` with per-layer sizes,
   repeated content and predicted squash savings
