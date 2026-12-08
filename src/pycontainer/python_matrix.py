@@ -341,9 +341,18 @@ class PythonMatrixBuilder:
         aliases = resolve_tags(target, [
             parse_image_reference(ref)[2] for ref in self.config.all_tags()[1:]
         ])
+        version_refs = {
+            version: [f"{ref}-py{version}" for ref in explicit]
+            for version in self.children
+        }
+        suffixed = {ref for refs in version_refs.values() for ref in refs}
+        for ref in suffixed:
+            resolve_tags(ref)
+        if suffixed & set(aliases):
+            raise ValueError("Python matrix aliases collide with generated version tags.")
         references = []
         for version in self.children:
-            references.extend(f"{ref}-py{version}" for ref in explicit)
+            references.extend(version_refs[version])
             if version == self.default:
                 references.extend(aliases)
         return list(dict.fromkeys(references))
