@@ -113,6 +113,24 @@ For API callers, `BuildConfig.exposed_ports` remains a mutable list. Leaving its
 default untouched permits detection and base-image inheritance; passing `[]`
 or explicitly clearing the list clears exposed ports.
 
+## Declared project scripts
+
+When framework detection does not select an entrypoint, pycontainer reads the
+first declaration in `[project.scripts]`. A module-only target retains the
+standard `python -m <module>` behavior. A `module:callable` target is generated
+as a standard-library Python launcher: the script name remains `sys.argv[0]`,
+remaining arguments are passed unchanged, and the process exits with the
+callable's return value.
+
+Module and dotted callable names must be valid Python identifiers. Callable
+modules are resolved statically from selected root or `src/` Python files or
+packages; project code is not imported on the build host. Missing, excluded and
+ambiguous local modules are configuration errors. A resolved `src/` root is
+added to image `PYTHONPATH` after staged dependencies and before configured or
+base-image paths, using the configured image working directory.
+
+Explicit `entrypoint` and `cmd` configuration still takes precedence.
+
 ## Jupyter authentication
 
 Jupyter authentication is not disabled and no token is baked into the image.

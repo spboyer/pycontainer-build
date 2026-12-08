@@ -1,4 +1,5 @@
-import configparser, logging, os, shlex, tomllib, re
+import configparser, keyword, logging, os, shlex, tomllib, re
+from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import List, Optional, Tuple
 from urllib.parse import unquote
@@ -25,6 +26,25 @@ class ProjectMetadataError(ValueError):
 
 class MissingRequirementsFileError(FileNotFoundError):
     """A requirements file referenced by project metadata is missing."""
+
+
+@dataclass(frozen=True)
+class ProjectEntrypoint:
+    command: List[str]
+    source_root: Optional[str] = None
+    clear_cmd: bool = False
+
+
+_CONSOLE_LAUNCHER = """import importlib
+import sys
+
+script, module, callable_path, *arguments = sys.argv[1:]
+callable_object = importlib.import_module(module)
+for attribute in callable_path.split("."):
+    callable_object = getattr(callable_object, attribute)
+sys.argv = [script, *arguments]
+sys.exit(callable_object())
+"""
 
 
 def _read_pyproject(path):
@@ -364,7 +384,25 @@ def detect_python_version(context_dir):
             if match: return match.group(1)
     return "3.11"
 
-def detect_entrypoint(context_dir, *, files=None):
+def _valid_dotted_identifier(value):
+    return bool(value) and all(
+        part.isidentifier() and not keyword.iskeyword(part)
+        for part in value.split(".")
+    )
+
+
+def _script_module_candidates(module, *, module_only=False):
+    relative = Path(*module.split("."))
+    package_file = relative / ("__main__.py" if module_only else "__init__.py")
+    local = (relative.with_suffix(".py"), package_file)
+    return tuple(
+        Path(source_root) / candidate
+        for source_root in (Path(), Path("src"))
+        for candidate in local
+    )
+
+
+def resolve_project_entrypoint(context_dir, *, files=None):
     ctx=Path(context_dir); py=ctx/'pyproject.toml'
     selected=None if files is None else {Path(path).as_posix() for path in files}
     if selected is None or "pyproject.toml" in selected:
@@ -379,19 +417,77 @@ def detect_entrypoint(context_dir, *, files=None):
             raise ProjectMetadataError("[project].scripts must be a TOML table.")
         if scripts:
             name,target=next(iter(scripts.items()))
-            if isinstance(target,str) and ":" not in target:
-                parts=target.split(".")
-                if selected is not None and all(part.isidentifier() for part in parts):
-                    module=Path(*parts)
-                    candidates=(module.with_suffix(".py"), module/"__main__.py")
-                    existing=[path for path in candidates if (ctx/path).is_file()]
-                    if existing and not any(path.as_posix() in selected for path in existing):
-                        raise ValueError(
-                            f"Entrypoint module {target!r} exists in the build context "
-                            "but is not selected; include it or specify an explicit entrypoint."
-                        )
-                return ["python","-m",target]
-    return ["python","-m","app"]
+            if not isinstance(target, str):
+                raise ProjectMetadataError(
+                    f"[project].scripts {name!r} must be a string."
+                )
+            module, separator, callable_path = target.partition(":")
+            if separator and target.count(":") != 1:
+                raise ProjectMetadataError(
+                    f"Project script {name!r} target {target!r} must use "
+                    "a valid dotted module and dotted callable identifier."
+                )
+            if not _valid_dotted_identifier(module):
+                raise ProjectMetadataError(
+                    f"Project script {name!r} module {module!r} must be "
+                    "a valid dotted identifier."
+                )
+            if separator and not _valid_dotted_identifier(callable_path):
+                raise ProjectMetadataError(
+                    f"Project script {name!r} callable {callable_path!r} must be "
+                    "a valid dotted identifier."
+                )
+
+            candidates = _script_module_candidates(module, module_only=not separator)
+            existing = [
+                path for path in candidates
+                if (ctx / path).is_file()
+            ]
+            chosen = (
+                [path for path in existing if selected is None or path.as_posix() in selected]
+            )
+            source_root = None
+            if separator:
+                if not existing:
+                    raise ProjectMetadataError(
+                        f"Project script {name!r} callable module {module!r} was not found "
+                        "as a root or src module/package; select the module or specify "
+                        "an explicit entrypoint."
+                    )
+                if existing and not chosen:
+                    paths = ", ".join(path.as_posix() for path in existing)
+                    raise ProjectMetadataError(
+                        f"Project script {name!r} callable module {module!r} exists "
+                        f"but is not selected ({paths}); include it or specify an "
+                        "explicit entrypoint."
+                    )
+                if len(chosen) != 1:
+                    paths = ", ".join(path.as_posix() for path in chosen)
+                    raise ProjectMetadataError(
+                        f"Project script {name!r} callable module {module!r} is ambiguous "
+                        f"because multiple selected files match it ({paths})."
+                    )
+                if chosen[0].parts and chosen[0].parts[0] == "src":
+                    source_root = "src"
+                return ProjectEntrypoint(
+                    ["python", "-c", _CONSOLE_LAUNCHER, str(name), module, callable_path],
+                    source_root,
+                    clear_cmd=True,
+                )
+
+            if chosen and len(chosen) == 1 and chosen[0].parts and chosen[0].parts[0] == "src":
+                source_root = "src"
+            if existing and not chosen and selected is not None:
+                raise ProjectMetadataError(
+                    f"Entrypoint module {target!r} exists in the build context "
+                    "but is not selected; include it or specify an explicit entrypoint."
+                )
+            return ProjectEntrypoint(["python", "-m", target], source_root)
+    return ProjectEntrypoint(["python", "-m", "app"])
+
+
+def detect_entrypoint(context_dir, *, files=None):
+    return resolve_project_entrypoint(context_dir, files=files).command
 
 def default_include_paths(
     context_dir,

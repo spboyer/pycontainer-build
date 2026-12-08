@@ -220,7 +220,8 @@ offline preparation, error behavior and the opt-in acceptance test.
 **Foundation & Registry** (Phases 0-1):
 - ✅ **Zero Docker dependencies** — Pure Python implementation
 - ✅ **Auto-detects Python project structure** — Finds `src/`, `app/`, entry points
-- ✅ **Infers entrypoints** — Reads `pyproject.toml` scripts, falls back to `python -m`
+- ✅ **Infers entrypoints** — Runs the first declared `pyproject.toml` module or
+  `module:function` script, then falls back to `python -m app`
 - ✅ **Creates OCI-compliant images** — Complete OCI image layout v1
 - ✅ **Command-line interface** — Simple `pycontainer build` workflow
 - ✅ **Programmatic API** — Use as a library in your tools
@@ -428,7 +429,11 @@ available in the [integration examples](examples/editor-task-runners/).
 By default, `pycontainer` auto-detects:
 
 - **Base image**: Python version from `requires-python` in `pyproject.toml` (e.g., `>=3.11` → `python:3.11-slim`)
-- **Entry point**: A detected framework, then a supported project script module or `python -m app`.
+- **Entry point**: A detected framework, then the first supported
+  `[project.scripts]` entry. `module:function` targets use a standard-library
+  launcher with console-script argument and exit semantics; module-only targets
+  retain `python -m <module>` behavior. With no declared script, the fallback is
+  `python -m app`.
   A configured `cmd` without an `entrypoint` keeps the base image's `Entrypoint`;
   explicit `entrypoint = []` and `cmd = []` clear the corresponding base values.
 - **Include paths**: `src/`, `app/`, `package/`, root Python files, and project metadata; notebook files are included when Jupyter is declared
@@ -1679,9 +1684,12 @@ Selected file symlinks must use a relative target and
 resolve to another selected file inside the context; dangling, cyclic, absolute,
 escaping or unselected targets are rejected. Directory links and Windows
 junctions are never traversed; an include root through one is rejected unless
-the root is already excluded. Automatic entrypoint discovery only reads a
-selected `pyproject.toml` and rejects an excluded local script module; use an
-explicit entrypoint if the intended module comes from elsewhere.
+the root is already excluded. Automatic entrypoint discovery only reads a selected `pyproject.toml`.
+Callable targets must resolve to one selected root or `src/` module or package;
+excluded, missing and ambiguous local modules fail with a metadata diagnostic.
+Their `src/` import root is prepended to the image `PYTHONPATH` after staged
+dependencies and before inherited paths. Use an explicit entrypoint if the
+intended module comes from elsewhere.
 
 ---
 

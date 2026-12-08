@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here.
 
+## Unreleased
+
+### Fixed
+
+- The first declared `[project.scripts]` callable now receives standard
+  console-script argument and exit semantics, with static root/`src/` module
+  resolution and actionable metadata errors for invalid or unresolvable
+  declarations (#285).
+
 ## 0.4.1 - 2026-12-05
 
 ### Fixed

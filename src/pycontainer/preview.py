@@ -312,7 +312,8 @@ def _planned_settings(builder: ImageBuilder, base_config: Optional[Dict]) -> Tup
     unknown = {f"Env.{name}" for name in DEPENDENCY_ENV} if cfg.include_deps else set()
     predicted = build_config_json(
         arch, os_name, image_env, cfg.workdir, entry, exposed_ports,
-        labels=cfg.labels, user=cfg.user, cmd=cfg.cmd, base_config=base_config,
+        labels=cfg.labels, user=cfg.user, cmd=builder._resolved_cmd(),
+        base_config=base_config,
         layer_diff_ids=[], stop_signal=cfg.stop_signal, volumes=cfg.volumes,
         generated_labels=builder.release_notes_labels, healthcheck=cfg.healthcheck,
     )["config"]

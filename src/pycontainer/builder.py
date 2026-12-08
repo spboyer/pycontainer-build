@@ -253,8 +253,8 @@ from .oci import (
     parse_platform,
 )
 from .project import (
-    CONDA_FILES, MissingRequirementsFileError, detect_conda_inputs, detect_entrypoint,
-    default_include_paths, find_dependencies,
+    CONDA_FILES, MissingRequirementsFileError, detect_conda_inputs,
+    default_include_paths, find_dependencies, resolve_project_entrypoint,
 )
 from .fs_utils import conda_prefix, relative_context_path
 from .framework import _configured_command, _environment_port, apply_framework_defaults
@@ -676,14 +676,24 @@ class ImageBuilder:
 
     def _entrypoint(self):
         # Like Docker, a configured cmd without entrypoint runs under the base Entrypoint.
+        self._project_entrypoint_source_root = None
+        self._project_entrypoint_clear_cmd = False
         if self.config.entrypoint is not None:
             return self.config.entrypoint
         if self.config.cmd is not None:
             return None
-        return detect_entrypoint(
+        resolved = resolve_project_entrypoint(
             self.config.context_dir,
             files={relative for _, relative in self.context_files},
         )
+        self._project_entrypoint_source_root = resolved.source_root
+        self._project_entrypoint_clear_cmd = resolved.clear_cmd
+        return resolved.command
+
+    def _resolved_cmd(self):
+        if getattr(self, "_project_entrypoint_clear_cmd", False):
+            return []
+        return self.config.cmd
 
     def _strip_type_stubs(self, site_packages: Path) -> List[str]:
         redact = self.config.redact
@@ -1288,7 +1298,11 @@ class ImageBuilder:
         detection = getattr(self.config, "_framework_detection", None)
 
         dependency_site = getattr(self, "_dependency_site_packages", False)
-        source_root = detection.source_root if detection and detection.name == "Celery" else None
+        source_roots = (
+            getattr(self, "_project_entrypoint_source_root", None),
+            detection.source_root if detection and detection.name == "Celery" else None,
+        )
+        source_root = next((root for root in source_roots if root), None)
         if dependency_site or source_root:
             prefix = self.config.workdir.rstrip("/") + "/.python"
             site_path = f"{prefix}/site-packages"
@@ -1325,7 +1339,7 @@ class ImageBuilder:
                         image_env.setdefault("JUPYTERLAB_DIR", f"{site_path}/share/jupyter/lab")
 
         cfg = build_config_json(arch,os_name,image_env,self.config.workdir,entry,exposed_ports,
-                                labels=self.config.labels,user=self.config.user,cmd=self.config.cmd,base_config=base_config,
+                                labels=self.config.labels,user=self.config.user,cmd=self._resolved_cmd(),base_config=base_config,
                                 layer_diff_ids=[layer.digest for layer in app_layers],
                                 stop_signal=self.config.stop_signal,volumes=self.config.volumes,
                                 generated_labels=self.release_notes_labels,
@@ -2144,8 +2158,9 @@ class ImageBuilder:
         else:
             entrypoint = " ".join(entrypoint) or "<cleared>"
         self._print(f"  Entrypoint: {entrypoint}")
-        if self.config.cmd is not None:
-            self._print(f"  Command: {' '.join(self.config.cmd) or '<cleared>'}")
+        cmd = self._resolved_cmd()
+        if cmd is not None:
+            self._print(f"  Command: {' '.join(cmd) or '<cleared>'}")
         if self.config.has_exposed_ports():
             ports = ", ".join(map(str, self.config.exposed_ports)) or "<cleared>"
             self._print(f"  Exposed Ports: {ports}")
