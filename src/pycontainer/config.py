@@ -437,6 +437,10 @@ def _container_path(value, field_name: str) -> str:
             f"{field_name} must be an absolute POSIX path without '..' segments, "
             "NUL characters or backslashes"
         )
+    if value != "/" and ("//" in value or "." in value.rstrip("/").split("/")):
+        raise ValueError(
+            f"{field_name} must be a normalized path without empty or '.' segments"
+        )
     if field_name == "dest" and any(ch in value for ch in "*?[]"):
         raise ValueError("dest must not contain glob metacharacters")
     return value
@@ -491,6 +495,12 @@ class StageConfig:
                 "base must be pinned with @sha256:<64 lowercase hex>; "
                 "tag-only references and other digest algorithms are not supported"
             )
+        from .registry_client import parse_image_reference
+
+        try:
+            parse_image_reference(self.base)
+        except ValueError as exc:
+            raise ValueError(f"base is not a valid image reference: {exc}") from None
 
 
 @dataclass(frozen=True)
@@ -580,6 +590,18 @@ def validate_stage_settings(
             )
         destinations[destination] = index
 
+    multi_target_specs: dict[tuple[str, str, str], int] = {}
+    for index, entry in enumerate(copy_from):
+        if entry.destination_key() is not None:
+            continue
+        spec = (entry.stage, entry.src, posixpath.normpath(entry.dest))
+        if spec in multi_target_specs:
+            raise ValueError(
+                f"copy_from[{index}] repeats copy_from[{multi_target_specs[spec]}]: "
+                f"{entry.src} -> {entry.dest}"
+            )
+        multi_target_specs[spec] = index
+
     for index, entry in enumerate(copy_from):
         if entry.destination_key() is not None or entry.src.endswith("/"):
             continue
@@ -601,6 +623,11 @@ def validate_stage_settings(
     }
     for index, entry in enumerate(copy_from):
         destination = entry.destination_key() or posixpath.normpath(entry.dest)
+        if entry.destination_key() is None and destination in file_destinations:
+            raise ValueError(
+                f"copy_from[{index}] directory destination {destination} is the file "
+                f"destination from copy_from[{file_destinations[destination]}]"
+            )
         ancestors = destination.split("/")[1:]
         for length in range(1, len(ancestors)):
             parent = "/" + "/".join(ancestors[:length])

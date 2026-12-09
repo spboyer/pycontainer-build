@@ -37,13 +37,14 @@ produce a warning.
 
 Stages are copy-only. `run`, `cmd`, `script`, `shell`, `entrypoint`, nested
 `copy_from`, and all other undeclared stage or copy keys are rejected. Stage
-bases must end in a `sha256` digest with 64 lowercase hexadecimal characters;
-a tag plus digest is accepted because the digest is authoritative.
+bases must be valid image references ending in a `sha256` digest with 64
+lowercase hexadecimal characters; a tag plus digest is accepted because the
+digest is authoritative.
 
 ## Paths and mapping
 
-`src` and `dest` are absolute POSIX paths. Backslashes, NUL characters and `..`
-segments are rejected. Destinations cannot be `/`, `/proc`, `/sys`, `/dev`, or
+`src` and `dest` are absolute, normalized POSIX paths. Backslashes, NUL
+characters, `..` and `.` segments, and empty segments such as `//` are rejected. Destinations cannot be `/`, `/proc`, `/sys`, `/dev`, or
 anything beneath those special trees.
 
 Globs are supported in the last segment of `src` only; `**` is not supported.
@@ -59,8 +60,9 @@ requires a destination ending in `/`. The intended mapping rules are:
 Configuration validation rejects two single-path entries with the same
 normalized destination, a glob whose pattern matches another entry's explicit
 destination in the same directory, and a file destination that is a parent of
-another destination. Globbed and trailing-slash (contents) sources may share a
-destination directory; whether their matches collide, and whether a source is a
+another destination, including a directory destination that equals it.
+Repeating the same globbed or contents copy is rejected. Globbed and
+trailing-slash (contents) sources may share a destination directory; whether their matches collide, and whether a source is a
 file, directory or symlink, is determined while reading the stage image and is
 therefore deferred to build time.
 

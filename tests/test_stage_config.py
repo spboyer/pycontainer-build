@@ -210,6 +210,10 @@ def test_unknown_copy_from_keys_are_rejected(tmp_path, key):
         ("/x", "/proc", "must not be"),
         ("/x", "/sys/kernel", "must not be"),
         ("/x", "/dev/null", "must not be"),
+        ("/x", "//proc/self", "normalized path"),
+        ("/x", "/./proc", "normalized path"),
+        ("/x", "/usr//bin/x", "normalized path"),
+        ("//x", "/x", "normalized path"),
         ("/x/*", "/usr/bin/tool", "requires dest to end"),
         ("/x/*", "/usr/bin/*", "dest must not contain"),
         ("/x/*/tool", "/usr/bin/", "last path segment"),
@@ -289,6 +293,22 @@ def test_duplicate_or_parent_file_destinations_are_rejected(tmp_path, extra):
         )
 
     assert "destination" in str(exc.value)
+
+
+@pytest.mark.parametrize("src", ["/lib/", "/lib/*.so"])
+def test_identical_multi_target_copies_are_rejected(tmp_path, src):
+    entry = f'[[build.copy_from]]\nstage = "tools"\nsrc = "{src}"\ndest = "/opt/"\n'
+    with pytest.raises(ConfigValidationError) as exc:
+        _resolve(
+            tmp_path,
+            'target = "final"\n'
+            f'[[build.stages]]\nname = "tools"\nbase = "repo@{DIGEST}"\n'
+            + entry
+            + entry,
+        )
+
+    assert "build.copy_from[1]" in str(exc.value)
+    assert "repeats copy_from[0]" in str(exc.value)
 
 
 def test_multi_target_sources_may_share_a_destination_directory(tmp_path):
