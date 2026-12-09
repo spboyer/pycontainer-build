@@ -4,6 +4,12 @@ This directory contains example applications demonstrating pycontainer-build int
 
 ## Available Examples
 
+### [Copy-only multi-stage uv app](./multi-stage-uv/)
+
+A minimal application that copies the `uv` binary from a digest-pinned
+`ghcr.io/astral-sh/uv` image into the final image. It demonstrates `target`,
+`stages`, and `copy_from`; stage `RUN` steps are not supported.
+
 ### [Editor and Task Runners](./editor-task-runners/)
 
 Project-scoped PyCharm, Vim, and Emacs commands, plus reusable GNU Make and

@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here.
 
+## 0.5.0 - 2026-12-09
+
+### Added
+
+- Add copy-only multi-stage builds through `stages` and `copy_from` configuration. A stage is a digest-pinned image, `target = "final"` is required, and stage indexes resolve independently for each build platform. When `base_image_trust` is configured, stage verification uses the same trust policy and fails closed for repositories outside that policy.
+- Merge all selected stage files, directories, and symlinks into one deterministic copy layer between dependency and application layers. Empty directory-contents copies still create their destination directory. The copy layer has its own platform-specific cache, and preview and `--dry-run` plans list declared stages and copies without pulling stage blobs.
+
+`RUN` steps are not supported yet; issue #22 remains open for executable multi-stage steps.
+
 ## 0.4.2 - 2026-12-08
 
 ### Fixed

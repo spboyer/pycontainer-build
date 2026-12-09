@@ -50,7 +50,7 @@ python -m pip install --no-deps -e .
 uv pip install --no-deps -e .
 
 # Or run a pinned release with uvx (see docs/uv.md for all uv workflows)
-uvx --from git+https://github.com/spboyer/pycontainer-build@v0.4.2 pycontainer build --tag myapp:latest
+uvx --from git+https://github.com/spboyer/pycontainer-build@v0.5.0 pycontainer build --tag myapp:latest
 ```
 
 See [Run pycontainer-build with uv](docs/uv.md) for tool installs, project
@@ -256,6 +256,7 @@ offline preparation, error behavior and the opt-in acceptance test.
 - ✅ **Layer merging** — Combines base image layers with application layers
 - ✅ **Config inheritance** — Merges env vars, labels, working dir from base images
 - ✅ **Dependency packaging** — Include pip packages from venv or requirements.txt
+- ✅ **Copy-only multi-stage builds** — Copy files from digest-pinned image stages into a final image; see [multi-stage builds](docs/multi-stage.md)
 - ✅ **Distroless detection** — Auto-handles shell-less base images
 
 **Production Features** (Phase 4):
