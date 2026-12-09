@@ -19,6 +19,10 @@ DEPENDENCY_LAYER_STRATEGIES = ("single", "explicit", "history")
 SIGNING_PROVIDERS = ("cosign", "notation")
 NOTATION_SIGNATURE_FORMATS = ("jws", "cose")
 MIN_PORT, MAX_PORT = 1, 65535
+MAX_OWNER_ID = 4294967295
+STAGE_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
+STAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
+COPY_MODE = re.compile(r"^0[0-7]{3}$")
 
 
 def validate_exposed_ports(ports):
@@ -424,10 +428,180 @@ def validate_root_extra_names(extras) -> List[str]:
     return sorted(canonical)
 
 
+def _container_path(value, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    if not value.startswith("/") or "\\" in value or "\0" in value or ".." in value.split("/"):
+        raise ValueError(
+            f"{field_name} must be an absolute POSIX path without '..' segments, "
+            "NUL characters or backslashes"
+        )
+    if field_name == "dest" and any(ch in value for ch in "*?[]"):
+        raise ValueError("dest must not contain glob metacharacters")
+    return value
+
+
+def _validate_src_glob(value: str) -> None:
+    if "**" in value:
+        raise ValueError("src globbing does not support '**'")
+    segments = value.split("/")
+    for segment in segments[:-1]:
+        if any(ch in segment for ch in "*?[]"):
+            raise ValueError("src globs are allowed only in the last path segment")
+    open_bracket = False
+    contents = []
+    for character in value:
+        if character == "[":
+            if open_bracket:
+                raise ValueError("src contains a malformed bracket expression")
+            open_bracket = True
+            contents = []
+        elif character == "]":
+            if not open_bracket or not contents or (
+                contents == ["!"] or contents == ["^"]
+            ):
+                raise ValueError("src contains a malformed bracket expression")
+            open_bracket = False
+        elif open_bracket:
+            contents.append(character)
+    if open_bracket:
+        raise ValueError("src contains a malformed bracket expression")
+
+
+@dataclass(frozen=True)
+class StageConfig:
+    name: str
+    base: str
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not STAGE_NAME.fullmatch(self.name):
+            raise ValueError(
+                "name must be a string matching ^[a-z][a-z0-9_-]{0,62}$"
+            )
+        if self.name == "final":
+            raise ValueError("name 'final' is reserved")
+        if not isinstance(self.base, str) or not STAGE_DIGEST.search(self.base):
+            raise ValueError(
+                "base must be pinned with @sha256:<64 lowercase hex>; "
+                "tag-only references and other digest algorithms are not supported"
+            )
+
+
+@dataclass(frozen=True)
+class CopyFromConfig:
+    stage: str
+    src: str
+    dest: str
+    owner: Optional[str] = None
+    mode: Optional[str] = None
+
+    def __post_init__(self):
+        if not isinstance(self.stage, str):
+            raise ValueError("stage must be a string")
+        src = _container_path(self.src, "src")
+        dest = _container_path(self.dest, "dest")
+        _validate_src_glob(src)
+        if dest == "/" or dest == "/proc" or dest.startswith("/proc/") or (
+            dest == "/sys" or dest.startswith("/sys/")
+        ) or dest == "/dev" or dest.startswith("/dev/"):
+            raise ValueError("dest must not be /, /proc, /sys, /dev or anything under them")
+        if (src.endswith("/") or any(ch in posixpath.basename(src.rstrip("/")) for ch in "*?[")) and not dest.endswith("/"):
+            raise ValueError("a src with a trailing '/' or glob requires dest to end with '/'")
+        if self.owner is not None:
+            parts = self.owner.split(":") if isinstance(self.owner, str) else []
+            if (
+                len(parts) != 2
+                or any(not re.fullmatch(r"[0-9]+", part) for part in parts)
+                or any(int(part) > MAX_OWNER_ID for part in parts)
+            ):
+                raise ValueError("owner must be 'uid:gid' with numeric values from 0 to 4294967295")
+        if self.mode is not None and (
+            not isinstance(self.mode, str) or not COPY_MODE.fullmatch(self.mode)
+        ):
+            raise ValueError(
+                "mode must be an octal string from 0000 through 0777"
+            )
+
+    def destination_key(self) -> str:
+        if (
+            self.dest.endswith("/")
+            and not self.src.endswith("/")
+            and not any(ch in posixpath.basename(self.src) for ch in "*?[")
+        ):
+            return posixpath.normpath(posixpath.join(self.dest, posixpath.basename(self.src)))
+        return posixpath.normpath(self.dest)
+
+
+def validate_stage_settings(
+    target: Optional[str],
+    stages: list[StageConfig],
+    copy_from: list[CopyFromConfig],
+) -> None:
+    """Validate relationships that span stage and copy entries."""
+    stage_names = [stage.name for stage in stages]
+    if len(stage_names) != len(set(stage_names)):
+        duplicates = sorted(
+            name for name in set(stage_names) if stage_names.count(name) > 1
+        )
+        raise ValueError(f"duplicate stage name: {duplicates[0]!r}")
+    if stages and target is None:
+        raise ValueError(
+            "target is required when stages are declared; add target = \"final\""
+        )
+    if target is not None and target != "final":
+        raise ValueError(
+            "target only supports \"final\" until source stages can be built"
+        )
+    declared = set(stage_names)
+    for entry in copy_from:
+        if entry.stage not in declared:
+            raise ValueError(f"copy_from.stage references unknown stage {entry.stage!r}")
+
+    destinations: dict[str, int] = {}
+    for index, entry in enumerate(copy_from):
+        destination = entry.destination_key()
+        if destination in destinations:
+            raise ValueError(
+                f"copy_from[{index}] has the same destination as "
+                f"copy_from[{destinations[destination]}]: {destination}"
+            )
+        destinations[destination] = index
+
+    file_destinations = {
+        entry.destination_key(): index
+        for index, entry in enumerate(copy_from)
+        if not entry.dest.endswith("/")
+    }
+    for index, entry in enumerate(copy_from):
+        destination = entry.destination_key()
+        ancestors = destination.split("/")[1:]
+        for length in range(1, len(ancestors)):
+            parent = "/" + "/".join(ancestors[:length])
+            if parent in file_destinations and file_destinations[parent] != index:
+                raise ValueError(
+                    f"copy_from[{index}] destination {destination} is below file "
+                    f"destination {parent} from copy_from[{file_destinations[parent]}]"
+                )
+
+
+def unused_stage_warnings(
+    stages: list[StageConfig], copy_from: list[CopyFromConfig]
+) -> list[tuple[int, str]]:
+    used = {entry.stage for entry in copy_from}
+    return [
+        (index, f"stage {stage.name!r} is declared but unused")
+        for index, stage in enumerate(stages)
+        if stage.name not in used
+    ]
+
+
 @dataclass
 class BuildConfig:
     tag: str = "local/test:latest"
     base_image: str = "python:3.11-slim"
+    target: Optional[str] = None
+    stages: list[StageConfig] = field(default_factory=list)
+    copy_from: list[CopyFromConfig] = field(default_factory=list)
     context_dir: str = "."
     workdir: str = "/app"
     entrypoint: Optional[List[str]] = None
@@ -740,6 +914,26 @@ class BuildConfig:
             self.insecure_registries
         )
         self.registry_mirrors = validate_registry_mirrors(self.registry_mirrors)
+        if not isinstance(self.stages, list) or not all(
+            isinstance(stage, (StageConfig, dict)) for stage in self.stages
+        ):
+            raise ValueError("stages must be a list of stage tables")
+        if not isinstance(self.copy_from, list) or not all(
+            isinstance(entry, (CopyFromConfig, dict)) for entry in self.copy_from
+        ):
+            raise ValueError("copy_from must be a list of copy tables")
+        try:
+            self.stages = [
+                item if isinstance(item, StageConfig) else StageConfig(**item)
+                for item in self.stages
+            ]
+            self.copy_from = [
+                item if isinstance(item, CopyFromConfig) else CopyFromConfig(**item)
+                for item in self.copy_from
+            ]
+        except (TypeError, ValueError) as exc:
+            raise ValueError(str(exc)) from None
+        validate_stage_settings(self.target, self.stages, self.copy_from)
         if self.registry_ca_file is not None:
             from .registry_client import create_registry_ssl_context
 

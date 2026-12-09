@@ -63,6 +63,8 @@ behavior.
   normalize to the same setting.
 - Conditional file-rule expressions, declared names and patterns, including
   inactive rules and the single-target restriction.
+- Digest-pinned [copy-only stage configuration](multi-stage.md), including
+  stage references, safe paths, ownership and mode. Unused stages are warnings.
 - Semantic checks shared with `build`: SBOM format, system package names, tag
   and base-image references, platform format, relative include/exclude and
   requirements paths, an existing context directory, distinct exposed ports

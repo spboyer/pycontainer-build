@@ -1,11 +1,18 @@
 """Configuration file loading and validation."""
+import re
 import types
 import tomllib
 from dataclasses import fields
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union, get_args, get_origin, get_type_hints
-from .config import BuildConfig, canonical_registry
+from .config import (
+    BuildConfig,
+    CopyFromConfig,
+    StageConfig,
+    canonical_registry,
+    validate_stage_settings,
+)
 from .fs_utils import read_bytes_limited
 from .build_args import redact_values, resolve_arguments
 from .metadata import validate_metadata
@@ -168,6 +175,128 @@ def _format_type(expected_type: Any) -> str:
     return getattr(expected_type, "__name__", str(expected_type))
 
 
+def _nested_setting(
+    value: Any, allowed: set[str], prefix: str, dataclass_type
+):
+    if not isinstance(value, dict):
+        raise ValueError(f"Invalid value for {prefix}: expected a table.")
+    normalized = {}
+    originals = {}
+    for key, item in value.items():
+        normalized_key = key.replace("-", "_")
+        if normalized_key in normalized:
+            raise ValueError(
+                f"{prefix} contains both {originals[normalized_key]!r} and {key!r}, "
+                f"which normalize to {normalized_key!r}."
+            )
+        normalized[normalized_key] = item
+        originals[normalized_key] = key
+    unknown = sorted(set(normalized) - allowed)
+    for key in unknown:
+        source = f"{prefix}.{key}"
+        if dataclass_type is StageConfig and key == "copy_from":
+            raise ValueError(f"{source}: unsupported stage-to-stage reference")
+        if dataclass_type is StageConfig and key == "run":
+            raise ValueError(
+                f"{source}: copy-only stages: RUN steps are not supported yet (see #22)"
+            )
+        raise ValueError(f"{source}: unknown setting")
+    try:
+        return dataclass_type(**normalized)
+    except (TypeError, ValueError) as exc:
+        message = str(exc)
+        field = next(
+            (
+                candidate
+                for candidate in sorted(allowed)
+                if message.startswith(candidate + " ")
+                or message.startswith(candidate + " must")
+                or message.startswith(candidate + " '")
+                or message.startswith(f"{candidate} contains")
+            ),
+            "",
+        )
+        missing = (
+            "name" if dataclass_type is StageConfig and "name" in message else
+            "base" if dataclass_type is StageConfig and "base" in message else
+            "stage" if dataclass_type is CopyFromConfig and "stage" in message else
+            "src" if dataclass_type is CopyFromConfig and "src" in message else
+            "dest" if dataclass_type is CopyFromConfig and "dest" in message else ""
+        )
+        key = field or missing
+        raise ValueError(f"{prefix}{'.' + key if key else ''}: {message}") from None
+
+
+def _normalize_stage_settings(config: Dict[str, Any], table: str) -> None:
+    root = table.strip("[]")
+    for key, item_type, allowed in (
+        (
+            "stages",
+            StageConfig,
+            {"name", "base"},
+        ),
+        (
+            "copy_from",
+            CopyFromConfig,
+            {"stage", "src", "dest", "owner", "mode"},
+        ),
+    ):
+        value = config.get(key, [])
+        if not isinstance(value, list):
+            raise ValueError(f"Invalid value for {root}.{key}: expected list[table].")
+        normalized = []
+        for index, entry in enumerate(value):
+            normalized.append(
+                _nested_setting(entry, allowed, f"{root}.{key}[{index}]", item_type)
+            )
+        config[key] = normalized
+
+    names = [stage.name for stage in config["stages"]]
+    seen = set()
+    for index, name in enumerate(names):
+        if name in seen:
+            raise ValueError(
+                f"{root}.stages[{index}].name: duplicate stage name {name!r}"
+            )
+        seen.add(name)
+    if config["stages"] and config.get("target") is None:
+        raise ValueError(
+            f'{root}.target: target is required when stages are declared; '
+            'add target = "final"'
+        )
+    if config.get("target") is not None and config.get("target") != "final":
+        raise ValueError(
+            f'{root}.target: target only supports "final" until source '
+            "stages can be built"
+        )
+    for index, entry in enumerate(config["copy_from"]):
+        if entry.stage not in seen:
+            raise ValueError(
+                f"{root}.copy_from[{index}].stage: copy_from.stage references "
+                f"unknown stage {entry.stage!r}"
+            )
+    try:
+        validate_stage_settings(
+            config.get("target"), config["stages"], config["copy_from"]
+        )
+    except ValueError as exc:
+        message = str(exc)
+        if message.startswith("duplicate stage"):
+            key = "stages"
+        elif message.startswith("target is"):
+            key = "target"
+        elif message.startswith("target only"):
+            key = "target"
+        elif "unknown stage" in message:
+            key = "copy_from"
+        elif message.startswith("copy_from["):
+            match = re.match(r"copy_from\[(\d+)\]", message)
+            key = f"copy_from[{match.group(1)}].dest" if match else "copy_from"
+        else:
+            key = "copy_from"
+        raise ValueError(f"{root}.{key}: {message}") from None
+
+
 def _validate_config(config: Dict[str, Any], table: str = BUILD_TABLE) -> None:
     valid_fields = {
         field.name for field in fields(BuildConfig)
@@ -184,6 +313,7 @@ def _validate_config(config: Dict[str, Any], table: str = BUILD_TABLE) -> None:
             f"Unknown {table} setting(s): {unknown}.{hints} Supported settings: {supported}."
         )
 
+    _normalize_stage_settings(config, table)
     type_hints = get_type_hints(BuildConfig)
     for key, value in config.items():
         if key == "validate":

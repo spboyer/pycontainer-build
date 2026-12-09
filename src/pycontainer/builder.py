@@ -821,6 +821,10 @@ class ImageBuilder:
         return timing.phase(name) if timing else nullcontext()
 
     def build(self):
+        if self.config.stages or self.config.copy_from:
+            raise ValueError(
+                "copy_from builds are not implemented yet in this build; see #22"
+            )
         self._pdm_filename_only_warning_emitted = False
         self.config.validate_git_tag()
         self.config.validate_build_platforms()

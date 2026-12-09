@@ -11,7 +11,7 @@ from .builder import parse_platform
 from .build_args import (
     EXPANDABLE_FIELDS, expand_field, known_argument_values, redact_values, resolve_arguments,
 )
-from .config import BuildConfig, validate_exposed_ports
+from .config import BuildConfig, unused_stage_warnings, validate_exposed_ports
 from .config_loader import (
     BUILD_TABLE,
     ConfigValidationError,
@@ -58,6 +58,16 @@ CLI_FLAGS = {
     "build_args": "--build-arg",
     "user": "--image-user",
 }
+
+
+def config_warnings(cfg: BuildConfig, table: Optional[str]) -> List[str]:
+    """Return source-qualified non-fatal configuration diagnostics."""
+    root = table.strip("[]") if table else "build"
+    return [
+        f"{root}.stages[{index}].name: {message}"
+        for index, message in unused_stage_warnings(cfg.stages, cfg.copy_from)
+    ]
+
 
 NOT_PERFORMED = (
     "registry: base image and remote cache availability, platform match, authentication and push",
