@@ -1,10 +1,8 @@
 # Copy-only multi-stage configuration
 
-**Status: configuration, validation and stage reader.** v0.5.0 configuration
-support and the stage filesystem reader (`pycontainer.stages`) are landed here;
-image build integration lands in the rest of the v0.5.0 stack. A real
-`pycontainer build` with stages currently stops with an explicit "not
-implemented yet" error rather than ignoring the copy declarations.
+**Status: supported for copy-only image builds.** v0.5.0 builds may resolve
+digest-pinned stages and copy files, directories and symlinks into the final
+image. Stages do not execute `RUN` steps.
 
 ## Configuration
 
@@ -70,9 +68,10 @@ therefore deferred to build time.
 ## Ownership and permissions
 
 `owner`, when present, is `uid:gid`; both values must be decimal integers from
-0 through 4294967295. Without `owner`, the copied source ownership is intended
-to be preserved, but that is not guaranteed to match users defined in the final
-image. Prefer an explicit numeric owner for predictable runtime permissions.
+0 through 4294967295. Without `owner`, copied source ownership is preserved. That ownership may not
+match users defined in the final image, so prefer an explicit numeric owner for
+predictable runtime permissions. In reproducible builds owner names are cleared;
+numeric IDs remain. An explicit owner always clears source user and group names.
 
 `mode` is a four-digit octal string from `0000` through `0777` and applies to
 regular files. Setuid, setgid and sticky bits are intentionally unsupported.
@@ -100,7 +99,10 @@ regular-file content to a private temporary directory.
   matching used for base images; a missing platform fails with the stage name,
   digest and available platforms. When `base_image_trust` is configured, the
   pinned stage digest must pass the same verification as the base image. Stage
-  resolution keeps its own state and never changes the base image.
+    resolution keeps its own state and never changes the base image. Because one
+    build trust policy names one repository, it is applied to a stage only when
+    that stage uses the configured repository. Other stage repositories are
+    resolved normally.
 - **Merged view.** Layers are applied in order and the last writer wins. OCI
   whiteouts (`.wh.<name>`) and opaque whiteouts (`.wh..wh..opq`) hide lower
   layers. Every layer's uncompressed digest must match the config `diff_ids`.
@@ -129,3 +131,27 @@ regular-file content to a private temporary directory.
   layer may decompress to at most 64 GiB.
 - **Conflicts.** Two entries that resolve to the same destination, or a copied
   non-directory that is a parent of another copied destination, fail.
+
+## Build integration
+
+All selected `copy_from` entries are written to one uncompressed, deterministic
+layer. It is placed after dependency layers and before the application layer.
+Declarations retain their order; members within a declaration are sorted by
+source path. Missing destination parents are added as directories. A destination
+whose lower-image ancestor is a symlink fails, as does a copy that changes the
+type of an existing lower-image path.
+
+The copy layer contributes one OCI history record that names every stage digest,
+source and destination. Builder-layer DiffIDs are the digests of their
+uncompressed tar bytes, and history is checked one-for-one against layers.
+Squashing includes the copy layer and replaces all builder-layer history with
+one squash record naming the copy sources.
+
+Copy-layer caching is platform-specific and separate from application-layer
+caching. Its key includes stage index and platform-manifest digests, normalized
+copy specifications, owner, mode, reproducibility and compression type.
+
+`--dry-run` and preview do not pull stage blobs, consult the cache, or write to a
+registry. Their plans list stages and copy declarations in order. Preview marks
+stage-copy provenance as not previewed while still comparing the final planned
+application layer.

@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 import zipfile
 
 from pycontainer.builder import ImageBuilder
-from pycontainer.config import BuildConfig
+from pycontainer.config import BuildConfig, CopyFromConfig, StageConfig
 
 EVIDENCE_SCHEMA = 1
 RUNTIME_MARKER = "pycontainer-runtime-dependency-ok"
@@ -34,6 +34,10 @@ LOCK_FIXTURE = Path(__file__).resolve().parents[1] / LOCK_FIXTURE_PATH
 STDOUT_LIMIT = 2000
 FIXTURE_REGISTRY = 'source = { registry = "https://pypi.org/simple" }'
 INDEX_PLATFORMS = ("linux/amd64", "linux/arm64")
+UV_STAGE_BASE = (
+    "ghcr.io/astral-sh/uv:0.9.17@"
+    "sha256:5cb6b54d2bc3fe2eb9a8483db958a0b9eebf9edff68adedb369df8e7b98711a2"
+)
 
 
 def require_executable(name):
@@ -43,12 +47,18 @@ def require_executable(name):
     return executable
 
 
-def create_dependency_wheel(wheelhouse):
+def create_dependency_wheel(wheelhouse, verify_uv=False):
     wheelhouse.mkdir(parents=True)
     wheel_path = wheelhouse / "runtime_fixture-1.0-py3-none-any.whl"
+    uv_check = (
+        '    import subprocess\n'
+        '    subprocess.run(["/usr/local/bin/uv", "--version"], check=True)\n'
+        if verify_uv else ""
+    )
     files = {
         "runtime_fixture/__init__.py": (
             "def main():\n"
+            f"{uv_check}"
             f"    print({RUNTIME_MARKER!r})\n"
             "    return 0\n"
         ).encode(),
@@ -415,6 +425,11 @@ def main(argv=None):
         action="store_true",
         help="Build an amd64/arm64 image index and import the native target",
     )
+    parser.add_argument(
+        "--copy-stage",
+        action="store_true",
+        help="Copy the pinned uv binary from a stage and verify it in the container",
+    )
     modes.add_argument(
         "--shell-command",
         action="store_true",
@@ -442,6 +457,14 @@ def main(argv=None):
                 parser.error(f"--multi-platform-index cannot be combined with {option}")
         if args.platform not in INDEX_PLATFORMS:
             parser.error("index check supports linux/amd64 and linux/arm64 only")
+    if args.copy_stage and (
+        args.multi_platform_index
+        or args.dependency_layer_only
+        or args.shell_command
+        or args.cmd_only
+        or args.dependency_fixture != "requirements"
+    ):
+        parser.error("--copy-stage requires a requirements full OCI startup")
 
     if args.shell is not None and not args.shell_command:
         parser.error("--shell requires --shell-command")
@@ -542,7 +565,7 @@ def run_check(args, evidence):
             entrypoint = ["python", "/app/app.py"]
         else:
             (context / "app.py").write_text("print('pycontainer-oci-runtime-ok')\n")
-            create_dependency_wheel(context / "wheelhouse")
+            create_dependency_wheel(context / "wheelhouse", verify_uv=args.copy_stage)
             (context / "requirements.txt").write_text(
                 "--no-index\n--find-links ./wheelhouse\nruntime-fixture==1.0\n"
             )
@@ -559,6 +582,23 @@ def run_check(args, evidence):
             include_paths=["app.py", "expected.json"] if args.dependency_fixture == "lockfile" else None,
             generate_sbom=not args.multi_platform_index,
             use_cache=False,
+            target="final",
+            stages=(
+                [StageConfig("tools", UV_STAGE_BASE)]
+                if args.copy_stage else []
+            ),
+            copy_from=(
+                [
+                    CopyFromConfig(
+                        "tools",
+                        "/uv",
+                        "/usr/local/bin/uv",
+                        owner="0:0",
+                        mode="0755",
+                    )
+                ]
+                if args.copy_stage else []
+            ),
         )
 
         builder = ImageBuilder(config)

@@ -1,10 +1,10 @@
 import copy, hashlib, json, os, re, shutil, tarfile, tempfile, logging, traceback
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from types import MemberDescriptorType
-from typing import Optional, List, Dict, Tuple
+from typing import Any, Optional, List, Dict, Tuple
 from .config import (
     BuildConfig, MULTI_PLATFORM_SCAN_ERROR, canonical_registry, _is_generated_label,
     validate_exposed_ports,
@@ -393,20 +393,85 @@ def write_app_files(tar, files, workdir: str, reproducible: bool, opener=None) -
 
 UNCOMPRESSED_LAYER_MEDIA_TYPE = "application/vnd.oci.image.layer.v1.tar"
 SQUASH_HISTORY_CREATOR = "pycontainer-build --squash"
+COPY_LAYER_CACHE_VERSION = 1
 
 
-def _append_squash_history(cfg: Dict, base_layer_count: int, source_layer_count: int) -> None:
+def _append_squash_history(
+    cfg: Dict,
+    base_layer_count: int,
+    source_layer_count: int,
+    copy_sources: Optional[List[str]] = None,
+) -> None:
     """Describe the squashed layer only when base history already aligns with its layers."""
     history = cfg.get("history")
     if not isinstance(history, list):
         return
     layered = [entry for entry in history if not (isinstance(entry, dict) and entry.get("empty_layer"))]
-    if len(layered) != base_layer_count:
+    if len(layered) not in (base_layer_count, base_layer_count + source_layer_count):
         return
-    history.append({
+    if len(layered) == base_layer_count + source_layer_count:
+        to_remove = source_layer_count
+        for index in range(len(history) - 1, -1, -1):
+            entry = history[index]
+            if not (isinstance(entry, dict) and entry.get("empty_layer")):
+                del history[index]
+                to_remove -= 1
+                if not to_remove:
+                    break
+    record = {
         "created_by": SQUASH_HISTORY_CREATOR,
         "comment": f"Squashed {source_layer_count} builder-created layers; base layers unchanged.",
-    })
+    }
+    if copy_sources:
+        record["comment"] += " Copy sources: " + "; ".join(copy_sources)
+    history.append(record)
+
+
+def _append_builder_history(
+    cfg: Dict, base_layer_count: int, builder_records: List[Dict]
+) -> None:
+    """Make the copy build's non-empty history align one-for-one with its layers."""
+    history = cfg.setdefault("history", [])
+    if not isinstance(history, list):
+        raise LayerIntegrityError("Base image history is not a list.")
+    layered = [
+        entry for entry in history
+        if not (isinstance(entry, dict) and entry.get("empty_layer"))
+    ]
+    if len(layered) > base_layer_count:
+        raise LayerIntegrityError(
+            "Base image has more non-empty history entries than filesystem layers."
+        )
+    for _ in range(base_layer_count - len(layered)):
+        history.append({
+            "created_by": "base image layer (history unavailable)",
+            "empty_layer": False,
+        })
+    history.extend(builder_records)
+
+
+def _verify_builder_image_consistency(
+    cfg: Dict, layers: List[OCILayer]
+) -> None:
+    history = cfg.get("history")
+    if not isinstance(history, list):
+        raise LayerIntegrityError("Copy build image history is unavailable.")
+    non_empty = [
+        entry for entry in history
+        if not (isinstance(entry, dict) and entry.get("empty_layer"))
+    ]
+    if len(non_empty) != len(layers):
+        raise LayerIntegrityError(
+            f"Image history has {len(non_empty)} non-empty entries for "
+            f"{len(layers)} filesystem layers."
+        )
+    for layer in layers[len(layers) - len(non_empty):]:
+        if layer.media_type == UNCOMPRESSED_LAYER_MEDIA_TYPE:
+            digest, _ = _hash_file(Path(layer.tar_path))
+            if digest != layer.digest:
+                raise LayerIntegrityError(
+                    f"Builder layer {layer.digest} hashes to {digest}."
+                )
 
 
 @dataclass
@@ -421,6 +486,8 @@ class PlatformImage:
     layers: List[OCILayer]
     app_layer_count: int
     base_exposed_ports: List[str] = field(default_factory=list)
+    dependency_layer_digests: List[str] = field(default_factory=list)
+    copy_layer_digest: Optional[str] = None
 
 
 def _read_verified_blob(layers_dir: Path, digest: str, size: int, description: str) -> bytes:
@@ -823,10 +890,6 @@ class ImageBuilder:
         return timing.phase(name) if timing else nullcontext()
 
     def build(self):
-        if self.config.stages or self.config.copy_from:
-            raise ValueError(
-                "copy_from builds are not implemented yet in this build; see #22"
-            )
         self._pdm_filename_only_warning_emitted = False
         self.config.validate_git_tag()
         self.config.validate_build_platforms()
@@ -1108,9 +1171,14 @@ class ImageBuilder:
             byproducts.append(slsa.descriptor(
                 f"manifest:{platform}", image.manifest_digest, {"configDigest": image.config_digest}
             ))
-            if image.app_layer_count>1:
+            for digest in image.dependency_layer_digests:
                 byproducts.append(slsa.descriptor(
-                    f"dependency-layer:{platform}", image.layers[-2].digest
+                    f"dependency-layer:{platform}", digest
+                ))
+            if image.copy_layer_digest:
+                byproducts.append(slsa.descriptor(
+                    f"stage-copy-layer:{platform}", image.copy_layer_digest,
+                    {"kind": "stage-copy-layer", "platform": platform},
                 ))
         if self._app_layer is not None:
             dependencies.append(slsa.descriptor(
@@ -1259,6 +1327,7 @@ class ImageBuilder:
         
         entry = self._image_entrypoint
         app_layers=[]
+        builder_history=[]
         if self.config.include_deps:
             with self._time_history_phase("dependencies"):
                 staging_config = target_libc_config(
@@ -1277,6 +1346,33 @@ class ImageBuilder:
                         layers_dir, base_config=staging_config, os_name=os_name, arch=arch,
                         variant=variant,
                     ))
+            builder_history.extend(
+                {
+                    "created_by": "pycontainer dependency layer",
+                    "empty_layer": False,
+                }
+                for _ in app_layers
+            )
+
+        copy_sources = []
+        dependency_layer_digests = [layer.digest for layer in app_layers]
+        copy_layer_digest = None
+        if self.config.copy_from:
+            base_diff_ids = ((base_config or {}).get("rootfs") or {}).get(
+                "diff_ids"
+            ) or []
+            if not isinstance(base_diff_ids, list):
+                raise LayerIntegrityError(
+                    "Base image rootfs.diff_ids is not a list."
+                )
+            lower_diff_ids = [*base_diff_ids, *(layer.digest for layer in app_layers)]
+            with self._time_history_phase("copy_from"):
+                copy_layer, copy_history, copy_sources = self._create_copy_layer(
+                    layers_dir, platform, [*base_layers, *app_layers], lower_diff_ids
+                )
+            app_layers.append(copy_layer)
+            builder_history.append(copy_history)
+            copy_layer_digest = copy_layer.digest
         
         # The application tar is byte-identical for every target, so build it once.
         # Conditional file rules are rejected for multi-target builds, so the
@@ -1285,6 +1381,10 @@ class ImageBuilder:
             with self._time_history_phase("application"):
                 self._app_layer=self._create_app_layer(layers_dir)
         app_layers.append(self._app_layer)
+        builder_history.append({
+            "created_by": "pycontainer application layer",
+            "empty_layer": False,
+        })
 
         source_layers=list(app_layers)
         squash_stats=None
@@ -1350,7 +1450,17 @@ class ImageBuilder:
                                 stop_signal=self.config.stop_signal,volumes=self.config.volumes,
                                 generated_labels=self.release_notes_labels,
                                 healthcheck=self.config.healthcheck)
-        if squash_stats is not None:
+        if self.config.copy_from:
+            base_records = len(base_layers)
+            if squash_stats is not None:
+                _append_builder_history(cfg, base_records, builder_history)
+                _append_squash_history(
+                    cfg, base_records, len(source_layers), copy_sources
+                )
+            else:
+                _append_builder_history(cfg, base_records, builder_history)
+            _verify_builder_image_consistency(cfg, all_layers)
+        elif squash_stats is not None:
             _append_squash_history(cfg, len(base_layers), len(source_layers))
         if variant:
             cfg["variant"]=variant
@@ -1380,6 +1490,12 @@ class ImageBuilder:
             layers=all_layers,
             app_layer_count=len(app_layers),
             base_exposed_ports=base_exposed_ports,
+            dependency_layer_digests=(
+                [] if squash_stats is not None else dependency_layer_digests
+            ),
+            copy_layer_digest=(
+                None if squash_stats is not None else copy_layer_digest
+            ),
         )
         if self.config.analyze_layers:
             self._layer_reports.append(analyze_platform(image, source_layers, squash_stats))
@@ -2161,6 +2277,18 @@ class ImageBuilder:
         if len(self.config.all_tags())>1:
             self._print(f"  Tags: {', '.join(self.config.all_tags())}")
         self._print(f"  Base Image: {self.config.base_image}")
+        if self.config.stages:
+            self._print("  Stages:")
+            for stage in self.config.stages:
+                self._print(f"    - {stage.name}: {stage.base}")
+            self._print("  Copy From:")
+            for index, spec in enumerate(self.config.copy_from):
+                detail = f" {spec.owner}" if spec.owner else ""
+                mode = f" mode={spec.mode}" if spec.mode else ""
+                self._print(
+                    f"    {index}: {spec.stage}:{spec.src} -> {spec.dest}"
+                    f"{detail}{mode}"
+                )
         if self.config.registry_mirrors:
             mirrors="; ".join(f"{k} -> {', '.join(v)}" for k,v in self.config.registry_mirrors.items())
             self._print(f"  Base Image Mirrors: {mirrors}")
@@ -3087,6 +3215,295 @@ class ImageBuilder:
             )
         finally:
             tmp.unlink(missing_ok=True)
+
+    def _stage_image_client(self, registry: str, repo: str, policy):
+        if policy is None:
+            return self._base_image_client(registry, repo)
+        if canonical_repository(registry, repo) != policy["repository"]:
+            return self._base_image_client(registry, repo)
+        if self.config.registry_mirrors.get(canonical_registry(registry), []):
+            raise TrustVerificationError(
+                "Required base-image trust cannot be combined with registry "
+                "mirrors for the stage registry."
+            )
+        auth = get_registry_auth(registry, include_generic_environment=False)
+        return self._registry_client(registry, repo, auth, policy)
+
+    def _copy_cache_key(
+        self, platform: str, stage_images: Dict[str, Any], platform_images: Dict[str, str]
+    ) -> str:
+        material = {
+            "version": COPY_LAYER_CACHE_VERSION,
+            "kind": "stage-copy-layer",
+            "platform": platform,
+            "stages": [
+                {
+                    "name": stage.name,
+                    "digest": stage.digest,
+                    "manifest": platform_images[stage.name],
+                }
+                for stage in stage_images.values()
+            ],
+            "copies": [asdict(spec) for spec in self.config.copy_from],
+            "reproducible": bool(self.config.reproducible),
+            "compression": UNCOMPRESSED_LAYER_MEDIA_TYPE,
+            "tar_format": tarfile.DEFAULT_FORMAT,
+            "tar_encoding": tarfile.ENCODING,
+        }
+        encoded = json.dumps(
+            material, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode()
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _merged_lower_filesystem(
+        self, layers: List[OCILayer], diff_ids: List[str]
+    ):
+        from .layer_inspect import Filesystem, LayerReport, read_layer
+
+        filesystem = Filesystem()
+        budget = [0]
+        if len(layers) != len(diff_ids):
+            raise LayerIntegrityError(
+                "Lower image layer count does not match its DiffID count."
+            )
+        for index, (layer, diff_id) in enumerate(zip(layers, diff_ids), 1):
+            report = LayerReport(
+                index, layer.digest, layer.media_type, layer.size, diff_id
+            )
+            records = read_layer(Path(layer.tar_path), report, budget)
+            filesystem.apply(report, records, keep_changes=False)
+        return filesystem
+
+    @staticmethod
+    def _check_copy_destinations(filesystem, entries) -> None:
+        from .stages import DIRECTORY, SYMLINK, StageError
+
+        for entry in entries:
+            path = entry.destination.lstrip("/")
+            parts = path.split("/")
+            for index in range(1, len(parts)):
+                ancestor = "/".join(parts[:index])
+                node = filesystem.lookup(ancestor)
+                if node is None:
+                    continue
+                if node.entry.kind == SYMLINK:
+                    raise StageError(
+                        f"copy_from[{entry.copy_index}] destination {entry.destination} "
+                        f"is beneath symlink /{ancestor} in the base/dependency image."
+                    )
+                if node.entry.kind != "dir":
+                    raise StageError(
+                        f"copy_from[{entry.copy_index}] destination {entry.destination} "
+                        f"is beneath non-directory /{ancestor} in the base/dependency image."
+                    )
+            existing = filesystem.lookup(path)
+            if existing is None:
+                continue
+            incoming_dir = entry.kind == DIRECTORY
+            existing_dir = existing.entry.kind == "dir"
+            if incoming_dir != existing_dir:
+                raise StageError(
+                    f"copy_from[{entry.copy_index}] destination {entry.destination} "
+                    f"changes existing type from {existing.entry.kind} to {entry.kind}."
+                )
+            if not incoming_dir and existing.entry.kind not in (
+                "file", "hardlink", "symlink"
+            ):
+                raise StageError(
+                    f"copy_from[{entry.copy_index}] destination {entry.destination} "
+                    f"changes unsupported existing type {existing.entry.kind}."
+                )
+
+    def _copy_cached_layer(self, layers_dir: Path, key: str):
+        cached = (
+            self.cache.get_entry(
+                key, record_source_files=self._records_cache_sources()
+            )
+            if self.cache else None
+        )
+        if cached:
+            digest, source = cached
+        elif self.remote_cache_from:
+            fetched = self.remote_cache_from.fetch(key, layers_dir)
+            if not fetched:
+                return None
+            digest, source, _ = fetched
+        else:
+            return None
+        final = layers_dir / _digest_filename(digest)
+        if final.is_symlink():
+            raise LayerIntegrityError(
+                f"Cached copy layer destination {final} is a symlink."
+            )
+        if final.is_file():
+            actual, size = _hash_file(final)
+            if actual == digest:
+                return OCILayer(UNCOMPRESSED_LAYER_MEDIA_TYPE, digest, size, str(final))
+        tmp = _create_temporary_file(layers_dir, "copy-cache")
+        try:
+            with source.open("rb") as origin, tmp.open("wb") as target:
+                shutil.copyfileobj(origin, target, _HASH_CHUNK_SIZE)
+                target.flush()
+                os.fsync(target.fileno())
+            actual, size = _hash_file(tmp)
+            if actual != digest:
+                raise LayerIntegrityError(
+                    f"Cached copy layer hashes to {actual}, not {digest}."
+                )
+            _publish_content_addressed(tmp, final, digest, size)
+            return OCILayer(
+                UNCOMPRESSED_LAYER_MEDIA_TYPE, digest, size, str(final)
+            )
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _write_copy_layer(
+        self, layers_dir: Path, entries, cache_key: str, lower_filesystem
+    ):
+        from .stages import DIRECTORY, FILE, StageError
+
+        tmp = _create_temporary_file(layers_dir, "copy-layer")
+        specs = {index: spec for index, spec in enumerate(self.config.copy_from)}
+        emitted: set[str] = set()
+        try:
+            with tarfile.open(tmp, "w") as archive:
+                for entry in entries:
+                    name = entry.destination.lstrip("/")
+                    parent_paths = [
+                        "/".join(name.split("/")[:index])
+                        for index in range(1, len(name.split("/")))
+                    ]
+                    for parent in parent_paths:
+                        if parent in emitted:
+                            continue
+                        existing = lower_filesystem.lookup(parent)
+                        if existing is not None and existing.entry.kind == "dir":
+                            emitted.add(parent)
+                            continue
+                        info = tarfile.TarInfo(parent)
+                        info.type = tarfile.DIRTYPE
+                        info.mode = 0o755
+                        info.uid = info.gid = 0
+                        info.uname = info.gname = ""
+                        info.mtime = 0
+                        archive.addfile(info)
+                        emitted.add(parent)
+
+                    info = tarfile.TarInfo(name)
+                    spec = specs[entry.copy_index]
+                    if entry.kind == FILE:
+                        info.type = tarfile.REGTYPE
+                        info.size = entry.content.size
+                    elif entry.kind == DIRECTORY:
+                        info.type = tarfile.DIRTYPE
+                    else:
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = entry.link_target or ""
+                    info.mode = entry.mode
+                    info.uid, info.gid = entry.uid, entry.gid
+                    info.uname, info.gname = entry.uname, entry.gname
+                    info.mtime = entry.mtime
+                    if spec.owner is not None:
+                        info.uid, info.gid = (
+                            int(value) for value in spec.owner.split(":", 1)
+                        )
+                        info.uname = info.gname = ""
+                    if self.config.reproducible:
+                        info.mtime = 0
+                        info.uname = info.gname = ""
+                    if info.type != tarfile.REGTYPE or entry.content is None:
+                        if info.type == tarfile.REGTYPE:
+                            raise StageError(
+                                f"copy_from[{entry.copy_index}] {entry.source} "
+                                "has no spooled regular-file content."
+                            )
+                        archive.addfile(info)
+                    else:
+                        with entry.content.open() as source:
+                            archive.addfile(info, source)
+                    emitted.add(name)
+            digest, size = _hash_file(tmp)
+            final = layers_dir / _digest_filename(digest)
+            _publish_content_addressed(tmp, final, digest, size)
+            layer = OCILayer(
+                UNCOMPRESSED_LAYER_MEDIA_TYPE, digest, size, str(final)
+            )
+            if self.cache:
+                self.cache.store_entry(cache_key, digest, final, [])
+            return layer
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _create_copy_layer(
+        self,
+        layers_dir: Path,
+        platform: str,
+        lower_layers: List[OCILayer],
+        lower_diff_ids: List[str],
+    ):
+        from .stages import check_destination_conflicts, read_entries, resolve_stage
+
+        stage_images = {}
+        platform_images = {}
+        copies_by_stage = {}
+        for index, spec in enumerate(self.config.copy_from):
+            copies_by_stage.setdefault(spec.stage, []).append((index, spec))
+        with ExitStack() as stack:
+            all_entries = []
+            for stage in self.config.stages:
+                if stage.name not in copies_by_stage:
+                    continue
+                policy = self.config.base_image_trust
+                registry, repository, _ = parse_image_reference(stage.base)
+                if policy is not None and canonical_repository(
+                    registry, repository
+                ) != policy["repository"]:
+                    policy = None
+                image = resolve_stage(
+                    stage,
+                    platform,
+                    layers_dir,
+                    lambda source_registry, source_repo, trust: self._stage_image_client(
+                        source_registry, source_repo, trust
+                    ),
+                    trust_policy=policy,
+                )
+                stage_images[stage.name] = image
+                platform_images[stage.name] = image.manifest_digest
+                copied = stack.enter_context(
+                    read_entries(
+                        image, copies_by_stage[stage.name], spool_dir=layers_dir
+                    )
+                )
+                all_entries.extend(copied.entries)
+            all_entries.sort(key=lambda entry: entry.copy_index)
+            check_destination_conflicts(all_entries)
+            lower_filesystem = self._merged_lower_filesystem(
+                lower_layers, lower_diff_ids
+            )
+            self._check_copy_destinations(lower_filesystem, all_entries)
+            cache_key = self._copy_cache_key(
+                platform, stage_images, platform_images
+            )
+            layer = self._copy_cached_layer(layers_dir, cache_key)
+            if layer is None:
+                layer = self._write_copy_layer(
+                    layers_dir, all_entries, cache_key, lower_filesystem
+                )
+            if self.remote_cache_to:
+                self.remote_cache_to.store(
+                    cache_key, layer.digest, Path(layer.tar_path), layer.size
+                )
+            copy_sources = [
+                f"{spec.stage}@{stage_images[spec.stage].digest} "
+                f"{spec.src} -> {spec.dest}"
+                for spec in self.config.copy_from
+            ]
+            created_by = "pycontainer copy_from " + "; ".join(copy_sources)
+            return layer, {
+                "created_by": created_by,
+                "empty_layer": False,
+            }, copy_sources
 
     def _create_app_layer(self, layers_dir, include_paths=None):
         ctx=Path(self.config.context_dir)
