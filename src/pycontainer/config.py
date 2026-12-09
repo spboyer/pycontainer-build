@@ -1,4 +1,5 @@
 from copy import deepcopy
+import fnmatch
 import posixpath
 import re
 import unicodedata
@@ -466,6 +467,11 @@ def _validate_src_glob(value: str) -> None:
             contents.append(character)
     if open_bracket:
         raise ValueError("src contains a malformed bracket expression")
+    for expression in re.findall(r"\[([^\]]*)\]", segments[-1]):
+        body = expression[1:] if expression[:1] in "!^" else expression
+        for start, end in re.findall(r"(.)-(.)", body):
+            if start > end:
+                raise ValueError("src contains a malformed bracket expression")
 
 
 @dataclass(frozen=True)
@@ -522,12 +528,17 @@ class CopyFromConfig:
                 "mode must be an octal string from 0000 through 0777"
             )
 
-    def destination_key(self) -> str:
-        if (
-            self.dest.endswith("/")
-            and not self.src.endswith("/")
-            and not any(ch in posixpath.basename(self.src) for ch in "*?[")
-        ):
+    def is_multi_target(self) -> bool:
+        """Whether src expands to several destination entries (glob or directory contents)."""
+        return self.src.endswith("/") or any(
+            ch in posixpath.basename(self.src) for ch in "*?["
+        )
+
+    def destination_key(self) -> Optional[str]:
+        """Return the single static destination path, or None for multi-target sources."""
+        if self.is_multi_target():
+            return None
+        if self.dest.endswith("/"):
             return posixpath.normpath(posixpath.join(self.dest, posixpath.basename(self.src)))
         return posixpath.normpath(self.dest)
 
@@ -560,6 +571,8 @@ def validate_stage_settings(
     destinations: dict[str, int] = {}
     for index, entry in enumerate(copy_from):
         destination = entry.destination_key()
+        if destination is None:
+            continue
         if destination in destinations:
             raise ValueError(
                 f"copy_from[{index}] has the same destination as "
@@ -567,13 +580,27 @@ def validate_stage_settings(
             )
         destinations[destination] = index
 
+    for index, entry in enumerate(copy_from):
+        if entry.destination_key() is not None or entry.src.endswith("/"):
+            continue
+        pattern = posixpath.basename(entry.src)
+        directory = posixpath.normpath(entry.dest)
+        for destination, other in destinations.items():
+            if posixpath.dirname(destination) == directory and fnmatch.fnmatchcase(
+                posixpath.basename(destination), pattern
+            ):
+                raise ValueError(
+                    f"copy_from[{index}] glob {entry.src} may write the same destination "
+                    f"as copy_from[{other}]: {destination}"
+                )
+
     file_destinations = {
         entry.destination_key(): index
         for index, entry in enumerate(copy_from)
-        if not entry.dest.endswith("/")
+        if entry.destination_key() is not None and not entry.dest.endswith("/")
     }
     for index, entry in enumerate(copy_from):
-        destination = entry.destination_key()
+        destination = entry.destination_key() or posixpath.normpath(entry.dest)
         ancestors = destination.split("/")[1:]
         for length in range(1, len(ancestors)):
             parent = "/" + "/".join(ancestors[:length])

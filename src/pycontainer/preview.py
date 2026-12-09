@@ -386,6 +386,8 @@ def preview_image(cfg: BuildConfig, baseline: str) -> Dict:
         raise PreviewError(
             "Preview does not support Python version matrices; use a single-version configuration."
         )
+    if cfg.stages or cfg.copy_from:
+        raise PreviewError("copy_from builds are not implemented yet in this build; see #22")
     platforms = cfg.target_platforms()
     if len(platforms) != 1:
         raise PreviewError("Preview requires a single target platform; select one with --platform.")

@@ -56,10 +56,13 @@ requires a destination ending in `/`. The intended mapping rules are:
 - a directory with a trailing slash contributes its contents;
 - each glob match contributes its basename under the destination directory.
 
-Configuration validation can detect equal statically normalized destinations
-and known parent-file conflicts. Whether a source is a file, directory, symlink
-or a glob match is determined while reading the stage image and is therefore
-deferred to build time.
+Configuration validation rejects two single-path entries with the same
+normalized destination, a glob whose pattern matches another entry's explicit
+destination in the same directory, and a file destination that is a parent of
+another destination. Globbed and trailing-slash (contents) sources may share a
+destination directory; whether their matches collide, and whether a source is a
+file, directory or symlink, is determined while reading the stage image and is
+therefore deferred to build time.
 
 ## Ownership and permissions
 

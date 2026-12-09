@@ -133,16 +133,24 @@ def test_unknown_stage_keys_are_rejected(tmp_path, key):
     assert f"build.stages[0].{key}: unknown setting" in str(exc.value)
 
 
-def test_run_has_specific_diagnostic(tmp_path):
+@pytest.mark.parametrize(
+    ("stage_extra", "copy_extra", "path"),
+    [
+        ('run = "make"\n', "", "build.stages[0].run"),
+        ("", 'run = "make"\n', "build.copy_from[0].run"),
+    ],
+)
+def test_run_has_specific_diagnostic(tmp_path, stage_extra, copy_extra, path):
     with pytest.raises(ConfigValidationError) as exc:
         _resolve(
             tmp_path,
             'target = "final"\n'
-            f'[[build.stages]]\nname = "tools"\nbase = "repo@{DIGEST}"\nrun = "make"\n',
+            f'[[build.stages]]\nname = "tools"\nbase = "repo@{DIGEST}"\n{stage_extra}'
+            f'[[build.copy_from]]\nstage = "tools"\nsrc = "/a"\ndest = "/b"\n{copy_extra}',
         )
 
     assert str(exc.value).endswith(
-        "build.stages[0].run: "
+        f"{path}: "
         "copy-only stages: RUN steps are not supported yet (see #22)"
     )
 
@@ -176,7 +184,7 @@ def test_copy_from_stage_must_be_declared(tmp_path):
     )
 
 
-@pytest.mark.parametrize("key", ["cmd", "run", "surprise"])
+@pytest.mark.parametrize("key", ["cmd", "surprise"])
 def test_unknown_copy_from_keys_are_rejected(tmp_path, key):
     with pytest.raises(ConfigValidationError) as exc:
         _resolve(
@@ -208,6 +216,7 @@ def test_unknown_copy_from_keys_are_rejected(tmp_path, key):
         ("/x/**", "/usr/bin/", "does not support '**'"),
         ("/x/[abc", "/usr/bin/", "malformed bracket"),
         ("/x/[]", "/usr/bin/", "malformed bracket"),
+        ("/x/[z-a]", "/usr/bin/", "malformed bracket"),
     ],
 )
 def test_copy_path_rejections(tmp_path, src, dest, message):
@@ -263,6 +272,7 @@ def test_owner_and_mode_rejections(tmp_path, owner, mode, message):
     [
         '[[build.copy_from]]\nstage = "tools"\nsrc = "/one"\ndest = "/app/x"\n',
         '[[build.copy_from]]\nstage = "tools"\nsrc = "/child"\ndest = "/app/x/y"\n',
+        '[[build.copy_from]]\nstage = "tools"\nsrc = "/bin/[a-z]"\ndest = "/app/"\n',
     ],
 )
 def test_duplicate_or_parent_file_destinations_are_rejected(tmp_path, extra):
@@ -279,6 +289,19 @@ def test_duplicate_or_parent_file_destinations_are_rejected(tmp_path, extra):
         )
 
     assert "destination" in str(exc.value)
+
+
+def test_multi_target_sources_may_share_a_destination_directory(tmp_path):
+    _, cfg = _resolve(
+        tmp_path,
+        'target = "final"\n'
+        f'[[build.stages]]\nname = "tools"\nbase = "repo@{DIGEST}"\n'
+        '[[build.copy_from]]\nstage = "tools"\nsrc = "/a/"\ndest = "/opt/"\n'
+        '[[build.copy_from]]\nstage = "tools"\nsrc = "/b/*.so"\ndest = "/opt/"\n'
+        '[[build.copy_from]]\nstage = "tools"\nsrc = "/c/tool"\ndest = "/opt/"\n',
+    )
+
+    assert len(cfg.copy_from) == 3
 
 
 def test_effective_config_serializes_normalized_entries(tmp_path):
@@ -343,3 +366,16 @@ def test_build_guard_fails_before_builder(tmp_path, monkeypatch, capsys):
         "copy_from builds are not implemented yet in this build; see #22"
         in capsys.readouterr().err
     )
+
+
+def test_preview_rejects_stage_copies(tmp_path):
+    from pycontainer.preview import PreviewError, preview_image
+
+    _, cfg = _resolve(
+        tmp_path,
+        'target = "final"\n'
+        f'[[build.stages]]\nname = "tools"\nbase = "repo@{DIGEST}"\n',
+    )
+
+    with pytest.raises(PreviewError, match="not implemented yet"):
+        preview_image(cfg, "local/base:latest")

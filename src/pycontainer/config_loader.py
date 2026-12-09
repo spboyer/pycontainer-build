@@ -196,7 +196,7 @@ def _nested_setting(
         source = f"{prefix}.{key}"
         if dataclass_type is StageConfig and key == "copy_from":
             raise ValueError(f"{source}: unsupported stage-to-stage reference")
-        if dataclass_type is StageConfig and key == "run":
+        if key == "run":
             raise ValueError(
                 f"{source}: copy-only stages: RUN steps are not supported yet (see #22)"
             )
