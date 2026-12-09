@@ -710,7 +710,11 @@ def _select(view: _View, copy_index: int, spec: CopyFromConfig, label: str) -> _
             selection.destinations[source] = root_dest or "/"
             if not contents:
                 selection.order.append(source)
-            for descendant in view.descendants(source):
+            descendants = list(view.descendants(source))
+            if contents and not descendants and root_dest:
+                # An empty contents copy still creates its destination directory.
+                selection.order.append(source)
+            for descendant in descendants:
                 relative = descendant[len(source) + 1:] if source else descendant
                 selection.allowed.add(descendant)
                 selection.destinations[descendant] = f"{root_dest}/{relative}"
