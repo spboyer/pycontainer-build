@@ -11,6 +11,10 @@ All notable changes to this project are documented here.
 
 `RUN` steps are not supported yet; issue #22 remains open for executable multi-stage steps.
 
+### Changed
+
+- The deprecated `allow_pdm_filename_only` opt-out (`--allow-pdm-filename-only`) is still accepted in 0.5.0. Its removal is now scheduled for v0.6.0, and the deprecation warning, CLI help, and docs say so.
+
 ## 0.4.2 - 2026-12-08
 
 ### Fixed

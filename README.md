@@ -604,7 +604,7 @@ pycontainer build \
 - `--allow-pdm-filename-only` — Temporarily allow a PDM lock without the
   `static_urls` strategy (`[build] allow_pdm_filename_only = true`, or
   `allow_pdm_filename_only` under `[tool.pycontainer]`). This deprecated opt-out
-  emits one warning and is removed in v0.5.0. Relock with
+  emits one warning and is removed in v0.6.0. Relock with
   `pdm lock --strategy static_urls` instead.
 - `--extra NAME` — Also stage the project's `NAME` optional-dependency extra
   from `uv.lock` (`[build] root-extras = ["NAME"]`). Repeat it to select
@@ -684,7 +684,7 @@ public artifact URL. Filename-only PDM locks fail unless the temporary
 `--allow-pdm-filename-only` opt-out is explicitly selected. That opt-out keeps
 the old single-index behavior. Artifacts are still hash-checked, but the lock
 does not prove their source; the build warns once and the opt-out is removed in
-v0.5.0. Grouped dependency layers never accept filename-only PDM locks.
+v0.6.0. Grouped dependency layers never accept filename-only PDM locks.
 
 The build context must be writable: temporary `.pycontainer-lockfile-*`
 directories hold generated requirements, are excluded from images, and are

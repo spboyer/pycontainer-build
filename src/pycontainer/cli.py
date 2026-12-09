@@ -293,7 +293,7 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
         "--allow-pdm-filename-only",
         action="store_true",
         default=None,
-        help="Temporarily allow PDM filename-only locks (deprecated; removed in v0.5.0)",
+        help="Temporarily allow PDM filename-only locks (deprecated; removed in v0.6.0)",
     )
     b.add_argument("--dependency-layer-strategy",choices=DEPENDENCY_LAYER_STRATEGIES,help="Dependency grouping strategy (default: single)")
     b.add_argument("--stable-dependency",dest="stable_dependencies",action="append",help="Assign a distribution to the stable group (repeatable)")
