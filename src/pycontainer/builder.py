@@ -3220,7 +3220,9 @@ class ImageBuilder:
         if policy is None:
             return self._base_image_client(registry, repo)
         if canonical_repository(registry, repo) != policy["repository"]:
-            return self._base_image_client(registry, repo)
+            raise TrustVerificationError(
+                "Stage repository does not match the required trust policy."
+            )
         if self.config.registry_mirrors.get(canonical_registry(registry), []):
             raise TrustVerificationError(
                 "Required base-image trust cannot be combined with registry "
@@ -3458,7 +3460,11 @@ class ImageBuilder:
                 if policy is not None and canonical_repository(
                     registry, repository
                 ) != policy["repository"]:
-                    policy = None
+                    raise TrustVerificationError(
+                        f"Stage {stage.name!r} repository does not match the required "
+                        "trust policy; base_image_trust covers one repository, so "
+                        "stages must use that repository while trust is required."
+                    )
                 image = resolve_stage(
                     stage,
                     platform,

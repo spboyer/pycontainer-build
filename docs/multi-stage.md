@@ -99,10 +99,9 @@ regular-file content to a private temporary directory.
   matching used for base images; a missing platform fails with the stage name,
   digest and available platforms. When `base_image_trust` is configured, the
   pinned stage digest must pass the same verification as the base image. Stage
-    resolution keeps its own state and never changes the base image. Because one
-    build trust policy names one repository, it is applied to a stage only when
-    that stage uses the configured repository. Other stage repositories are
-    resolved normally.
+  resolution keeps its own state and never changes the base image. Because one
+  build trust policy names one repository, a stage from any other repository
+  fails the build while trust is required rather than skipping verification.
 - **Merged view.** Layers are applied in order and the last writer wins. OCI
   whiteouts (`.wh.<name>`) and opaque whiteouts (`.wh..wh..opq`) hide lower
   layers. Every layer's uncompressed digest must match the config `diff_ids`.

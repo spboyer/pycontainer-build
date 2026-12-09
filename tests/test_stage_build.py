@@ -207,6 +207,23 @@ def test_all_copy_mappings_flow_through_builder(tmp_path, monkeypatch):
     ]
 
 
+def test_required_trust_rejects_stage_from_other_repository(tmp_path, monkeypatch):
+    from pycontainer.base_trust import TrustVerificationError
+
+    def resolve(stage, platform, layers_dir, client, trust_policy=None):
+        pytest.fail("stage must not resolve without trust verification")
+
+    install_images(monkeypatch, tmp_path, resolve)
+    policy = {
+        "provider": "cosign",
+        "repository": "docker.io/library/python",
+        "identity": "builder@example.com",
+        "issuer": "https://issuer.example",
+    }
+    with pytest.raises(TrustVerificationError, match="'tools' repository does not match"):
+        ImageBuilder(config(tmp_path, base_image_trust=policy)).build()
+
+
 def test_copy_layer_is_deterministic_and_cache_is_stage_manifest_sensitive(
     tmp_path, monkeypatch
 ):
