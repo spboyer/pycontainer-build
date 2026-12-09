@@ -3232,7 +3232,11 @@ class ImageBuilder:
         return self._registry_client(registry, repo, auth, policy)
 
     def _copy_cache_key(
-        self, platform: str, stage_images: Dict[str, Any], platform_images: Dict[str, str]
+        self,
+        platform: str,
+        stage_images: Dict[str, Any],
+        platform_images: Dict[str, str],
+        lower_parents: List[str],
     ) -> str:
         material = {
             "version": COPY_LAYER_CACHE_VERSION,
@@ -3247,6 +3251,9 @@ class ImageBuilder:
                 for stage in stage_images.values()
             ],
             "copies": [asdict(spec) for spec in self.config.copy_from],
+            # Parent directories already present below the copy layer are not
+            # re-emitted, so the layer bytes depend on this lower view.
+            "lower_parents": lower_parents,
             "reproducible": bool(self.config.reproducible),
             "compression": UNCOMPRESSED_LAYER_MEDIA_TYPE,
             "tar_format": tarfile.DEFAULT_FORMAT,
@@ -3275,6 +3282,18 @@ class ImageBuilder:
             records = read_layer(Path(layer.tar_path), report, budget)
             filesystem.apply(report, records, keep_changes=False)
         return filesystem
+
+    @staticmethod
+    def _existing_copy_parents(filesystem, entries) -> List[str]:
+        parents = set()
+        for entry in entries:
+            parts = entry.destination.lstrip("/").split("/")
+            for index in range(1, len(parts)):
+                parent = "/".join(parts[:index])
+                node = filesystem.lookup(parent)
+                if node is not None and node.entry.kind == "dir":
+                    parents.add(parent)
+        return sorted(parents)
 
     @staticmethod
     def _check_copy_destinations(filesystem, entries) -> None:
@@ -3489,7 +3508,10 @@ class ImageBuilder:
             )
             self._check_copy_destinations(lower_filesystem, all_entries)
             cache_key = self._copy_cache_key(
-                platform, stage_images, platform_images
+                platform,
+                stage_images,
+                platform_images,
+                self._existing_copy_parents(lower_filesystem, all_entries),
             )
             layer = self._copy_cached_layer(layers_dir, cache_key)
             if layer is None:

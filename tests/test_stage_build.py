@@ -60,10 +60,12 @@ def stage_image(tmp_path, raw, arch="amd64", digest=None, base_type=None):
     )
 
 
-def install_images(monkeypatch, tmp_path, resolver):
+def install_images(monkeypatch, tmp_path, resolver, base_members=None):
     base_raw = archive(
-        ("usr", tarfile.DIRTYPE, "", 0o755, (0, 0)),
-        ("usr/local", tarfile.DIRTYPE, "", 0o755, (0, 0)),
+        *(base_members or (
+            ("usr", tarfile.DIRTYPE, "", 0o755, (0, 0)),
+            ("usr/local", tarfile.DIRTYPE, "", 0o755, (0, 0)),
+        ))
     )
     base_blob = gzip.compress(base_raw, mtime=0)
     base_digest = sha(base_blob)
@@ -222,6 +224,31 @@ def test_required_trust_rejects_stage_from_other_repository(tmp_path, monkeypatc
     }
     with pytest.raises(TrustVerificationError, match="'tools' repository does not match"):
         ImageBuilder(config(tmp_path, base_image_trust=policy)).build()
+
+
+def test_copy_cache_key_tracks_lower_parent_directories(tmp_path, monkeypatch):
+    raw = archive(("bin/uv", tarfile.REGTYPE, b"uv", 0o755, (0, 0)))
+
+    def resolve(stage, platform, layers_dir, client, trust_policy=None):
+        return stage_image(layers_dir, raw)
+
+    common = dict(use_cache=True, cache_dir=str(tmp_path / "cache"))
+    install_images(monkeypatch, tmp_path, resolve)
+    first = ImageBuilder(config(tmp_path, **common))
+    first.build()
+    assert [name for name, _ in read_tar(first.layers[-2])] == [
+        "usr/local/bin", "usr/local/bin/uv"
+    ]
+
+    install_images(
+        monkeypatch, tmp_path, resolve,
+        base_members=(("usr", tarfile.DIRTYPE, "", 0o755, (0, 0)),),
+    )
+    second = ImageBuilder(config(tmp_path, output_dir=str(tmp_path / "output-2"), **common))
+    second.build()
+    assert [name for name, _ in read_tar(second.layers[-2])] == [
+        "usr/local", "usr/local/bin", "usr/local/bin/uv"
+    ]
 
 
 def test_copy_layer_is_deterministic_and_cache_is_stage_manifest_sensitive(
