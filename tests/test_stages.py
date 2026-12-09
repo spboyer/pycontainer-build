@@ -193,6 +193,21 @@ def test_symlinks_escaping_or_dangling_rejected(tmp_path, target, message):
         read(image, copy("/app/", "/opt/"))
 
 
+def test_symlink_may_traverse_outside_and_back_into_copied_set(tmp_path):
+    image = make_image(tmp_path, tar_bytes(d("app"), m("app/f", b"x"), sym("app/l", "../app/f")))
+    with read(image, copy("/app/", "/opt/")) as result:
+        assert summary(result)["/opt/l"].link_target == "f"
+
+
+def test_symlink_through_outside_symlink_is_rejected(tmp_path):
+    image = make_image(
+        tmp_path,
+        tar_bytes(d("app"), m("app/f", b"x"), sym("hop", "app"), sym("app/l", "../hop/f")),
+    )
+    with pytest.raises(StageError, match="escapes"):
+        read(image, copy("/app/", "/opt/"))
+
+
 def test_symlink_cycle_rejected(tmp_path):
     image = make_image(tmp_path, tar_bytes(d("app"), sym("app/a", "b"), sym("app/b", "a")))
     with pytest.raises(StageError, match="loops"):
@@ -359,8 +374,20 @@ def test_diff_id_mismatch_rejected(tmp_path):
         read(image, copy("/app/f", "/opt/"))
 
 
-# ---------------------------------------------------------------------------
-# resolve_stage
+def test_spool_pass_verifies_diff_id(tmp_path, monkeypatch):
+    image = make_image(tmp_path, tar_bytes(m("app/f", b"good"), m("app/g", b"tail")))
+    tampered = tar_bytes(m("app/f", b"evil"), m("app/g", b"tail"))
+    real_open = stages._open_layer
+    calls = []
+
+    def open_layer(layer):
+        calls.append(layer)
+        return real_open(layer) if len(calls) == 1 else io.BytesIO(tampered)
+
+    monkeypatch.setattr(stages, "_open_layer", open_layer)
+    with pytest.raises(StageError, match="DiffID"):
+        read(image, copy("/app/f", "/opt/"))
+    assert len(calls) == 2
 
 
 class FakeClient:

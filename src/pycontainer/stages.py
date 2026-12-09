@@ -736,17 +736,21 @@ def _resolve_link(view: _View, link_path: str, allowed: Set[str], what: str) -> 
         if part in ("", "."):
             continue
         if part == "..":
-            if not resolved:
-                raise StageError(f"{what} -> {target!r} escapes the copied source.")
-            resolved.pop()
+            if resolved:
+                resolved.pop()
         else:
             resolved.append(part)
         current = "/".join(resolved)
+        node = view.nodes.get(current)
         if current not in allowed:
-            if current in view.nodes or view.is_directory(current):
+            # Plain directories outside the copied set may be traversed; only the
+            # final target and any followed symlink must stay inside it.
+            more = any(item not in ("", ".") for item in pending)
+            if more and view.is_directory(current):
+                continue
+            if node is not None or view.is_directory(current):
                 raise StageError(f"{what} -> {target!r} escapes the copied source.")
             raise StageError(f"{what} -> {target!r} is dangling.")
-        node = view.nodes.get(current)
         if node is not None and node.kind == SYMLINK:
             hops += 1
             if hops > MAX_SYMLINK_HOPS:
@@ -858,8 +862,7 @@ def _spool(
                 raise StageError(f"{image.label} /{name} is truncated.")
             spooled[key] = SpooledContent(path, size, f"sha256:{hasher.hexdigest()}")
             remaining.discard(key)
-            if not remaining:
-                break
+        # No early exit: _iterate_layer must reach EOF to verify this pass's DiffID.
         if remaining:
             raise StageError(f"{image.label} layer {layer_index + 1} changed while reading.")
     return spooled
