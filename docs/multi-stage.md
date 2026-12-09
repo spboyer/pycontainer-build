@@ -1,9 +1,10 @@
 # Copy-only multi-stage configuration
 
-**Status: configuration and validation.** v0.5.0 configuration support is
-landed here, while stage reading and image build integration land in the rest of
-the v0.5.0 stack. A real `pycontainer build` with stages currently stops with an
-explicit "not implemented yet" error rather than ignoring the copy declarations.
+**Status: configuration, validation and stage reader.** v0.5.0 configuration
+support and the stage filesystem reader (`pycontainer.stages`) are landed here;
+image build integration lands in the rest of the v0.5.0 stack. A real
+`pycontainer build` with stages currently stops with an explicit "not
+implemented yet" error rather than ignoring the copy declarations.
 
 ## Configuration
 
@@ -79,12 +80,51 @@ regular files. Setuid, setgid and sticky bits are intentionally unsupported.
 ## Safety limits
 
 Configuration validation is offline and does not pull stage images. It cannot
-yet verify platform availability, a source match, symlink containment, copied
-type conflicts, tar-layer integrity, or the final merged destination
-filesystem. Those checks belong to the stage reader and build integration in
-the later PRs of the stack.
+verify platform availability, a source match, symlink containment, copied type
+conflicts, tar-layer integrity, or the final merged destination filesystem.
+Those checks belong to the stage reader, described below, which runs at build
+time.
 
-Digest pinning makes the source identity stable. Stage image content and copy
-results remain unavailable until build support lands, so validation success is
-not proof that a copy will succeed.
+Digest pinning makes the source identity stable. Until build integration lands,
+validation success is not proof that a copy will succeed.
 
+## Stage reader rules
+
+The reader never runs stage content and never extracts it onto the host; it
+streams layers from the verified blob store and spools only the selected
+regular-file content to a private temporary directory.
+
+- **Resolution.** The stage manifest is pulled by its pinned digest through the
+  build's registry auth, mirror and CA settings. From an index, the reader picks
+  the manifest for the build platform with the same exact `os/architecture/variant`
+  matching used for base images; a missing platform fails with the stage name,
+  digest and available platforms. When `base_image_trust` is configured, the
+  pinned stage digest must pass the same verification as the base image. Stage
+  resolution keeps its own state and never changes the base image.
+- **Merged view.** Layers are applied in order and the last writer wins. OCI
+  whiteouts (`.wh.<name>`) and opaque whiteouts (`.wh..wh..opq`) hide lower
+  layers. Every layer's uncompressed digest must match the config `diff_ids`.
+  `gzip` and uncompressed layers are supported; `zstd` layers need Python 3.14
+  or newer.
+- **Entry types.** Regular files, directories and symbolic links are copied.
+  Character and block devices, FIFOs and other special members fail the build
+  when selected. A hardlink to a regular file inside the copied source becomes a
+  regular-file copy; a hardlink to anything outside it fails.
+- **Symlinks.** Link targets, with absolute targets taken from the stage root,
+  must resolve inside the copied source within 40 hops. Escaping, dangling and
+  looping links fail. Copied links are rewritten relative to their destination.
+  A `src` whose last component is itself a symlink is copied as a link, not
+  followed. Symlinks in the ancestors of a member or of `src` are resolved inside
+  the stage root before matching, so a symlinked directory cannot redirect where
+  later members land.
+- **Modes.** Setuid and setgid regular files fail unless `copy_from.mode` sets an
+  explicit mode; setuid or setgid directories always fail.
+- **Tar hardening.** Member names are normalized to canonical POSIX paths.
+  Absolute names, `..` components, NUL or control characters, duplicate names in
+  one layer, and sparse members fail. PAX `path` and `linkpath` overrides go
+  through the same checks. Global PAX headers are ignored for member metadata.
+  Extended attributes, POSIX ACLs and other PAX metadata are dropped.
+- **Bounds.** A stage may contain at most 100,000 tar members across its layers,
+  and one stage read may copy at most 2 GiB of regular-file content.
+- **Conflicts.** Two entries that resolve to the same destination, or a copied
+  non-directory that is a parent of another copied destination, fail.
