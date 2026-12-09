@@ -50,6 +50,7 @@ from .registry_mirrors import MirroredPullClient
 
 MAX_STAGE_MEMBERS = 100_000
 MAX_STAGE_COPY_BYTES = 2 * 1024 * 1024 * 1024
+MAX_STAGE_LAYER_BYTES = 64 * 1024 * 1024 * 1024
 MAX_SYMLINK_HOPS = 40
 MAX_CHAINED_EXTENDED_HEADERS = 100
 
@@ -351,9 +352,13 @@ class _HashingReader:
     def __init__(self, raw: IO[bytes]):
         self.raw = raw
         self.hasher = hashlib.sha256()
+        self.total = 0
 
     def read(self, size: int = -1) -> bytes:
         data = self.raw.read(size)
+        self.total += len(data)
+        if self.total > MAX_STAGE_LAYER_BYTES:
+            raise StageError(f"layer exceeds {MAX_STAGE_LAYER_BYTES} uncompressed bytes.")
         self.hasher.update(data)
         return data
 

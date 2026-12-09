@@ -345,6 +345,13 @@ def test_copied_byte_cap(tmp_path, monkeypatch):
         read(image, copy("/app/", "/x/"))
 
 
+def test_uncompressed_layer_byte_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(stages, "MAX_STAGE_LAYER_BYTES", 1024)
+    image = make_image(tmp_path, tar_bytes(m("app/f", b"\0" * 4096)))
+    with pytest.raises(StageError, match="layer 1: layer exceeds 1024 uncompressed bytes"):
+        read(image, copy("/app/f", "/x/"))
+
+
 def test_diff_id_mismatch_rejected(tmp_path):
     image = make_image(tmp_path, tar_bytes(m("app/f", b"x")))
     image.config["rootfs"]["diff_ids"][0] = "sha256:" + "0" * 64

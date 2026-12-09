@@ -125,6 +125,7 @@ regular-file content to a private temporary directory.
   through the same checks. Global PAX headers are ignored for member metadata.
   Extended attributes, POSIX ACLs and other PAX metadata are dropped.
 - **Bounds.** A stage may contain at most 100,000 tar members across its layers,
-  and one stage read may copy at most 2 GiB of regular-file content.
+  and one stage read may copy at most 2 GiB of regular-file content. Each
+  layer may decompress to at most 64 GiB.
 - **Conflicts.** Two entries that resolve to the same destination, or a copied
   non-directory that is a parent of another copied destination, fail.
