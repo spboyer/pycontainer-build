@@ -942,7 +942,7 @@ class ImageBuilder:
                         ):
                             logger.warning(
                                 "--allow-pdm-filename-only / allow_pdm_filename_only is "
-                                "deprecated and will be removed in v0.5.0. The pdm.lock "
+                                "deprecated and will be removed in v0.6.0. The pdm.lock "
                                 "filename-only entries lack per-artifact provenance; artifacts "
                                 "are resolved from the single index by filename, so the lock does "
                                 "not pin where they come from."

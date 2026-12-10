@@ -24,6 +24,7 @@ export const groups = [
       ['docs/health-checks.md', 'docs/build/health-checks', 'Health-check metadata'],
       ['docs/multiple-tags.md', 'docs/build/multiple-tags', 'Multiple tags'],
       ['docs/layer-squashing.md', 'docs/build/layer-squashing', 'Layer squashing'],
+      ['docs/multi-stage.md', 'docs/build/multi-stage', 'Copy-only stages'],
       ['docs/inspection.md', 'docs/build/image-inspection', 'Image inspection'],
       ['docs/preview.md', 'docs/build/preview', 'Build preview'],
       ['docs/build-history.md', 'docs/build/history', 'Build history'],

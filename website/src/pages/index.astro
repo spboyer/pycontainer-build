@@ -29,7 +29,7 @@ const reading = [
   { title: 'Fit your existing workflow', text: 'GitHub Actions, Poetry, Hatch, Skaffold and Tilt.', link: docs('integrations/github-actions'), number: '04' },
 ];
 const buildCommand = 'pycontainer build --tag myapp:latest';
-const installCommands = 'python -m pip install pycontainer-build==0.4.2';
+const installCommands = 'python -m pip install pycontainer-build==0.5.0';
 ---
 
 <!doctype html>
@@ -123,7 +123,7 @@ const installCommands = 'python -m pip install pycontainer-build==0.4.2';
         </div>
         <div class="workflow-grid">
           <div class="install-panel">
-            <div class="command-label"><span>01 / INSTALL V0.4.2</span><button type="button" data-copy="install-command" aria-label="Copy installation command">Copy</button></div>
+            <div class="command-label"><span>01 / INSTALL V0.5.0</span><button type="button" data-copy="install-command" aria-label="Copy installation command">Copy</button></div>
             <pre><code id="install-command">{installCommands}</code></pre>
             <p>Python 3.11+ required. Pin a reviewed release for repeatable builds.</p>
           </div>

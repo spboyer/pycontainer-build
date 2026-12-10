@@ -73,7 +73,7 @@ true` (also accepted in `pycontainer.toml`'s `[build]` table). It preserves the
 old single-index-by-filename behavior: artifact hashes are still checked, but
 the lock does not prove where an artifact came from. The opt-out emits one
 deprecation warning per build and does not apply to grouped dependency layers.
-It is deprecated and will be removed in v0.5.0; relock with
+It is deprecated and will be removed in v0.6.0; relock with
 `pdm lock --strategy static_urls` instead. The flag and configuration value do
 not affect the dependency cache key, and the fail-closed check runs before any
 dependency-cache lookup.

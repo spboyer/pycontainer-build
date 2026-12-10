@@ -68,9 +68,9 @@ workflow sends a best-effort `pycontainer-released` repository dispatch to
 
 ```json
 {
-  "tag": "v0.4.2",
+  "tag": "v0.5.0",
   "sha": "40-hex release commit",
-  "version": "0.4.2"
+  "version": "0.5.0"
 }
 ```
 

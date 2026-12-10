@@ -53,7 +53,8 @@ requires a destination ending in `/`. The intended mapping rules are:
 - a file copied to a directory destination lands at `<dest>/<basename>`;
 - a file copied to another path lands exactly at that path;
 - a directory without a trailing slash keeps its own basename;
-- a directory with a trailing slash contributes its contents;
+- a directory with a trailing slash contributes its contents and still creates the
+  destination directory when empty;
 - each glob match contributes its basename under the destination directory.
 
 Configuration validation rejects two single-path entries with the same
@@ -84,8 +85,8 @@ conflicts, tar-layer integrity, or the final merged destination filesystem.
 Those checks belong to the stage reader, described below, which runs at build
 time.
 
-Digest pinning makes the source identity stable. Until build integration lands,
-validation success is not proof that a copy will succeed.
+Digest pinning makes the source identity stable, but validation success is not
+proof that a copy will succeed.
 
 ## Stage reader rules
 

@@ -1,0 +1,41 @@
+---
+import ReleaseShell from '../../components/ReleaseShell.astro';
+import { base, repository } from '../../../site.config.mjs';
+---
+
+<ReleaseShell title="v0.5.0 release notes" description="pycontainer-build 0.5.0 adds copy-only multi-stage builds with digest-pinned stages, trusted platform resolution and a separately cached copy layer." pathname="releases/0.5.0/">
+  <header class="release-hero">
+    <p class="eyebrow">FEATURE RELEASE / 2026-12-09</p>
+    <h1>v0.5.0<br /><em>Copy what you need.</em></h1>
+    <p class="release-deck">Bring selected files from verified image stages into the final image without a Dockerfile or a Docker daemon.</p>
+    <div class="release-meta">
+      <span>Core 0.5.0</span>
+      <span>Plugin metadata 0.5.0</span>
+      <span>Python 3.11+</span>
+    </div>
+  </header>
+
+  <div class="release-grid">
+    <article class="release-card">
+      <p class="eyebrow">PINNED STAGES</p>
+      <h2>Resolve the stage manifest for every target</h2>
+      <p>Declare digest-pinned images with <code>stages</code> and select their files with <code>copy_from</code>. Stage indexes resolve the exact platform just like base images. With base-image trust enabled, verification fails closed when a stage is outside the policy repository.</p>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">ONE COPY LAYER</p>
+      <h2>Keep stage content separate from your app</h2>
+      <p>All selected files become one deterministic layer after dependencies and before the application layer. The copy layer has its own platform-specific cache key, preserving incremental dependency and application caching.</p>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">COPY ONLY</p>
+      <h2>Preview the plan, not an execution</h2>
+      <p>Preview and <code>--dry-run</code> list declared stages and copy mappings without pulling stage blobs. Stage <code>RUN</code>, commands and entrypoints are intentionally unsupported; issue #22 remains open for executable stages.</p>
+      <a class="text-link" href={`${repository}/issues/22`}>Issue #22</a>
+    </article>
+  </div>
+
+  <div class="release-links">
+    <a class="button primary" href={`${base}docs/build/multi-stage/`}>Read the multi-stage guide</a>
+    <a class="button dark" href={`${repository}/blob/main/CHANGELOG.md#050---2026-12-09`}>Read the changelog</a>
+  </div>
+</ReleaseShell>

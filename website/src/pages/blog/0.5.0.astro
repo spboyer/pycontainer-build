@@ -1,0 +1,53 @@
+---
+import ReleaseShell from '../../components/ReleaseShell.astro';
+import { base, repository } from '../../../site.config.mjs';
+---
+
+<ReleaseShell title="Copy uv into a final image without running a stage" description="A practical walkthrough of digest-pinned, copy-only multi-stage builds in pycontainer-build 0.5.0." pathname="blog/0.5.0/">
+  <article class="release-prose">
+    <header class="release-hero">
+      <p class="eyebrow">RELEASE WALKTHROUGH / 2026-12-09</p>
+      <h1>Copy uv into the final image.<br /><em>Do not run the stage.</em></h1>
+      <p class="release-deck">Use an immutable upstream image as a file source, then keep the normal base, dependency and application layering.</p>
+    </header>
+
+    <section>
+      <h2>Start with an immutable source image</h2>
+      <p>The stage reference below includes both the upstream tag and its authoritative digest. pycontainer-build resolves the matching manifest from the index for each requested platform; it never selects a manifest by running the stage.</p>
+      <pre><code>[build]
+target = "final"
+base_image = "python:3.11-slim"
+entrypoint = ["python", "/app/app.py"]
+
+[[build.stages]]
+name = "tools"
+base = "ghcr.io/astral-sh/uv:0.9.17@sha256:5cb6b54d2bc3fe2eb9a8483db958a0b9eebf9edff68adedb369df8e7b98711a2"
+
+[[build.copy_from]]
+stage = "tools"
+src = "/uv"
+dest = "/usr/local/bin/uv"
+owner = "0:0"
+mode = "0755"</code></pre>
+      <p>The required <code>target = "final"</code> makes the destination explicit. <code>copy_from</code> references a declared stage, and the copied file is assigned a predictable numeric owner and executable mode.</p>
+    </section>
+
+    <section>
+      <h2>Preview the plan before pulling</h2>
+      <p>From the project directory, inspect the ordered stage and copy declarations without contacting the stage registry:</p>
+      <pre><code>pycontainer build --config pycontainer.toml --dry-run --verbose</code></pre>
+      <p>A real build resolves the digest-pinned stage for the target platform, verifies the layer DiffIDs while reading selected entries, and writes one deterministic copy layer after dependency layers and before the application layer. That layer has its own cache key.</p>
+    </section>
+
+    <section>
+      <h2>Know the boundaries</h2>
+      <p>This release supports copying regular files, directories and symlinks. Stages cannot run <code>RUN</code>, commands or scripts. When <code>base_image_trust</code> is configured, every stage must pass that policy; because one policy names one repository, stages outside it fail the build rather than bypass verification.</p>
+      <p>Use the runnable <a href={`${repository}/tree/main/examples/multi-stage-uv`}>multi-stage uv example</a> as a starting point. For mapping, safety and cache details, see the <a href={`${base}docs/build/multi-stage/`}>copy-only multi-stage guide</a>.</p>
+    </section>
+
+    <div class="release-links">
+      <a class="button primary" href={`${base}releases/0.5.0/`}>Open release notes <span aria-hidden="true">↗</span></a>
+      <a class="button dark" href={`${repository}/releases/tag/v0.5.0`}>GitHub release <span aria-hidden="true">↗</span></a>
+    </div>
+  </article>
+</ReleaseShell>
