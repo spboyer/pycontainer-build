@@ -1,0 +1,471 @@
+import gzip
+import hashlib
+import io
+import json
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from pycontainer import stages
+from pycontainer.builder import ImageBuilder
+from pycontainer.config import BuildConfig, CopyFromConfig, StageConfig
+from pycontainer.oci import OCILayer
+from pycontainer.preview import preview_image
+from pycontainer.stages import StageError, StageImage
+
+
+INDEX_DIGEST = "sha256:" + "a" * 64
+UNCOMPRESSED = "application/vnd.oci.image.layer.v1.tar"
+GZIP = "application/vnd.oci.image.layer.v1.tar+gzip"
+
+
+def sha(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def archive(*members):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as output:
+        for name, kind, content, mode, owner in members:
+            info = tarfile.TarInfo(name)
+            info.type = kind
+            info.mode = mode
+            info.uid, info.gid = owner
+            info.uname, info.gname = "source", "source"
+            info.mtime = 17
+            if kind == tarfile.REGTYPE:
+                info.size = len(content)
+                output.addfile(info, io.BytesIO(content))
+            else:
+                info.linkname = content if kind == tarfile.SYMTYPE else ""
+                output.addfile(info)
+    return buffer.getvalue()
+
+
+def stage_image(tmp_path, raw, arch="amd64", digest=None, base_type=None):
+    compressed = gzip.compress(raw, mtime=0)
+    path = tmp_path / f"stage-{arch}-{hashlib.sha256(compressed).hexdigest()}.tar.gz"
+    path.write_bytes(compressed)
+    digest = digest or INDEX_DIGEST
+    return StageImage(
+        name="tools",
+        reference=f"ghcr.io/acme/tools@{digest}",
+        digest=digest,
+        manifest_digest=f"sha256:{hashlib.sha256((arch + digest).encode()).hexdigest()}",
+        platform={"os": "linux", "architecture": arch},
+        config={"rootfs": {"type": "layers", "diff_ids": [sha(raw)]}},
+        layers=(OCILayer(GZIP, sha(compressed), len(compressed), str(path)),),
+        trust_verified=False,
+    )
+
+
+def install_images(monkeypatch, tmp_path, resolver, base_members=None):
+    base_raw = archive(
+        *(base_members or (
+            ("usr", tarfile.DIRTYPE, "", 0o755, (0, 0)),
+            ("usr/local", tarfile.DIRTYPE, "", 0o755, (0, 0)),
+        ))
+    )
+    base_blob = gzip.compress(base_raw, mtime=0)
+    base_digest = sha(base_blob)
+    base_diff_id = sha(base_raw)
+
+    def pull(self, layers_dir, os_name, arch):
+        path = layers_dir / base_digest.removeprefix("sha256:")
+        path.write_bytes(base_blob)
+        return [
+            OCILayer(GZIP, base_digest, len(base_blob), str(path))
+        ], {
+            "architecture": arch,
+            "os": os_name,
+            "config": {"Env": [], "WorkingDir": "/"},
+            "rootfs": {"type": "layers", "diff_ids": [base_diff_id]},
+            "history": [
+                {"created_by": "base", "empty_layer": False},
+            ],
+        }
+
+    monkeypatch.setattr(ImageBuilder, "_pull_base_image", pull)
+    monkeypatch.setattr(stages, "resolve_stage", resolver)
+
+
+def config(tmp_path, **overrides):
+    context = tmp_path / "context"
+    context.mkdir(exist_ok=True)
+    (context / "app.py").write_text("print('app')\n")
+    values = {
+        "tag": "example/test:latest",
+        "base_image": "python:3.11-slim",
+        "context_dir": str(context),
+        "output_dir": str(tmp_path / "output"),
+        "use_cache": False,
+        "target": "final",
+        "stages": [
+            StageConfig(
+                "tools", f"ghcr.io/acme/tools@{INDEX_DIGEST}"
+            )
+        ],
+        "copy_from": [
+            CopyFromConfig("tools", "/bin/uv", "/usr/local/bin/", owner="12:34", mode="0755")
+        ],
+    }
+    values.update(overrides)
+    return BuildConfig(**values)
+
+
+def read_tar(layer):
+    with tarfile.open(layer.tar_path, "r:") as source:
+        return [(item.name, item) for item in source]
+
+
+def test_copy_layer_order_history_diffid_owner_and_mode(tmp_path, monkeypatch):
+    raw = archive(("bin/uv", tarfile.REGTYPE, b"uv", 0o700, (1000, 1001)))
+    image = stage_image(tmp_path, raw)
+    install_images(monkeypatch, tmp_path, lambda *args, **kwargs: image)
+
+    cfg = config(tmp_path, include_deps=True)
+
+    def dependency(self, layers_dir, **kwargs):
+        content = archive(("app/dependency.py", tarfile.REGTYPE, b"x", 0o644, (0, 0)))
+        digest = sha(content)
+        path = layers_dir / digest.removeprefix("sha256:")
+        path.write_bytes(content)
+        return OCILayer(UNCOMPRESSED, digest, len(content), str(path))
+
+    monkeypatch.setattr(ImageBuilder, "_create_deps_layer", dependency)
+    builder = ImageBuilder(cfg)
+    builder.build()
+
+    assert len(builder.layers) == 4
+    copy_layer = builder.layers[-2]
+    members = dict(read_tar(copy_layer))
+    assert "usr/local/bin/uv" in members
+    assert members["usr/local/bin/uv"].mode == 0o755
+    assert (members["usr/local/bin/uv"].uid, members["usr/local/bin/uv"].gid) == (12, 34)
+    assert members["usr/local/bin/uv"].uname == members["usr/local/bin/uv"].gname == ""
+
+    image_config = json.loads(
+        (Path(cfg.output_dir) / "blobs" / "sha256"
+         / builder.config_digest.removeprefix("sha256:")).read_text()
+    )
+    assert image_config["rootfs"]["diff_ids"][1:] == [
+        layer.digest for layer in builder.layers[1:]
+    ]
+    assert sha(Path(copy_layer.tar_path).read_bytes()) == copy_layer.digest
+    copy_history = [
+        entry for entry in image_config["history"]
+        if entry.get("created_by", "").startswith("pycontainer copy_from ")
+    ]
+    assert len(copy_history) == 1
+    assert len([
+        entry for entry in image_config["history"]
+        if not entry.get("empty_layer")
+    ]) == len(builder.layers)
+
+
+def test_all_copy_mappings_flow_through_builder(tmp_path, monkeypatch):
+    raw = archive(
+        ("bin/tool", tarfile.REGTYPE, b"tool", 0o755, (7, 8)),
+        ("app", tarfile.DIRTYPE, "", 0o750, (9, 10)),
+        ("app/a.txt", tarfile.REGTYPE, b"a", 0o600, (9, 10)),
+        ("app/b.bin", tarfile.REGTYPE, b"b", 0o640, (9, 10)),
+        ("app/link", tarfile.SYMTYPE, "a.txt", 0o777, (9, 10)),
+    )
+    install_images(
+        monkeypatch,
+        tmp_path,
+        lambda *args, **kwargs: stage_image(tmp_path, raw),
+    )
+    cfg = config(
+        tmp_path,
+        copy_from=[
+            CopyFromConfig("tools", "/bin/tool", "/usr/bin/"),
+            CopyFromConfig("tools", "/bin/tool", "/usr/local/bin/renamed"),
+            CopyFromConfig("tools", "/app", "/srv/"),
+            CopyFromConfig("tools", "/app/", "/opt/"),
+            CopyFromConfig("tools", "/app/*.txt", "/docs/"),
+        ],
+    )
+    builder = ImageBuilder(cfg)
+    builder.build()
+    names = [name for name, _ in read_tar(builder.layers[-2])]
+    assert names == [
+        "usr/bin",
+        "usr/bin/tool",
+        "usr/local/bin",
+        "usr/local/bin/renamed",
+        "srv",
+        "srv/app",
+        "srv/app/a.txt",
+        "srv/app/b.bin",
+        "srv/app/link",
+        "opt",
+        "opt/a.txt",
+        "opt/b.bin",
+        "opt/link",
+        "docs",
+        "docs/a.txt",
+    ]
+
+
+def test_required_trust_rejects_stage_from_other_repository(tmp_path, monkeypatch):
+    from pycontainer.base_trust import TrustVerificationError
+
+    def resolve(stage, platform, layers_dir, client, trust_policy=None):
+        pytest.fail("stage must not resolve without trust verification")
+
+    install_images(monkeypatch, tmp_path, resolve)
+    policy = {
+        "provider": "cosign",
+        "repository": "docker.io/library/python",
+        "identity": "builder@example.com",
+        "issuer": "https://issuer.example",
+    }
+    with pytest.raises(TrustVerificationError, match="'tools' repository does not match"):
+        ImageBuilder(config(tmp_path, base_image_trust=policy)).build()
+
+
+def test_copy_cache_key_tracks_lower_parent_directories(tmp_path, monkeypatch):
+    raw = archive(("bin/uv", tarfile.REGTYPE, b"uv", 0o755, (0, 0)))
+
+    def resolve(stage, platform, layers_dir, client, trust_policy=None):
+        return stage_image(layers_dir, raw)
+
+    common = dict(use_cache=True, cache_dir=str(tmp_path / "cache"))
+    install_images(monkeypatch, tmp_path, resolve)
+    first = ImageBuilder(config(tmp_path, **common))
+    first.build()
+    assert [name for name, _ in read_tar(first.layers[-2])] == [
+        "usr/local/bin", "usr/local/bin/uv"
+    ]
+
+    install_images(
+        monkeypatch, tmp_path, resolve,
+        base_members=(("usr", tarfile.DIRTYPE, "", 0o755, (0, 0)),),
+    )
+    second = ImageBuilder(config(tmp_path, output_dir=str(tmp_path / "output-2"), **common))
+    second.build()
+    assert [name for name, _ in read_tar(second.layers[-2])] == [
+        "usr/local", "usr/local/bin", "usr/local/bin/uv"
+    ]
+
+
+def test_copy_layer_is_deterministic_and_cache_is_stage_manifest_sensitive(
+    tmp_path, monkeypatch
+):
+    raw = archive(("bin/uv", tarfile.REGTYPE, b"uv", 0o755, (1, 2)))
+    selected = {"digest": INDEX_DIGEST}
+
+    def resolve(stage, platform, layers_dir, client, trust_policy=None):
+        return stage_image(
+            layers_dir, raw, digest=selected["digest"]
+        )
+
+    install_images(monkeypatch, tmp_path, resolve)
+    common = dict(use_cache=True, cache_dir=str(tmp_path / "cache"))
+    first = ImageBuilder(config(tmp_path, **common))
+    first.build()
+    digest = first.layers[-2].digest
+
+    second_cfg = config(
+        tmp_path, output_dir=str(tmp_path / "output-2"), **common
+    )
+    second = ImageBuilder(second_cfg)
+    second.build()
+    assert second.layers[-2].digest == digest
+
+    selected["digest"] = "sha256:" + "b" * 64
+    third_cfg = config(
+        tmp_path, output_dir=str(tmp_path / "output-3"), **common
+    )
+    third = ImageBuilder(third_cfg)
+    third.build()
+    assert third.layers[-2].digest == digest
+
+    cache_entries = json.loads((tmp_path / "cache" / "index.json").read_text())
+    assert len(cache_entries) >= 3
+
+
+def test_multi_platform_copy_cache_keys_include_resolved_manifest(
+    tmp_path, monkeypatch
+):
+    calls = []
+    raw = archive(("bin/uv", tarfile.REGTYPE, b"uv", 0o755, (0, 0)))
+
+    def resolve(stage, platform, layers_dir, client, trust_policy=None):
+        arch = platform.rsplit("/", 1)[-1]
+        calls.append((platform, arch))
+        return stage_image(layers_dir, raw, arch=arch)
+
+    install_images(monkeypatch, tmp_path, resolve)
+    writes = []
+    original = ImageBuilder._write_copy_layer
+
+    def write(self, *args, **kwargs):
+        writes.append(self._target_platform)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ImageBuilder, "_write_copy_layer", write)
+    cfg = config(
+        tmp_path,
+        platform="linux/amd64,linux/arm64",
+        use_cache=True,
+        cache_dir=str(tmp_path / "cache"),
+    )
+    first = ImageBuilder(cfg)
+    first.build()
+    assert calls == [("linux/amd64", "amd64"), ("linux/arm64", "arm64")]
+    assert writes == ["linux/amd64", "linux/arm64"]
+    assert len(first.platform_images) == 2
+
+    calls.clear()
+    second = ImageBuilder(
+        config(
+            tmp_path,
+            platform="linux/amd64,linux/arm64",
+            output_dir=str(tmp_path / "second"),
+            use_cache=True,
+            cache_dir=str(tmp_path / "cache"),
+        )
+    )
+    second.build()
+    assert calls == [("linux/amd64", "amd64"), ("linux/arm64", "arm64")]
+    assert writes == ["linux/amd64", "linux/arm64"]
+
+
+@pytest.mark.parametrize(
+    ("base_name", "base_kind", "target", "message"),
+    [
+        ("opt/tool", tarfile.SYMTYPE, "/opt/tool/uv", "beneath symlink"),
+        ("usr/local/bin", tarfile.REGTYPE, "/usr/local/bin/uv", "non-directory"),
+        ("usr/local/bin/uv", tarfile.DIRTYPE, "/usr/local/bin/uv", "changes existing type"),
+    ],
+)
+def test_copy_rejects_unsafe_or_conflicting_destinations(
+    tmp_path, monkeypatch, base_name, base_kind, target, message
+):
+    base_raw = archive(
+        (base_name, base_kind, "target" if base_kind == tarfile.SYMTYPE else b"x", 0o755, (0, 0))
+    )
+    base_blob = gzip.compress(base_raw, mtime=0)
+
+    def pull(self, layers_dir, os_name, arch):
+        path = layers_dir / sha(base_blob).removeprefix("sha256:")
+        path.write_bytes(base_blob)
+        return [OCILayer(GZIP, sha(base_blob), len(base_blob), str(path))], {
+            "os": os_name,
+            "architecture": arch,
+            "rootfs": {"diff_ids": [sha(base_raw)]},
+            "config": {"Env": []},
+            "history": [],
+        }
+
+    monkeypatch.setattr(ImageBuilder, "_pull_base_image", pull)
+    monkeypatch.setattr(
+        stages,
+        "resolve_stage",
+        lambda *args, **kwargs: stage_image(
+            tmp_path, archive(("bin/uv", tarfile.REGTYPE, b"uv", 0o755, (0, 0)))
+        ),
+    )
+    cfg = config(
+        tmp_path,
+        copy_from=[CopyFromConfig("tools", "/bin/uv", target)],
+    )
+    with pytest.raises(StageError, match=message):
+        ImageBuilder(cfg).build()
+
+
+def test_squash_includes_copy_layer_and_replaces_builder_history(tmp_path, monkeypatch):
+    install_images(
+        monkeypatch,
+        tmp_path,
+        lambda *args, **kwargs: stage_image(
+            tmp_path, archive(("bin/uv", tarfile.REGTYPE, b"uv", 0o755, (0, 0)))
+        ),
+    )
+    cfg = config(tmp_path, squash=True)
+    builder = ImageBuilder(cfg)
+    builder.build()
+    assert len(builder.layers) == 2
+    image_config = json.loads(
+        (Path(cfg.output_dir) / "blobs" / "sha256"
+         / builder.config_digest.removeprefix("sha256:")).read_text()
+    )
+    non_empty = [item for item in image_config["history"] if not item.get("empty_layer")]
+    assert len(non_empty) == len(builder.layers)
+    assert non_empty[-1]["created_by"] == "pycontainer-build --squash"
+    assert "Copy sources:" in non_empty[-1]["comment"]
+    assert image_config["rootfs"]["diff_ids"] == [
+        sha(gzip.decompress(Path(builder.layers[0].tar_path).read_bytes())),
+        builder.layers[1].digest,
+    ]
+
+
+def test_preview_lists_stage_plan_without_resolving_stage(tmp_path, monkeypatch):
+    cfg = config(tmp_path, use_cache=False)
+    layout = tmp_path / "baseline"
+    raw = archive(("app/app.py", tarfile.REGTYPE, b"old", 0o644, (0, 0)))
+    from test_layer_inspect import Image
+
+    Image(layout).image([raw])
+    monkeypatch.setattr(
+        stages, "resolve_stage",
+        lambda *_args, **_kwargs: pytest.fail("preview pulled a stage"),
+    )
+    result = preview_image(cfg, f"oci:{layout}")
+    assert result["plan"]["stages"] == [
+        {"name": "tools", "digest": INDEX_DIGEST}
+    ]
+    assert result["plan"]["copyFrom"][0]["src"] == "/bin/uv"
+    assert result["components"]["stage copy"] == {
+        "status": "unknown",
+        "reason": "stage copy (not previewed)",
+    }
+
+
+def test_preview_identifies_application_layer_after_stage_copy(tmp_path, monkeypatch):
+    install_images(
+        monkeypatch,
+        tmp_path,
+        lambda *args, **kwargs: stage_image(
+            tmp_path, archive(("bin/uv", tarfile.REGTYPE, b"uv", 0o755, (0, 0)))
+        ),
+    )
+    cfg = config(tmp_path)
+    builder = ImageBuilder(cfg)
+    builder.build()
+
+    result = preview_image(cfg, f"oci:{cfg.output_dir}")
+
+    assert result["provenance"]["level"] == "exact"
+    assert result["baseline"]["appLayerIndex"] == len(builder.layers)
+    assert result["baseline"]["appLayerDiffId"] == builder.layers[-1].digest
+
+
+def test_dry_run_lists_stage_copies_without_registry_cache_or_output_mutation(
+    tmp_path, monkeypatch, capsys
+):
+    output = tmp_path / "output"
+    output.mkdir()
+    sentinel = output / "sentinel"
+    sentinel.write_text("unchanged")
+    monkeypatch.setattr(
+        stages, "resolve_stage",
+        lambda *_args, **_kwargs: pytest.fail("dry-run resolved a stage"),
+    )
+    cfg = config(tmp_path, dry_run=True, output_dir=str(output), use_cache=True)
+    monkeypatch.setattr(
+        ImageBuilder,
+        "_registry_client",
+        lambda *_args, **_kwargs: pytest.fail("dry-run opened a registry client"),
+    )
+
+    ImageBuilder(cfg).build()
+
+    plan = capsys.readouterr().out
+    assert "Stages:" in plan
+    assert INDEX_DIGEST in plan
+    assert "/bin/uv -> /usr/local/bin/" in plan
+    assert sentinel.read_text() == "unchanged"

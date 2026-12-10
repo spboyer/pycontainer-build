@@ -291,6 +291,56 @@ def test_runtime_modes_preserve_release_evidence_boundary(
         assert reason is None
 
 
+def test_runtime_check_can_verify_pinned_stage_copy(tmp_path, monkeypatch):
+    configs = []
+
+    class FakeBuilder:
+        def __init__(self, config):
+            configs.append(config)
+            self.config = config
+            self.manifest_digest = "sha256:" + "b" * 64
+            self.config_digest = "sha256:" + "c" * 64
+            self.layers = [SimpleNamespace(digest="sha256:" + "d" * 64)]
+
+        def build(self):
+            output = Path(self.config.output_dir)
+            output.mkdir()
+            (output / "sbom.json").write_text('{"name": "runtime-fixture"}')
+
+    def run(command, **kwargs):
+        if command[:2] == ["docker", "run"]:
+            stdout = "uv 0.9.17\n" + runtime_check.RUNTIME_MARKER + "\n"
+        else:
+            stdout = ""
+        return SimpleNamespace(stdout=stdout, stderr="", returncode=0)
+
+    monkeypatch.setattr(runtime_check, "ImageBuilder", FakeBuilder)
+    monkeypatch.setattr(runtime_check.shutil, "which", lambda name: name)
+    monkeypatch.setattr(runtime_check.subprocess, "run", run)
+    def output(command):
+        if command[:2] == ["docker", "version"]:
+            return "linux/amd64" if ".Server.Os" in command[-1] else "28.0"
+        if command[:3] == ["docker", "image", "inspect"]:
+            return "linux/amd64"
+        if command == ["skopeo", "--version"]:
+            return "skopeo version test"
+        raise AssertionError(command)
+
+    monkeypatch.setattr(runtime_check, "command_output", output)
+    evidence = tmp_path / "evidence.json"
+    runtime_check.main([
+        "--platform", "linux/amd64",
+        "--copy-stage",
+        "--evidence", str(evidence),
+    ])
+
+    assert configs[0].target == "final"
+    assert configs[0].stages[0].base == runtime_check.UV_STAGE_BASE
+    assert configs[0].copy_from[0].dest == "/usr/local/bin/uv"
+    record = json.loads(evidence.read_text())
+    assert record["status"] == "passed"
+
+
 def _failed(record):
     record.update(status="failed", error="RuntimeError: startup failed")
 

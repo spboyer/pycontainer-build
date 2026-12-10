@@ -367,29 +367,32 @@ def test_validate_config_surfaces_unused_stage_warning(
     )
 
 
-def test_build_guard_fails_before_builder(tmp_path, monkeypatch, capsys):
+def test_build_accepts_stage_configuration_without_legacy_guard(
+    tmp_path, monkeypatch
+):
     path = tmp_path / "pycontainer.toml"
     path.write_text(
         '[build]\ntarget = "final"\n'
         f'[[build.stages]]\nname = "tools"\nbase = "repo@{DIGEST}"\n',
         encoding="utf-8",
     )
-    monkeypatch.setattr(
-        cli,
-        "ImageBuilder",
-        lambda config: pytest.fail("build guard must run before ImageBuilder"),
-    )
+    built = []
 
-    assert _run(monkeypatch, ["build", "--config", str(path)]) == 2
+    class Builder:
+        def __init__(self, config):
+            built.append(config)
 
-    assert (
-        "copy_from builds are not implemented yet in this build; see #22"
-        in capsys.readouterr().err
-    )
+        def build(self):
+            return "local/test:latest"
+
+    monkeypatch.setattr(cli, "ImageBuilder", Builder)
+
+    assert _run(monkeypatch, ["build", "--config", str(path), "--dry-run"]) == 0
+    assert built[0].stages[0].name == "tools"
 
 
-def test_preview_rejects_stage_copies(tmp_path):
-    from pycontainer.preview import PreviewError, preview_image
+def test_preview_advances_past_former_stage_copy_guard(tmp_path):
+    from pycontainer import preview
 
     _, cfg = _resolve(
         tmp_path,
@@ -397,5 +400,13 @@ def test_preview_rejects_stage_copies(tmp_path):
         f'[[build.stages]]\nname = "tools"\nbase = "repo@{DIGEST}"\n',
     )
 
-    with pytest.raises(PreviewError, match="not implemented yet"):
-        preview_image(cfg, "local/base:latest")
+    def continued(_baseline):
+        raise RuntimeError("preview advanced past the former stage-copy guard")
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(preview, "_parse_baseline", continued)
+    try:
+        with pytest.raises(RuntimeError, match="advanced past"):
+            preview.preview_image(cfg, "local/base:latest")
+    finally:
+        monkeypatch.undo()

@@ -779,9 +779,6 @@ def main():
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
-    if cfg.stages or cfg.copy_from:
-        parser.error("copy_from builds are not implemented yet in this build; see #22")
-
     if push and not cfg.dry_run and username and not (password or os.getenv('REGISTRY_PASSWORD')):
         parser.error("--username requires --password or REGISTRY_PASSWORD.")
     if cfg.sign and not push:

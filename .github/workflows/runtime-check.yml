@@ -85,6 +85,19 @@ jobs:
           --timeout 300
           --dependency-fixture "$DEPENDENCY_FIXTURE"
           --evidence runtime-evidence/${{ matrix.slug }}.json
+      - name: Copy uv from a pinned stage and run it
+        env:
+          PYTHONPATH: src
+          PYTHONIOENCODING: utf-8
+        run: >-
+          mkdir -p "$RUNNER_TEMP/copy-stage-home" &&
+          env HOME="$RUNNER_TEMP/copy-stage-home"
+          timeout 600 python scripts/check_runtime_image.py
+          --copy-stage
+          --base-image python:3.11-slim
+          --platform ${{ matrix.platform }}
+          --timeout 300
+          --evidence copy-stage-evidence/${{ matrix.slug }}.json
       - name: Build, import and start a multi-platform image index
         if: ${{ inputs['check-index'] }}
         env:
@@ -102,6 +115,15 @@ jobs:
         with:
           name: runtime-evidence-${{ matrix.slug }}
           path: runtime-evidence/${{ matrix.slug }}.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+      - name: Upload copy-stage evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: copy-stage-evidence-${{ matrix.slug }}
+          path: copy-stage-evidence/${{ matrix.slug }}.json
           if-no-files-found: error
           overwrite: true
           retention-days: 90

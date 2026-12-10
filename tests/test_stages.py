@@ -94,6 +94,15 @@ def content(entry):
         return handle.read()
 
 
+def test_empty_directory_contents_copy_creates_destination(tmp_path):
+    image = make_image(tmp_path, tar_bytes(d("empty", mode=0o750)))
+    with read(image, copy("/empty/", "/opt/data/")) as result:
+        entries = summary(result)
+        assert list(entries) == ["/opt/data"]
+        assert entries["/opt/data"].kind == stages.DIRECTORY
+        assert entries["/opt/data"].mode == 0o750
+
+
 # ---------------------------------------------------------------------------
 # Merged view, whiteouts and destination mapping
 

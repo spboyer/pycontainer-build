@@ -63,7 +63,7 @@ SHELLS = ("/bin/sh", "/bin/bash", "sh", "bash")
 APP_LAYER_KINDS = {"file", "symlink", "hardlink"}
 DEPENDENCY_ENV = ("PATH", "PYTHONPATH")
 PROVENANCE_NOTES = {
-    EXACT: "The planned application layer DiffID equals the baseline's final layer DiffID.",
+    EXACT: "The planned application layer DiffID equals the baseline's identified application layer DiffID.",
     POSITIONAL: "The planned base DiffIDs match the baseline's lower layers and its final layer looks "
                 "like an application layer, but its original purpose is unverified.",
     INFERRED: "The baseline's final layer has the shape of an application layer under its WorkingDir; "
@@ -80,6 +80,7 @@ LIMITS = (
     "identity cannot be established.",
     "Positional and shape-based file comparisons are inferred; the original layer purpose is not verified.",
     "Squashed dependency layers and signature, scanning, or runtime checks are not resolved by preview.",
+    "Stage copies are not pulled or serialized during preview; stage-copy contents and collisions are unknown.",
     "Environment values are never printed.",
 )
 
@@ -241,12 +242,28 @@ def _resolve_base(base_image: str, remote_allowed: bool, blobs: Path, platform: 
     return config, None
 
 
-def _final_layer(source, layers, diff_ids, blobs: Path) -> List[Tuple[str, Optional[Entry], Optional[str]]]:
-    digest, size, media_type = layers[-1]
+def _application_layer(
+    source, layers, diff_ids, blobs: Path, config: Dict
+) -> Tuple[List[Tuple[str, Optional[Entry], Optional[str]]], str, int]:
+    selected = len(layers) - 1
+    history = config.get("history")
+    if isinstance(history, list):
+        layered = [
+            entry for entry in history
+            if isinstance(entry, dict) and not entry.get("empty_layer")
+        ]
+        if len(layered) == len(layers):
+            named = [
+                index for index, entry in enumerate(layered)
+                if entry.get("created_by") == "pycontainer application layer"
+            ]
+            if len(named) == 1:
+                selected = named[0]
+    digest, size, media_type = layers[selected]
     path = blobs / digest_filename(digest)
     source.pull_blob(digest, path, size)
-    report = LayerReport(len(layers), digest, media_type, size, diff_ids[-1])
-    return read_layer(path, report, [0])
+    report = LayerReport(selected + 1, digest, media_type, size, diff_ids[selected])
+    return read_layer(path, report, [0]), diff_ids[selected], selected
 
 
 def _app_shape(records, workdir) -> Optional[Dict[str, Entry]]:
@@ -386,8 +403,6 @@ def preview_image(cfg: BuildConfig, baseline: str) -> Dict:
         raise PreviewError(
             "Preview does not support Python version matrices; use a single-version configuration."
         )
-    if cfg.stages or cfg.copy_from:
-        raise PreviewError("copy_from builds are not implemented yet in this build; see #22")
     platforms = cfg.target_platforms()
     if len(platforms) != 1:
         raise PreviewError("Preview requires a single target platform; select one with --platform.")
@@ -418,7 +433,9 @@ def preview_image(cfg: BuildConfig, baseline: str) -> Dict:
             )
             if not layers:
                 raise PreviewError("The baseline image has no layers.")
-            records = _final_layer(source, layers, diff_ids, baseline_blobs)
+            records, baseline_app_diff_id, baseline_app_index = _application_layer(
+                source, layers, diff_ids, baseline_blobs, config
+            )
             source_name = getattr(source, "source_name", str(getattr(local, "path", baseline)))
         base_config, base_reason = _resolve_base(plan.base_image, remote is not None, root / "base", plan.platform, plan)
 
@@ -447,10 +464,10 @@ def preview_image(cfg: BuildConfig, baseline: str) -> Dict:
     else:
         base = {"status": CHANGED, "reason": "The planned base DiffIDs are not the baseline's lower layers."}
 
-    squashed = plan.squash and plan.include_deps
+    squashed = plan.squash and (plan.include_deps or plan.copy_from)
     if squashed:
         provenance = NO_PROVENANCE
-    elif plan.reproducible and planned_diff_id == diff_ids[-1]:
+    elif plan.reproducible and planned_diff_id == baseline_app_diff_id:
         provenance = EXACT
     elif upper in (1, 2) and shaped is not None:
         provenance = POSITIONAL
@@ -493,6 +510,8 @@ def preview_image(cfg: BuildConfig, baseline: str) -> Dict:
             "platform": platform_text, "manifest": {"digest": manifest_digest, "mediaType": manifest.get("mediaType")},
             "config": {"digest": config_ref[0], "size": config_ref[1]}, "layers": len(layers),
             "finalLayerDiffId": diff_ids[-1],
+            "appLayerDiffId": baseline_app_diff_id,
+            "appLayerIndex": baseline_app_index + 1,
         },
         "plan": {
             "baseImage": plan.base_image, "platform": plan.platform, "workdir": plan.workdir,
@@ -500,9 +519,33 @@ def preview_image(cfg: BuildConfig, baseline: str) -> Dict:
             "useCache": cfg.use_cache,
             "appLayerDiffId": planned_diff_id if plan.reproducible and not squashed else None,
             "files": len(planned_entries),
+            "stages": [
+                {"name": stage.name, "digest": stage.base.rsplit("@", 1)[-1]}
+                for stage in plan.stages
+            ],
+            "copyFrom": [
+                {
+                    "stage": spec.stage,
+                    "src": spec.src,
+                    "dest": spec.dest,
+                    "owner": spec.owner,
+                    "mode": spec.mode,
+                }
+                for spec in plan.copy_from
+            ],
         },
         "provenance": {"level": provenance, "reason": provenance_reason},
-        "components": {"base": base, "dependencies": deps, "application": app},
+        "components": {
+            "base": base,
+            "dependencies": deps,
+            **({
+                "stage copy": {
+                    "status": UNKNOWN,
+                    "reason": "stage copy (not previewed)",
+                }
+            } if plan.copy_from else {}),
+            "application": app,
+        },
         "files": changes,
         "settings": _settings(config, predicted, unknown),
         "limits": list(LIMITS),
@@ -525,6 +568,18 @@ def render_text(result: Dict) -> str:
     ]
     for name, component in result["components"].items():
         lines.append(f"{name:<13} {component['status']:<9} {display(component['reason'] or '')}")
+    if plan.get("stages"):
+        lines += ["", "Stages:"]
+        for stage in plan["stages"]:
+            lines.append(f"  {display(stage['name'])}@{display(stage['digest'])}")
+        for index, spec in enumerate(plan["copyFrom"]):
+            detail = f" owner={spec['owner']}" if spec["owner"] else ""
+            if spec["mode"]:
+                detail += f" mode={spec['mode']}"
+            lines.append(
+                f"  {index}: {display(spec['stage'])}:{display(spec['src'])} -> "
+                f"{display(spec['dest'])}{detail}"
+            )
     files = result["files"]
     lines.append("")
     if files is None:
