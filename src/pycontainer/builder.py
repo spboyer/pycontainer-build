@@ -182,17 +182,19 @@ def _validate_registry_descriptor(
 
 
 def _select_index_descriptor(
-    index: Dict, os_name: str, arch: str, variant: Optional[str]
+    index: Dict, os_name: str, arch: str, variant: Optional[str],
+    subject: str = "Base image",
 ) -> Tuple[Dict, Optional[str]]:
+    """Pick the one index descriptor for a platform; ``subject`` names the image in errors."""
     descriptors = index.get("manifests")
     if not isinstance(descriptors, list):
-        raise RegistryRequestError("Base image index does not contain a manifest list.")
+        raise RegistryRequestError(f"{subject} index does not contain a manifest list.")
 
     candidates = []
     available = []
     for descriptor in descriptors:
         if not isinstance(descriptor, dict):
-            raise RegistryRequestError("Base image index contains an invalid descriptor.")
+            raise RegistryRequestError(f"{subject} index contains an invalid descriptor.")
         platform = descriptor.get("platform")
         if not isinstance(platform, dict):
             continue
@@ -210,7 +212,7 @@ def _select_index_descriptor(
             not isinstance(descriptor_variant, str) or not descriptor_variant
         ):
             raise RegistryRequestError(
-                "Base image index contains an invalid platform variant."
+                f"{subject} index contains an invalid platform variant."
             )
         available.append(
             f"{descriptor_os}/{descriptor_arch}"
@@ -232,11 +234,11 @@ def _select_index_descriptor(
     available_text = ", ".join(sorted(set(available))) or "none"
     if not candidates:
         raise UnsupportedPlatformError(
-            f"Base image has no exact manifest for {target}. "
+            f"{subject} has no exact manifest for {target}. "
             f"Available platforms: {available_text}."
         )
     raise UnsupportedPlatformError(
-        f"Base image has multiple manifests matching {target}; specify an exact "
+        f"{subject} has multiple manifests matching {target}; specify an exact "
         f"variant. Available platforms: {available_text}."
     )
 from .oci import (
