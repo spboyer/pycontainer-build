@@ -10,7 +10,9 @@ from .config_loader import load_config_file, merge_configs
 from .history import BuildHistory, HistoryStorageError
 from .remote_cache import RemoteCacheError
 from .build_args import ARGUMENT_NAME, known_argument_values, redact_values, resolve_arguments
-from .effective_config import ConfigValidationError, NOT_PERFORMED, resolve_build_config
+from .effective_config import (
+    ConfigValidationError, NOT_PERFORMED, config_warnings, resolve_build_config,
+)
 from .dependencies import UnsupportedLibcError
 from .framework import FrameworkDetectionError
 from .project import MissingRequirementsFileError, ProjectMetadataError
@@ -727,6 +729,11 @@ def main():
                     print(f"error: {label}: {line}",file=sys.stderr)
             else:
                 print(f"ok: {cfg.redact(label)}"+(f" {table}" if table else ""))
+                for warning in config_warnings(cfg, table):
+                    print(
+                        f"warning: {cfg.redact(label)}: {warning}",
+                        file=sys.stderr,
+                    )
         print("Not performed (offline validation does not prove a successful build):")
         for check in NOT_PERFORMED:
             print(f"  - {check}")
@@ -771,6 +778,9 @@ def main():
         cfg,_=resolve_build_config(Path(args.config) if args.config else None,cli_overrides,args.build_arg)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
+
+    if cfg.stages or cfg.copy_from:
+        parser.error("copy_from builds are not implemented yet in this build; see #22")
 
     if push and not cfg.dry_run and username and not (password or os.getenv('REGISTRY_PASSWORD')):
         parser.error("--username requires --password or REGISTRY_PASSWORD.")

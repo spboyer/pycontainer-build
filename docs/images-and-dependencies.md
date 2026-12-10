@@ -112,3 +112,7 @@ The optional [Grype gate](vulnerability-scanning.md) scans a selected image.
 Multi-platform index scanning is rejected: build and scan targets separately.
 System-package declarations currently report requirements and base-image
 verification; they do not execute a package manager.
+
+For digest-pinned, copy-only source images, see
+[multi-stage configuration](multi-stage.md). Build support lands with the
+remaining v0.5.0 stack.
