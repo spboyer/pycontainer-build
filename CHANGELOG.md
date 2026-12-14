@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here.
 
+## Unreleased
+
+### Fixed
+
+- When redirected output uses a legacy code page such as cp1252 on Windows,
+  characters it cannot encode are now written as backslash escapes (for example
+  `\u03a9`) instead of `?`, so `validate config` diagnostics name the source
+  file losslessly (#313).
+
 ## 0.5.0 - 2026-12-09
 
 ### Added
