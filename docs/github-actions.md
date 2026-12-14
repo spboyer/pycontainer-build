@@ -73,9 +73,11 @@ The VS Code extension uses typescript-eslint 8.75.0, `@types/node` 26.6.12 and
 `@types/vscode` 1.150.0. Validate Python tooling with the lint/type baseline,
 hermetic tests and Poetry plugin contracts; validate the extension with
 `npm ci`, lint, compilation, command tests and VSIX packaging. These are
-development dependencies, not new image runtime dependencies. Newer VS Code
-type declarations do not by themselves raise the extension's minimum supported
-VS Code version; keep API usage compatible with its declared engine range.
+development dependencies, not new image runtime dependencies. Keep the
+`@types/vscode` manifest range at `^1.80.0`, matching `engines.vscode`, while
+locking the updated declarations: VSIX packaging rejects a declaration range
+whose minimum exceeds the supported editor version. Keep API usage compatible
+with that engine range; updating declarations must not silently raise it.
 
 **Ordering:** GitHub release creation precedes PyPI publication. The final
 `publish-pypi` job depends on tests, distribution smoke checks, the runtime gate
