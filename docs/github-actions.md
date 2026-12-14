@@ -68,6 +68,17 @@ publication still uses the Trusted Publishing action, not `twine upload`.
 The locked Ruff 0.17 tool keeps the explicit rule selection and Python 3.11
 target in `pyproject.toml`, rather than adopting its expanded default rule set.
 
+The development-tool patch rollup locks Ruff 0.17.7, pip 26.3.1 and Poetry 2.5.3.
+The VS Code extension uses typescript-eslint 8.75.0, `@types/node` 26.6.12 and
+`@types/vscode` 1.150.0. Validate Python tooling with the lint/type baseline,
+hermetic tests and Poetry plugin contracts; validate the extension with
+`npm ci`, lint, compilation, command tests and VSIX packaging. These are
+development dependencies, not new image runtime dependencies. Keep the
+`@types/vscode` manifest range at `^1.80.0`, matching `engines.vscode`, while
+locking the updated declarations: VSIX packaging rejects a declaration range
+whose minimum exceeds the supported editor version. Keep API usage compatible
+with that engine range; updating declarations must not silently raise it.
+
 **Ordering:** GitHub release creation precedes PyPI publication. The final
 `publish-pypi` job depends on tests, distribution smoke checks, the runtime gate
 and the GitHub release, then waits for the protected `pypi` environment approval.
