@@ -186,12 +186,13 @@ def _init_command(parser, args):
 
 def _tolerate_unencodable_output():
     # Redirected output on Windows defaults to a legacy code page that cannot encode status symbols.
+    # Escape rather than replace so paths and other values stay lossless in diagnostics.
     for stream in (sys.stdout, sys.stderr):
         encoding=getattr(stream,"encoding",None)
         reconfigure=getattr(stream,"reconfigure",None)
         if not encoding or reconfigure is None: continue
         try: "\u2713".encode(encoding)
-        except (UnicodeEncodeError, LookupError): reconfigure(errors="replace")
+        except (UnicodeEncodeError, LookupError): reconfigure(errors="backslashreplace")
 
 def _run_registry(parser, args):
     from .blob_store import BlobIntegrityError

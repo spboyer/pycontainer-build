@@ -1,6 +1,9 @@
 import io
 import logging
+import os
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -693,7 +696,25 @@ def test_cli_status_output_survives_legacy_redirected_encoding(monkeypatch):
     _run_cli(monkeypatch, ["build", "--tag", "app:test"])
 
     stdout.flush()
-    assert b"? Dependency layer created" in stdout.buffer.getvalue()
+    assert b"\\u2713 Dependency layer created" in stdout.buffer.getvalue()
+
+
+def test_validate_config_redirected_legacy_output_preserves_source_filename(tmp_path):
+    config_path = tmp_path / "config-\u03a9.toml"
+    config_path.write_text("[build]\nbogus = 1\n", encoding="utf-8")
+    env = dict(os.environ, PYTHONIOENCODING="cp1252", PYTHONUTF8="0")
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    output = tmp_path / "out.bin"
+    with output.open("wb") as stream:
+        completed = subprocess.run(
+            [sys.executable, "-m", "pycontainer.cli", "validate", "config", str(config_path)],
+            stdout=stream, stderr=subprocess.STDOUT, env=env, timeout=45,
+        )
+
+    assert completed.returncode == 2
+    text = output.read_bytes().decode("cp1252")
+    assert "config-\\u03a9.toml" in text
+    assert "config-?.toml" not in text
 
 
 def test_cli_signing_settings_use_toml_and_explicit_overrides(tmp_path, monkeypatch):

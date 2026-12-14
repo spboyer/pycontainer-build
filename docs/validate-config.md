@@ -74,7 +74,11 @@ behavior.
 
 Each diagnostic names its source file and where the offending value came from:
 a table field such as `[tool.pycontainer].platform`, a CLI option such as
-`CLI option --platform`, or a default.
+`CLI option --platform`, or a default. When output is redirected to a stream
+whose encoding cannot represent a character (for example a legacy Windows code
+page), that character is written as a Python backslash escape such as `\u03a9`
+instead of `?`, so file names stay lossless. Set `PYTHONIOENCODING=utf-8` to
+write the characters unescaped.
 
 ## Exit codes
 
