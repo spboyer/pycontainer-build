@@ -40,6 +40,13 @@ to a commit or release tag when you also need a fixed workflow definition.
 Pinned Node 24 actions require Actions Runner 2.327.1 or later; the workflow's
 `ubuntu-latest` runner satisfies this requirement.
 
+The Squad workflows also pin checkout v7.0.1 and github-script v9. Checkout v7
+blocks unsafe fork checkouts on `pull_request_target` and `workflow_run`; the
+heartbeat intentionally checks out the base ref without a `ref` override.
+GitHub-script v9 no longer supports `require('@actions/github')`: scripts use
+the injected `github` client (or `getOctokit` for additional clients), while
+Node built-ins such as `require('fs')` remain supported.
+
 ### Package releases
 
 The MIT-licensed core is published on `v*.*.*` tags via PyPI Trusted Publishing,
@@ -54,6 +61,12 @@ environments. Only the resulting `dist` artifact is downloaded for the GitHub
 release and PyPI upload; the publishing job never rebuilds distributions.
 Native amd64 and arm64 runtime evidence must pass and be re-verified for the
 current commit, run and attempt before the GitHub release is created.
+
+The locked build tools use Twine 7, which supports metadata 2.5 but rejects the
+nonstandard metadata 2.0. Keep `twine check --strict` against the built archives;
+publication still uses the Trusted Publishing action, not `twine upload`.
+The locked Ruff 0.17 tool keeps the explicit rule selection and Python 3.11
+target in `pyproject.toml`, rather than adopting its expanded default rule set.
 
 **Ordering:** GitHub release creation precedes PyPI publication. The final
 `publish-pypi` job depends on tests, distribution smoke checks, the runtime gate
