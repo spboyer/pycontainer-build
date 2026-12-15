@@ -5,7 +5,7 @@ from .config import DEPENDENCY_LAYER_STRATEGIES, SBOM_FORMATS, SCAN_SEVERITIES, 
 from .config_loader import (
     _declared_default_values, _merge_validate_overrides, _validate_config, load_explicit_file_config,
 )
-from .builder import ImageBuilder
+from .builder import DEFAULT_REQUIREMENTS_FILE, ImageBuilder
 from .config_loader import load_config_file, merge_configs
 from .history import BuildHistory, HistoryStorageError
 from .remote_cache import RemoteCacheError
@@ -15,11 +15,13 @@ from .effective_config import (
 )
 from .dependencies import UnsupportedLibcError
 from .framework import FrameworkDetectionError
-from .project import MissingRequirementsFileError, ProjectMetadataError
+from .lockfiles import LOCKFILE_KINDS
+from .project import CONDA_FILES, MissingRequirementsFileError, ProjectMetadataError
 from .fs_utils import output_directory_lock
 from .image_validation import (
     MIB, SIZE_THRESHOLDS, finding_exit_code, parse_size_threshold, validate_ignores, validate_image,
 )
+from .listener_record import check_record_destination, read_listener_record, write_listener_record
 from .tags import GitTagError
 from .release_notes import DEFAULT_RELEASE_NOTES_LABEL, ReleaseNotesError
 from .scanning import GRYPE_VERSION
@@ -103,15 +105,25 @@ def _print_size(size):
               f"record layer origin); config {_mib(size['config_bytes'])}.")
     print(f"Note: {size['note']}")
 
+def _print_listener_record(section):
+    if section["status"] != "matched":
+        print(f"Listener record: {section['status']}; no claim was used. {section['reason']}")
+    elif section["applied"]:
+        print("Listener record: matched; its claim was compared with the exposed ports "
+              "(advisory, not an observed bind).")
+    else:
+        print("Listener record: matched; no claim was applied (advisory, not an observed bind).")
+
 def _image_validation(
     output, tag, platform, ignores, format_, fail_on, expected_digest=None,
     thresholds=None, base_layer_count=None, redact=str, base_exposed_ports=None,
+    listener_record=None,
 ):
     try:
         report=validate_image(
             output, tag=tag, platform=platform, ignores=ignores, thresholds=thresholds,
             expected_digest=expected_digest, base_layer_count=base_layer_count,
-            base_exposed_ports=base_exposed_ports, redact=redact,
+            base_exposed_ports=base_exposed_ports, redact=redact, listener_record=listener_record,
         )
     except (OSError, ValueError) as exc:
         print(f"error: {redact(str(exc))}", file=sys.stderr)
@@ -126,7 +138,43 @@ def _image_validation(
             print("No image validation findings.")
         _print_size(report["size"])
         print("Base image provenance: unknown (PCB002 is deferred).")
+        if "listener_record" in report:
+            _print_listener_record(report["listener_record"])
     return finding_exit_code(report, fail_on)
+
+def _listener_record_destination(parser, cfg, value):
+    option="--write-listener-record"
+    if value == "":
+        parser.error(f"{option} must not be empty.")
+    if cfg.dry_run:
+        parser.error(f"{option} cannot be used with --dry-run.")
+    if cfg.python_versions:
+        parser.error(f"{option} is not supported for Python version matrices.")
+    path=Path(value)
+    resolved=path.resolve()
+    output=Path(cfg.output_dir).resolve()
+    if resolved == output or output in resolved.parents:
+        parser.error(f"{option} must be outside the output directory.")
+    context=Path(cfg.context_dir).resolve()
+    discovered_inputs=("pyproject.toml", "Pipfile", "setup.cfg", DEFAULT_REQUIREMENTS_FILE,
+                       *LOCKFILE_KINDS, *CONDA_FILES)
+    if (
+        any(resolved == context / name for name in discovered_inputs)
+        or any(resolved == (context / name).resolve() for name in (cfg.requirements_file, cfg.lockfile) if name)
+    ):
+        parser.error(f"{option} must not be a project metadata or dependency input path.")
+    if resolved.is_dir():
+        parser.error(f"{option} must name a file, not a directory.")
+    if not resolved.parent.is_dir():
+        parser.error(f"{option} must be in an existing directory.")
+    # An explicit report may lie outside the output directory; the scan writes it during the build.
+    if cfg.scan and cfg.scan_report and resolved == Path(cfg.scan_report).resolve():
+        parser.error(f"{option} must not be the scan report path.")
+    try:
+        check_record_destination(path)
+    except (OSError, ValueError) as exc:
+        parser.error(f"{option}: {cfg.redact(str(exc))}")
+    return path
 
 def _declared_argument_redactor(declarations):
     """Redact declared build-argument values, even when the declarations are invalid."""
@@ -134,9 +182,9 @@ def _declared_argument_redactor(declarations):
     return lambda message: redact_values(message, values)
 
 def _validate_image_command(parser, args):
-    for option in ("output", "tag", "platform", "config"):
+    for option in ("output", "tag", "platform", "config", "listener_record"):
         if getattr(args, option) == "":
-            parser.error(f"--{option} must not be empty.")
+            parser.error(f"--{option.replace('_', '-')} must not be empty.")
     ignores=list(args.ignore or [])
     file_validate=_size_thresholds(parser, args)
     redact=str
@@ -158,10 +206,18 @@ def _validate_image_command(parser, args):
         validate_ignores(ignores)
     except ValueError as exc:
         parser.error(redact(str(exc)))
+    listener_record=None
+    if args.listener_record is not None:
+        try:
+            listener_record=read_listener_record(Path(args.listener_record))
+        except OSError as exc:
+            print(f"error: could not read listener record: {redact(str(exc))}", file=sys.stderr)
+            raise SystemExit(2)
     thresholds={name: file_validate.get(name) for name in SIZE_THRESHOLDS}
     code=_image_validation(
         Path(args.output), args.tag, args.platform, ignores, args.format, args.fail_on,
         thresholds=thresholds, redact=redact,
+        listener_record=listener_record,
     )
     if code:
         raise SystemExit(code)
@@ -358,6 +414,10 @@ def main():
     b.add_argument("--validate",action="store_true",help="Validate the image after building and before pushing")
     b.add_argument("--ignore",action="append",metavar="RULE",help="Ignore an image validation rule (requires --validate; repeatable)")
     _add_size_threshold_arguments(b, " (requires --validate)")
+    b.add_argument(
+        "--write-listener-record",metavar="PATH",
+        help="Write a digest-bound advisory listener claim record to PATH (outside the output directory)",
+    )
     # --- validate subcommand ---
     val=sub.add_parser("validate",help="Validate configuration or an OCI image offline")
     val_sub=val.add_subparsers(dest="validate_cmd",metavar="{config,image}",required=True)
@@ -384,6 +444,10 @@ def main():
     vi.add_argument("--fail-on",choices=("warning","error"),default="warning",help="Minimum failing severity (default: warning)")
     vi.add_argument("--config","-c",help="Read validation ignores from a configuration file")
     vi.add_argument("--ignore",action="append",metavar="RULE",help="Ignore a rule ID (repeatable; extends config ignores)")
+    vi.add_argument(
+        "--listener-record",metavar="PATH",
+        help="Compare a listener record written by 'build --write-listener-record' (advisory claim)",
+    )
     _add_size_threshold_arguments(vi, " (overrides the config value)")
     # --- end validate subcommand ---
     sk=sub.add_parser("skaffold-build",help="Build and push for a Skaffold custom buildCommand (reads IMAGE, BUILD_CONTEXT, PUSH_IMAGE, PLATFORMS)")
@@ -796,6 +860,9 @@ def main():
         b.error("--validate cannot be used with --dry-run.")
     if validate and cfg.python_versions:
         b.error("--validate is not supported for Python version matrices; validate each layout separately.")
+    record_path=getattr(args,"write_listener_record",None)
+    if record_path is not None:
+        record_path=_listener_record_destination(b, cfg, record_path)
     ignores=[*cfg.validate.get("ignore", []), *(getattr(args,"ignore",None) or [])]
     try:
         validate_ignores(ignores)
@@ -830,7 +897,11 @@ def main():
         handler.addFilter(log_filter)
     try:
         try:
-            builder=ImageBuilder(cfg)
+            builder=(
+                ImageBuilder(cfg)
+                if record_path is None
+                else ImageBuilder(cfg, output_files=(record_path,))
+            )
             out=builder.build()
         except (GitTagError, ReleaseNotesError) as exc:
             _exit_with_message(
@@ -864,12 +935,25 @@ def main():
             print("Built:", cfg.redact(str(out)))
 
         with ExitStack() as stack:
-            if validate:
+            if validate or record_path is not None:
                 try:
                     stack.enter_context(output_directory_lock(builder.config.output_dir))
                 except (OSError, RuntimeError) as exc:
                     print(f"error: {cfg.redact(str(exc))}", file=sys.stderr)
                     raise SystemExit(2)
+            if record_path is not None:
+                try:
+                    write_listener_record(builder, record_path)
+                except (OSError, ValueError) as exc:
+                    print(
+                        f"error: could not write listener record: {cfg.redact(str(exc))}\n"
+                        f"The OCI layout in {cfg.redact(str(builder.config.output_dir))} and any other "
+                        "build outputs were already written; nothing was validated or pushed.",
+                        file=sys.stderr,
+                    )
+                    raise SystemExit(1)
+                print("Wrote listener record (advisory claim, not proof of a bind):", cfg.redact(str(record_path)))
+            if validate:
                 images = builder.platform_images
                 multi = len(images) > 1
                 for image in images:
@@ -898,7 +982,7 @@ def main():
                     password=password,
                     show_progress=not args.no_progress,
                 )
-                if validate and cfg.scan:
+                if (validate or record_path is not None) and cfg.scan:
                     push_options["_output_locked"]=True
                 try:
                     pushed=builder.push(**push_options)

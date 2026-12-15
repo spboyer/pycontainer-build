@@ -4,6 +4,22 @@ All notable changes to this project are documented here.
 
 ## Unreleased
 
+### Added
+
+- Add opt-in listener records (#232). `build --write-listener-record PATH`
+  atomically writes deterministic JSON bound to the built manifest, config,
+  platform and image-index digests, with statically established listener
+  claims (command ports, Gradio default or source-literal ports read from the
+  emitted layers, or allowlisted port environment variable names, never
+  values). It creates `PATH` or replaces an existing listener record there,
+  never another file; a `PATH` inside the build context is excluded from
+  build inputs as that one literal file, so the next build does not package
+  it. `validate image --listener-record PATH` compares a
+  matching record's claim with the exposed TCP ports as advisory PCB014.
+  Records are never discovered implicitly, are not authenticated and do not
+  prove a bind; PCB009 and PCB010 are unchanged, and nothing changes without
+  these flags.
+
 ### Fixed
 
 - When redirected output uses a legacy code page such as cp1252 on Windows,

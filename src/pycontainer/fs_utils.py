@@ -6,6 +6,7 @@ import os
 import stat
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from itertools import dropwhile
 from pathlib import Path, PureWindowsPath
 
@@ -43,6 +44,17 @@ MAX_PROJECT_FILE_BYTES = 16 * 1024 * 1024
 
 class FileTooLargeError(ValueError):
     """Raised when a file read into memory exceeds its size bound."""
+
+
+@dataclass(frozen=True)
+class LiteralContextPath:
+    """One exact context-relative file path, compared literally instead of as a pattern.
+
+    Deliberately not a ``str`` so wildcard characters in the name are never globbed and
+    de-duplication cannot merge it with an equal user pattern.
+    """
+
+    parts: tuple
 
 
 def read_bytes_limited(path, limit=None):
@@ -113,6 +125,10 @@ def path_is_excluded(relative_path, excludes):
     """Return whether a path or any parent directory matches a pattern."""
     parts = Path(relative_path).as_posix().split("/")
     for exclude in excludes:
+        if isinstance(exclude, LiteralContextPath):
+            if tuple(parts) == exclude.parts:
+                return True
+            continue
         pattern = str(exclude).replace("\\", "/").removeprefix("./").rstrip("/")
         if not pattern:
             continue
@@ -186,10 +202,15 @@ def context_exclude_paths(
     *,
     output_dir=None,
     cache_dir=None,
+    output_files=(),
     exclude_paths=(),
     exclude_defaults=True,
 ):
-    """Return root-relative paths and patterns excluded from context scans."""
+    """Return root-relative paths and patterns excluded from context scans.
+
+    Each of ``output_files`` that resolves inside the context is excluded as one literal path,
+    even before it exists; one outside the context adds nothing.
+    """
     excludes = list(DEFAULT_CONTEXT_EXCLUDES) if exclude_defaults else []
     context = Path(os.path.abspath(context_dir))
     for generated_path in (output_dir, cache_dir):
@@ -205,9 +226,18 @@ def context_exclude_paths(
             except ValueError:
                 continue
 
+    # Scans never traverse directory links, so only the resolved location can be collected.
+    literal_paths = []
+    for output_file in output_files:
+        try:
+            relative = Path(os.path.abspath(output_file)).resolve().relative_to(context.resolve())
+        except ValueError:
+            continue
+        literal_paths.append(LiteralContextPath(relative.parts))
+
     for path in exclude_paths:
         excludes.append(relative_context_path(path).as_posix())
-    return tuple(dict.fromkeys(excludes))
+    return tuple(dict.fromkeys([*excludes, *literal_paths]))
 
 
 def _is_directory_link(path):

@@ -11,6 +11,8 @@ pycontainer validate image --tag myapp:latest --platform linux/arm64 --fail-on e
 pycontainer validate image --config pycontainer.toml --ignore PCB004
 pycontainer validate image --max-image-size-mb 500 --max-layer-size-mb 200
 pycontainer build --config pycontainer.toml --validate --push
+pycontainer build --write-listener-record listener.json
+pycontainer validate image --listener-record listener.json
 ```
 
 `--output` defaults to `dist/image`. A tag selects an exact
@@ -40,6 +42,7 @@ their reachable contents are still verified.
 | PCB011 | warning | A port below 1024 is exposed while the user is non-root. Listen on 1024 or higher, or ensure the runtime permits binding it. |
 | PCB012 | info | UDP or SCTP ports are present. They are preserved unchanged and excluded from the listener check. |
 | PCB013 | info | Base-image ports were dropped because configured `exposed-ports` replace `ExposedPorts`. Reported only by `build --validate`. |
+| PCB014 | warning | A caller-supplied [listener record](#listener-records) matched the image, and its recorded listener claim differs from the exposed TCP ports. The claim is advisory, not an observed bind, and does not replace PCB009 or PCB010. Align the application and `exposed-ports`. Reported only with `validate image --listener-record`. |
 
 `info` findings are
 reported but never affect the exit code, whatever `--fail-on` threshold is
@@ -107,7 +110,9 @@ image index. When combined with `--scan`, both gates must pass.
 
 JSON output contains `image` (selected `digest` and `platform`),
 `provenance.status`, a `findings` array and a `size` object. Each finding has
-`rule_id`, `severity`, `message` and `remediation`. Usage and validation errors are
+`rule_id`, `severity`, `message` and `remediation`. With `--listener-record`,
+it also contains a `listener_record` object; without it, the report is
+unchanged. Usage and validation errors are
 written to stderr with exit 2 and no JSON report on stdout.
 
 ## Stored size report
@@ -205,6 +210,175 @@ overrides are not inferred, and the image config does not record a separately
 resolved listener port. `ExposedPorts` is metadata only and does not prove
 what the process binds. Named users are not resolved against `/etc/passwd`
 for PCB011; non-numeric users other than `root` are treated as non-root.
+A build can record some of these claims in an explicit
+[listener record](#listener-records); the direct check above is unchanged.
+
+## Listener records
+
+A listener record is an opt-in JSON file that `build` writes and that
+`validate image` reads only when you pass it. It records a static listener
+claim for the exact images just built, so validation can compare it with
+`ExposedPorts`. It is advisory: a digest binds the record to an image, but it
+does not authenticate the record or prove that any process binds the port.
+
+```bash
+pycontainer build --write-listener-record listener.json
+pycontainer validate image --listener-record listener.json --format json
+```
+
+Nothing is discovered implicitly. Without the listener-record flags, builds,
+reports and exit codes are unchanged. Validation never reads a record from a
+neighboring file, image label, annotation or the layout, and image labels are
+never trusted as listener claims. A record written inside the build context
+is not packaged by the next build; see [Writing](#writing).
+
+### Writing
+
+`build --write-listener-record PATH` writes the record after the OCI layout,
+while holding the output lock and before `--validate` or a push. The file is
+written atomically (a temporary file in the same directory, then a rename),
+so readers see either the previous file or the complete new one. `PATH` must
+name a file outside the output directory, in an existing directory, and must
+not be the `--scan-report` path when scanning. `PATH` may be inside the
+project or build context, such as `listener.json`, but not at a discovered
+project metadata or dependency path (such as `pyproject.toml` or `uv.lock`)
+or the explicitly configured requirements or lockfile path.
+
+With the flag, a `PATH` that resolves inside the build context is treated as
+a build output, not an input: that one file is excluded wherever context
+exclusions apply (source selection, framework detection and layer cache
+keys), so an unchanged rebuild does not package the previous record. It is
+matched as one literal path, never as a pattern, including before it first
+exists; brackets or other wildcard characters in its name match only that
+file, and other files, including similarly named ones, remain inputs. Without
+the flag, or when `PATH` is outside the context, nothing extra is excluded.
+
+`PATH` must be new or already hold a valid version-1 listener record, which
+is replaced even if it describes an earlier image; the existing record is
+read only to check its format, and its claim is not used. The command never
+replaces any other existing file, such as a configuration file, source file or
+other JSON, and never replaces a symbolic link or other non-regular file. An
+empty value, a directory, a missing parent directory, a rejected existing
+file, an input or scan-report collision, `--dry-run` and Python version matrices
+are usage errors (exit 2) before anything is built. The existing-file check runs again
+just before the rename, so a file the build created at `PATH` is left
+unchanged and the command exits 1. The checks do not lock `PATH` against a
+concurrent writer.
+
+If writing fails, the command exits 1 and says so: the OCI layout and any
+other build outputs already exist, but nothing was validated or pushed. A
+successful write prints `Wrote listener record (advisory claim, not proof of a
+bind): PATH`. `build --validate` does not read the record it writes; run
+`validate image --listener-record` to compare it.
+
+The same build produces byte-identical records: keys are sorted, images are
+ordered by platform, and only ASCII JSON is written. The format is:
+
+```json
+{
+  "images": [
+    {
+      "config_digest": "sha256:<config>",
+      "exposed_ports_intent": "default",
+      "listeners": [{"origin": "framework-default", "port": 7860}],
+      "manifest_digest": "sha256:<manifest>",
+      "platform": {"architecture": "amd64", "os": "linux"}
+    }
+  ],
+  "index_digest": null,
+  "schema": "pycontainer-build/listener-record",
+  "version": 1
+}
+```
+
+- `index_digest` is the multi-platform image index digest, or `null` for a
+  single-platform build.
+- Each image is bound to its manifest digest, config digest and exact
+  `os`, `architecture` and optional `variant`. Tags are not recorded, so
+  retagging does not invalidate a record.
+- `exposed_ports_intent` records how the build set exposed ports: `unset`
+  (not configured, so base-image ports apply), `default` (generated from the
+  detected framework), `empty` (explicitly cleared with `[]`) or `configured`
+  (explicit ports). It never comes from `ExposedPorts` and does not imply a
+  listener.
+- `listeners` is empty when no claim can be established statically. Otherwise
+  each entry has an `origin`:
+
+| Origin | Meaning |
+|---|---|
+| `command` | Ports from the direct listener check of the image's `Entrypoint` and `Cmd`. One or more entries. |
+| `framework-default` | Gradio's default port 7860, for a `python <script>` launch whose emitted script sets no port and whose image sets no `GRADIO_SERVER_PORT`. |
+| `source-literal` | A literal Gradio `launch(server_port=...)` in the emitted script. |
+| `environment` | `{"origin": "environment", "env": NAME}` for an allowlisted variable set exactly once to a canonical port in the image `Env`: `UVICORN_PORT`, `FLASK_RUN_PORT` or `STREAMLIT_SERVER_PORT` for a recognized server with no port option, or `GRADIO_SERVER_PORT` for a Gradio script. Only the name is recorded; validation reads the value from the image config and does not print it. |
+
+Gradio claims come from the emitted layer bytes, not the build context. The
+builder streams the image's gzip or uncompressed tar layers, verifies each
+layer's digest and size, and reads the script from the top layer, so reused
+cached layers, source edits made during the build and later overlays are all
+reflected. A source edit after the build does not change the record.
+
+No claim is recorded, rather than guessed, when the launch or port cannot be
+established. Examples include a shell wrapper or any command other than
+exactly `python <script>`; a script that is missing from the top layer,
+duplicated, a symlink or hardlink, below a symlinked ancestor, removed by a
+whiteout, unparseable or undecodable; a `gradio` module or package beside the
+script; a dynamic `server_port`, several `launch` calls or ports, or a Gradio
+app mounted in another server; `GRADIO_SERVER_PORT` set more than once or to a
+non-canonical value; a script that uses `os.environ` other than to read it,
+or calls `putenv` or `unsetenv`, or any application file in the working
+directory (other than installed dependencies) that mentions
+`GRADIO_SERVER_PORT`, `dotenv` or `putenv`; an unsupported `PYTHONPATH`; zstd
+or other layer compression; and, for uvicorn, Flask and Streamlit, a port
+option, `--uds`, `--fd`, an env file or informational options. No default port
+is claimed for uvicorn, Flask or Streamlit.
+
+### Validating
+
+`validate image --listener-record PATH` reads exactly that file. A missing,
+unreadable or non-regular file is an operational error (exit 2). Content is
+checked strictly: at most 256 KiB, nesting depth 8, 64 images and 16
+listeners per image; no repeated JSON keys, unknown or missing fields,
+non-finite numbers, or booleans or out-of-range values as ports; supported
+`schema` and `version`; lowercase `sha256:` digests; well-formed platform
+fields; no repeated manifests, platforms or ports; only allowlisted
+environment names; and only `command` listeners combined in one entry.
+
+The JSON `listener_record` object has `status`, `reason`,
+`exposed_ports_intent`, `claims`, `applied` and `note`:
+
+- `invalid`: the content is malformed or unsupported. No claim is used and
+  the exit code is unaffected.
+- `mismatched`: the record is valid but bound to a different index, manifest,
+  config or platform, or its intent or claim no longer agrees with the
+  selected image's command, environment or `ExposedPorts`. No claim is used.
+  When the image is selected from a multi-platform image index, that index's
+  digest must equal `index_digest`; otherwise `index_digest` must be `null`.
+- `matched`: the record applies to the selected image. When the direct check
+  already found the listener ports, the record adds nothing (`applied` is
+  `false`) and PCB009 remains the only port comparison. Otherwise a
+  disagreement between the claim and the exposed TCP ports is reported as
+  PCB014. With `empty` intent the message adds that clearing exposed ports
+  does not mean nothing listens.
+
+PCB009 and PCB010 are evaluated exactly as without a record, so PCB010 is
+still reported for an unknown direct listener even when a matching record
+supplies a claim. PCB014 is a warning that `--ignore PCB014` or
+`[build.validate] ignore` can suppress. Text output prints one line with the
+record status.
+
+A record holds only digests, platforms, the intent, listener origins, ports
+and allowlisted environment names. It contains no paths, commands,
+environment values, labels or secrets, and validation never prints
+environment values.
+
+Limitations: a record cannot see runtime overrides (`docker run` commands,
+arguments or environment), `sitecustomize` or `.pth` hooks, Gradio's search
+for a free port from 7860 through 7959, whether `launch` is reached, or
+environment changes made by imported modules that do not use the scanned
+markers. Lower layers are checked for shadowing, path conflicts and markers,
+not parsed as the script. Validation does not re-scan layers; it checks that
+the claim is consistent with the selected image config. Hermetic tests of this
+feature do not prove that a container binds the recorded port.
 
 ## Integrity and limits
 
