@@ -28,6 +28,7 @@ prove a container starts. Runtime evidence lives in `docs/TESTING.md`.
 | Harden the runtime user and filesystem | [Runtime security fragments](security-fragments.md) | [Security fragments](../tests/test_security_fragments.py), [process identity](../tests/test_process_identity.py) |
 | Inspect, analyze or squash image layers | [Image inspection](inspection.md), [layer squashing](layer-squashing.md) | [Layer inspection](../tests/test_layer_inspect.py), [squash](../tests/test_squash.py) |
 | Validate an image offline | [Offline image validation](validation.md) | [Validate image](../tests/test_validate_image.py) |
+| Record and check advisory listener port claims | [Listener records](validation.md#listener-records) | [Listener record](../tests/test_listener_record.py) |
 | See what earlier builds produced | [Build history](build-history.md) | [Build history](../tests/test_build_history.py) |
 | Verify base-image signatures before building | [Base image trust](base-image-trust.md) | [Base trust](../tests/test_base_trust.py) |
 | Sign pushed images (experimental) | [Image signing](image-signing.md) | [Signing](../tests/test_signing.py) |

@@ -1524,6 +1524,17 @@ above it, and 2 for usage, layout or integrity errors. Base-image provenance
 is reported as unknown, not inferred from labels. See the
 [image validation rules, suppression and limits](docs/validation.md).
 
+`pycontainer build --write-listener-record listener.json` opts in to a
+digest-bound JSON record of statically established listener claims (for
+example a Gradio default or source-literal port, or an allowlisted port
+environment variable name). Pass it explicitly to
+`pycontainer validate image --listener-record listener.json` to compare the
+claim with the exposed ports as advisory PCB014. A record is not
+authenticated and is not proof that anything binds the port. With the flag, a
+record path inside the build context is excluded from build inputs as that
+one literal file, so the next build does not package it; see
+[listener records](docs/validation.md#listener-records).
+
 ### Generating a configuration file
 
 `pycontainer init` writes a `[build]` file offline from a template, or from an

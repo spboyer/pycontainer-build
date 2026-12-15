@@ -107,6 +107,12 @@ RULES = {
         "Configured exposed ports replaced the base image's exposed ports.",
         "Add base-image ports to exposed_ports if the application still needs them.",
     ),
+    "PCB014": (
+        "warning",
+        "A recorded listener claim and the exposed TCP ports differ.",
+        "Expose the claimed port or correct the listener; the record is an advisory claim, "
+        "not an observed bind.",
+    ),
 }
 
 PORT_PROTOCOLS = ("tcp", "udp", "sctp")
@@ -290,6 +296,7 @@ class _VerifiedLayout:
         self.root = Path(root)
         self.indexes = {}
         self.images = {}
+        self.config_digests = {}
         self.heights = {}
         self.kinds = {}
         self.verified_sizes = {}
@@ -409,6 +416,7 @@ class _VerifiedLayout:
                 config, runtime, config_descriptor["size"],
                 [(layer["digest"], layer["size"], layer["mediaType"]) for layer in layers],
             )
+            self.config_digests[digest] = config_descriptor["digest"]
             subject = document.get("subject")
             self.heights[digest] = (
                 1 + self._walk(subject, depth + 1, ancestors | {digest})
@@ -515,8 +523,10 @@ class _VerifiedLayout:
 
         if len(candidates) > 1 and any(_platform(entry) is None for entry in candidates):
             raise ImageValidationError("Multiple image manifests must declare their platforms.")
+        index_digest = None
         if len(candidates) == 1 and candidates[0]["digest"] in self.indexes:
-            selected = self._select_index(self.indexes[candidates[0]["digest"]], requested)
+            index_digest = candidates[0]["digest"]
+            selected = self._select_index(self.indexes[index_digest], requested)
         elif len(candidates) == 1 and _platform(candidates[0]) is None:
             selected = candidates[0]
         else:
@@ -527,7 +537,7 @@ class _VerifiedLayout:
             actual[:2] != requested[:2] or (requested[2] is not None and actual[2] != requested[2])
         ):
             raise ImageValidationError("Image config platform does not match the requested platform.")
-        return selected["digest"], actual, runtime
+        return selected["digest"], actual, runtime, index_digest
 
 
 def _references(descriptor):
@@ -787,6 +797,10 @@ def _findings(runtime, ignores, base_exposed_ports=None, redact=str):
             triggered.append(("PCB005", None))
             break
     triggered.extend(_port_findings(runtime, not root, base_exposed_ports, redact))
+    return _rule_findings(triggered, ignores)
+
+
+def _rule_findings(triggered, ignores):
     findings = []
     for rule_id, message in triggered:
         if rule_id in ignores:
@@ -880,14 +894,16 @@ def _size_findings(size, thresholds, ignores):
 
 def validate_image(
     output, tag=None, platform=None, ignores=(), base_exposed_ports=None, redact=str, *,
-    thresholds=None, expected_digest=None, base_layer_count=None,
+    thresholds=None, expected_digest=None, base_layer_count=None, listener_record=None,
 ):
     """Verify every reachable blob, then lint one unambiguously selected image.
 
     ``base_layer_count`` attributes the first layers of the selected manifest to the base
     image. It requires ``expected_digest``, the manifest digest the caller built.
     ``base_exposed_ports`` lists known base ports; ``redact`` sanitizes diagnostic keys and
-    reported layer media types.
+    reported layer media types. ``listener_record`` holds the bytes of a caller-supplied
+    listener record; a matching record adds an advisory claim but never replaces the direct
+    listener check.
     """
     if base_layer_count is not None and expected_digest is None:
         raise ValueError("Base layer attribution requires the expected manifest digest.")
@@ -909,21 +925,33 @@ def validate_image(
     }
     layout = _VerifiedLayout(output)
     index, entries = layout.verify()
-    digest, selected_platform, runtime = layout.select(index, entries, tag, platform)
+    digest, selected_platform, runtime, index_digest = layout.select(index, entries, tag, platform)
     if expected_digest is not None and digest != expected_digest:
         raise ImageValidationError("The built image no longer matches the selected layout manifest.")
     _, _, config_size, layers = layout.images[digest]
     size = _size_report(config_size, layers, base_layer_count, thresholds, redact)
     ignored = set(ignores)
-    return {
+    record_section, record_triggered = None, []
+    if listener_record is not None:
+        from .listener_record import evaluate_listener_record
+
+        record_section, record_triggered = evaluate_listener_record(
+            listener_record, digest=digest, config_digest=layout.config_digests[digest],
+            platform=selected_platform, index_digest=index_digest, runtime=runtime,
+        )
+    report = {
         "image": {"digest": digest, "platform": "/".join(part for part in selected_platform if part)},
         "provenance": {"status": "unknown"},
         "findings": (
             _findings(runtime, ignored, base_exposed_ports, redact)
+            + _rule_findings(record_triggered, ignored)
             + _size_findings(size, thresholds, ignored)
         ),
         "size": size,
     }
+    if record_section is not None:
+        report["listener_record"] = record_section
+    return report
 
 
 def finding_exit_code(report, fail_on="warning"):

@@ -50,6 +50,20 @@ def test_context_scan_prunes_generated_and_test_paths(tmp_path):
     assert "artifacts/nested/image.json" in included_paths
 
 
+def test_output_files_exclude_one_literal_context_path(tmp_path):
+    context = tmp_path / "context"
+    (context / "sub").mkdir(parents=True)
+    for name in ("app.py", "listener1.json", "sub/listener[1].json"):
+        (context / name).write_text("{}")
+    external = context_exclude_paths(context, output_files=[tmp_path / "listener[1].json"])
+    assert external == context_exclude_paths(context)
+
+    excludes = context_exclude_paths(context, output_files=[context / "listener[1].json"])
+    (context / "listener[1].json").write_text("{}")
+    files = [relative.as_posix() for _, relative in iter_files(context, ["."], exclude_paths=excludes)]
+    assert files == ["app.py", "listener1.json", "sub/listener[1].json"]
+
+
 def test_excluded_directories_are_pruned_during_walk(tmp_path, monkeypatch):
     context = tmp_path / "context"
     (context / ".venv" / "lib").mkdir(parents=True)

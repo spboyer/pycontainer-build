@@ -87,6 +87,16 @@ def _atomic_write_bytes(destination: Path, content: bytes) -> None:
         staged.unlink(missing_ok=True)
 
 
+def _generated_exposed_ports(config, exposed_ports):
+    """True while ``exposed_ports`` is still the unedited framework-generated default."""
+    return (
+        getattr(config, "_framework_ports_generated", False)
+        and exposed_ports is getattr(config, "_framework_generated_ports", None)
+        and not getattr(exposed_ports, "specified", False)
+        and tuple(exposed_ports) == getattr(config, "_framework_ports_snapshot", ())
+    )
+
+
 def parse_platform_variant(platform: str) -> Optional[str]:
     """Return an optional platform variant after validating the platform string."""
     parse_platform(platform)
@@ -604,7 +614,8 @@ def _verify_image_index(
         _verify_platform_image(layers_dir, image, check_diff_ids)
 
 class ImageBuilder:
-    def __init__(self, config: BuildConfig):
+    def __init__(self, config: BuildConfig, *, output_files=()):
+        """``output_files`` are files this build writes, never inputs, even inside the context."""
         self._base_config_blobs=set()
         self._pdm_filename_only_warning_suppressed = False
         config.validate_build_platforms()
@@ -624,14 +635,14 @@ class ImageBuilder:
             timing = BuildTiming()
             try:
                 with timing.phase("initialization"):
-                    self._initialize(config)
+                    self._initialize(config, output_files)
             except BaseException:
                 self._record_failed_history(timing, config)
                 raise
         else:
-            self._initialize(config)
+            self._initialize(config, output_files)
 
-    def _initialize(self, config: BuildConfig):
+    def _initialize(self, config: BuildConfig, output_files=()):
         context_dir=Path(config.context_dir)
         default_cache_dir=Path.home()/".pycontainer"/"cache"
         cache_dir=(
@@ -643,6 +654,7 @@ class ImageBuilder:
             context_dir,
             output_dir=config.output_dir,
             cache_dir=cache_dir,
+            output_files=output_files,
             exclude_paths=config.exclude_paths,
             exclude_defaults=config.exclude_defaults,
         )
@@ -833,12 +845,7 @@ class ImageBuilder:
             and not getattr(entry, "specified", False)
             and tuple(entry) == getattr(self.config, "_framework_entrypoint_snapshot", ())
         )
-        generated_ports = (
-            getattr(self.config, "_framework_ports_generated", False)
-            and exposed_ports is getattr(self.config, "_framework_generated_ports", None)
-            and not getattr(exposed_ports, "specified", False)
-            and tuple(exposed_ports) == getattr(self.config, "_framework_ports_snapshot", ())
-        )
+        generated_ports = _generated_exposed_ports(self.config, exposed_ports)
         if (
             detection and detection.name == "Jupyter" and entry
             and generated_entrypoint
