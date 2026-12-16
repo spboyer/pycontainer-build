@@ -191,9 +191,10 @@ recognizes `uvicorn` (`--port`), `gunicorn` (every `-b`/`--bind`; `unix:`
 binds are ignored when mixed with TCP binds; Unix-only binds or file
 descriptors make the TCP listener unknown), `flask run` (`--port`/`-p`), Django `runserver
 [addr:]port`, `streamlit run` (`--server.port`) and Jupyter `lab`, `notebook`
-and `server` (`--port`, `--ServerApp.port`, `--NotebookApp.port`), directly
-or through `python -m` (including `python -m django`). Gradio apps launched as `python app.py`, Celery
-workers and other commands produce PCB010 when ports are exposed. Django
+and `server` (`--port`, `--ServerApp.port`, `--NotebookApp.port`, `--LabApp.port`),
+directly or through `python -m` (including `python -m django`). Gradio apps
+launched as `python app.py`, Celery workers and other commands produce PCB010
+when ports are exposed. Django
 options other than the standard `runserver` options, before or after the
 address, also make the listener
 unknown, as do attached or clustered short options (`-p8000`, `-Rb :8000`)
@@ -201,6 +202,15 @@ and abbreviated long options (`--bin`), whose effect is parser-specific.
 An unmodeled option followed by an option-looking value is also ambiguous:
 for example, Flask can consume `--port=9000` as the value of `--extra-files`.
 These cases produce non-failing PCB010 rather than a guessed port mismatch.
+
+For Jupyter, both `--LabApp.port=8889` and `--LabApp.port 8889` are recognized.
+When the options can be parsed, the validator uses the last occurrence of any
+recognized port flag in argv, regardless of spelling. If no port flag is
+recognized or the last value is missing or invalid, the listener is unknown
+(PCB010) rather than a mismatch (PCB009). This is an offline validation rule,
+not a claim about Jupyter's runtime precedence. Framework detection still
+rejects conflicting values when inferring exposed ports from a configured
+Jupyter command.
 
 This check does not guess. Ports set through environment variables
 (`UVICORN_PORT`, `FLASK_RUN_PORT`, `STREAMLIT_SERVER_PORT`,

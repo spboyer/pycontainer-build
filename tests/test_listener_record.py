@@ -277,6 +277,7 @@ def test_matching_environment_claim_keeps_pcb010_and_raises_pcb014(tmp_path, mon
     captured = capsys.readouterr()
     report = json.loads(captured.out)
     findings = {item["rule_id"]: item for item in report["findings"]}
+    assert set(findings) == {"PCB010", "PCB014"}
     assert findings["PCB010"]["severity"] == "info"
     assert findings["PCB014"]["severity"] == "warning"
     assert "UVICORN_PORT" in findings["PCB014"]["message"] and "9000/tcp" in findings["PCB014"]["message"]
@@ -309,6 +310,27 @@ def test_direct_listener_check_is_not_replaced_by_a_record(tmp_path):
     ))
     assert section["status"] == "matched" and not section["applied"]
     assert "PCB009" in findings and "PCB014" not in findings
+
+
+@pytest.mark.parametrize(("claimed_port", "status"), [
+    pytest.param(8891, "matched", id="argv-port"),
+    pytest.param(8892, "mismatched", id="exposed-port"),
+])
+def test_jupyter_labapp_port_mismatch_is_not_replaced_by_a_record(tmp_path, claimed_port, status):
+    descriptor, config_descriptor = _synthetic(tmp_path, {
+        "Entrypoint": ["jupyter", "lab"],
+        "Cmd": ["--LabApp.port", "8891"],
+        "ExposedPorts": {"8892/tcp": {}},
+    })
+    before = image_validation.validate_image(tmp_path)
+    report = image_validation.validate_image(tmp_path, listener_record=_record_for(
+        descriptor, config_descriptor, listeners=[{"origin": "command", "port": claimed_port}],
+    ))
+    section = report["listener_record"]
+    assert section["status"] == status and not section["applied"]
+    assert report["findings"] == before["findings"]
+    assert [(item["rule_id"], item["severity"]) for item in report["findings"]] == [("PCB009", "warning")]
+    assert image_validation.finding_exit_code(report) == 1
 
 
 def test_cleared_exposed_ports_are_not_read_as_no_listener(tmp_path):
