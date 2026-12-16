@@ -491,7 +491,7 @@ def test_pdm_filename_only_config_is_rejected(tmp_path, table, key, value):
 
 
 @pytest.mark.parametrize("command", [["build"], ["validate", "config"], ["preview", "--baseline", "x"]])
-@pytest.mark.parametrize("option", ["--allow-pdm-filename-only", "--allow-pdm-filename-only=false"])
+@pytest.mark.parametrize("option", ["--allow-pdm-filename-only", "--allow-pdm-filename-only=false", "--allow-pdm", "--allow-p=true"])
 def test_removed_pdm_cli_option_has_migration_guidance(monkeypatch, capsys, command, option):
     with pytest.raises(SystemExit) as exc:
         _run_cli(monkeypatch, [*command, option])

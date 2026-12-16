@@ -773,13 +773,12 @@ ignored, so `PIP_INDEX_URL`, `pip.conf`, `--find-links` wheelhouses or another
 index serving the same hash cannot substitute an artifact. Per-package sources
 come from uv `source.registry`, Poetry `source` (none means PyPI, which must
 then be an enabled Poetry source) and Pipenv `index` (unset means Pipenv's
-first source; `install_search_all_sources` fails closed). PDM records no per-package index, so a PDM lock is accepted
-only with a single effective index (PyPI or one source named `pypi`), and
-`pdm.toml` `[pypi]` settings are rejected. User or global PDM index settings
-(`pdm config pypi.url`, `PDM_PYPI_URL`) are not recorded in the lock and
-cannot be detected; such a lock is installed from PyPI, where its hashes must
-still match. To build through a PyPI mirror,
-relock against the mirror so the lock records it. The recorded index is
+first source; `install_search_all_sources` fails closed). PDM `static_urls`
+locks record each artifact's URL, so recorded URLs are authoritative: PDM
+sources, `pdm.toml` `[pypi]` settings and user or global PDM index settings
+(`pdm config pypi.url`, `PDM_PYPI_URL`) do not select artifacts. To build
+through a mirror, relock against the mirror so the lock records its URLs.
+For the other lock formats, the recorded index is
 trusted for the files its pages link to (PyPI serves them from
 files.pythonhosted.org), and hashes verify the bytes. Recorded indexes must
 use HTTPS; plain HTTP is accepted only for loopback hosts, because pip may

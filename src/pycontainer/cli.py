@@ -399,6 +399,23 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
     b.add_argument("--volume",dest="volumes",action="append",help="Declare an absolute container path as an OCI volume (repeatable; merged with base volumes; metadata only, no mount is created)")
     b.add_argument("--image-user",dest="user",metavar="USER[:GROUP]",help="OCI image User: user, uid, user:group, uid:gid, uid:group or user:gid; an empty value inherits the base image User (metadata only; names resolve in the target image at run time)")
 
+REMOVED_PDM_OPTION = "--allow-pdm-filename-only"
+
+def _option_strings(parser):
+    for action in parser._actions:
+        yield from action.option_strings
+        if isinstance(action, argparse._SubParsersAction):
+            for child in action.choices.values():
+                yield from _option_strings(child)
+
+def _is_removed_pdm_option(name, parser):
+    """Match the removed option or an abbreviation argparse would have resolved to it."""
+    if not name.startswith("--") or not REMOVED_PDM_OPTION.startswith(name):
+        return False
+    return name == REMOVED_PDM_OPTION or not any(
+        option.startswith(name) for option in _option_strings(parser)
+    )
+
 def main():
     _tolerate_unencodable_output()
     parser=argparse.ArgumentParser()
@@ -536,7 +553,7 @@ def main():
     for argument in sys.argv[1:]:
         if argument == "--":
             break
-        if argument.split("=", 1)[0] == "--allow-pdm-filename-only":
+        if _is_removed_pdm_option(argument.split("=", 1)[0], parser):
             parser.error(
                 "--allow-pdm-filename-only was removed; remove the option and "
                 "relock PDM projects with `pdm lock -S static_urls`."
