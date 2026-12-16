@@ -724,7 +724,7 @@ def _listeners(argv):
     if name == "streamlit":
         return _last_port(args, ("--server.port",))
     if name == "jupyter":
-        return _last_port(args, ("--port", "--ServerApp.port", "--NotebookApp.port"))
+        return _last_port(args, ("--port", "--ServerApp.port", "--NotebookApp.port", "--LabApp.port"))
     return _UNKNOWN
 
 

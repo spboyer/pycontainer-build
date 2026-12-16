@@ -2137,6 +2137,67 @@ def test_listener_and_exposed_port_rules(tmp_path, monkeypatch, capsys, config, 
         assert findings["PCB009"]["severity"] == "warning"
 
 
+@pytest.mark.parametrize("port_option", [
+    pytest.param(["--LabApp.port=8891"], id="equals"),
+    pytest.param(["--LabApp.port", "8891"], id="separate"),
+])
+@pytest.mark.parametrize("exposed_port", [8891, 8892], ids=["match", "mismatch"])
+def test_jupyter_labapp_port_checks_exposure(tmp_path, monkeypatch, capsys, port_option, exposed_port):
+    code, findings = _port_findings(tmp_path, monkeypatch, capsys, {
+        "Entrypoint": ["jupyter", "lab", *port_option],
+        "ExposedPorts": {f"{exposed_port}/tcp": {}},
+    })
+    if exposed_port == 8891:
+        assert code == 0
+        assert not findings
+    else:
+        assert code == 1
+        assert set(findings) == {"PCB009"}
+        assert findings["PCB009"]["severity"] == "warning"
+        assert "listening on 8891/tcp" in findings["PCB009"]["message"]
+        assert f"exposing {exposed_port}/tcp" in findings["PCB009"]["message"]
+        assert _validate(monkeypatch, tmp_path, "--format", "json", "--fail-on", "error") == 0
+        assert _report(capsys)["findings"] == [findings["PCB009"]]
+
+
+@pytest.mark.parametrize(("port_options", "exposed_port"), [
+    pytest.param(
+        ["--port=8891", "--ServerApp.port", "8892", "--NotebookApp.port=8893", "--LabApp.port", "8894"],
+        8894, id="labapp-last",
+    ),
+    pytest.param(
+        ["--LabApp.port=8894", "--port", "8891", "--ServerApp.port=8892", "--NotebookApp.port", "8893"],
+        8893, id="notebookapp-last",
+    ),
+])
+def test_jupyter_mixed_port_options_follow_argv_order(tmp_path, monkeypatch, capsys, port_options, exposed_port):
+    code, findings = _port_findings(tmp_path, monkeypatch, capsys, {
+        "Entrypoint": ["jupyter"],
+        "Cmd": ["lab", *port_options],
+        "ExposedPorts": {f"{exposed_port}/tcp": {}},
+    })
+    assert code == 0
+    assert not findings
+
+
+@pytest.mark.parametrize("port_option", [
+    pytest.param(["--LabApp.port=invalid"], id="nonnumeric"),
+    pytest.param(["--LabApp.port", "0"], id="zero"),
+    pytest.param(["--LabApp.port=65536"], id="out-of-range"),
+    pytest.param(["--LabApp.port="], id="empty-value"),
+    pytest.param(["--LabApp.port"], id="missing-value"),
+])
+def test_jupyter_last_malformed_labapp_port_leaves_listener_unknown(tmp_path, monkeypatch, capsys, port_option):
+    code, findings = _port_findings(tmp_path, monkeypatch, capsys, {
+        "Entrypoint": ["jupyter", "lab", "--ServerApp.port=8891", *port_option],
+        "ExposedPorts": {"8891/tcp": {}},
+    })
+    assert code == 0
+    assert set(findings) == {"PCB010"}
+    assert findings["PCB010"]["severity"] == "info"
+    assert "no listener was guessed" in findings["PCB010"]["message"]
+
+
 @pytest.mark.parametrize(
     "config",
     [
