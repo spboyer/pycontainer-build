@@ -1,0 +1,100 @@
+name: Safe Build Container with pycontainer v0.6.0
+
+# The pinned Node 24 actions require Actions Runner 2.327.1 or later.
+
+on:
+  workflow_call:
+    inputs:
+      profile:
+        description: Bounded profile selector from .github/pycontainer-build.toml
+        required: false
+        default: 0
+        type: number
+    secrets:
+      REGISTRY_USERNAME:
+        description: Registry username
+        required: false
+      REGISTRY_PASSWORD:
+        description: Registry password or token
+        required: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: Safe Container Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Protect runner checkout paths
+        shell: bash
+        run: |
+          printf '::add-mask::%s\n' "$GITHUB_WORKSPACE/.pycontainer-build"
+          printf '::add-mask::%s\n' "$GITHUB_WORKSPACE"
+
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout immutable pycontainer-build workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .pycontainer-build
+          persist-credentials: false
+
+      - name: Validate fixed build profile
+        id: configuration
+        shell: bash
+        run: >-
+          python3 .pycontainer-build/.github/scripts/pycontainer_safe_workflow.py
+          prepare --profile ${{ inputs.profile }}
+
+      - name: Select environment phase
+        shell: bash
+        run: >-
+          python3 .pycontainer-build/.github/scripts/pycontainer_safe_workflow.py
+          phase environment
+
+      - name: Set up canonical Python version
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ steps.configuration.outputs.python-version }}
+
+      - name: Install immutable pycontainer-build source
+        shell: bash
+        run: python -m pip install --no-deps ./.pycontainer-build
+
+      - name: Select build phase
+        shell: bash
+        run: >-
+          python .pycontainer-build/.github/scripts/pycontainer_safe_workflow.py
+          phase build
+
+      - name: Build without exporting subprocess output
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: >-
+          python .pycontainer-build/.github/scripts/pycontainer_safe_workflow.py
+          build
+
+      - name: Report failed terminal state
+        if: ${{ failure() }}
+        shell: bash
+        run: >-
+          python3 .pycontainer-build/.github/scripts/pycontainer_safe_workflow.py
+          finalize --status failure
+
+      - name: Report cancelled terminal state
+        if: ${{ cancelled() }}
+        shell: bash
+        run: >-
+          python3 .pycontainer-build/.github/scripts/pycontainer_safe_workflow.py
+          finalize --status cancelled

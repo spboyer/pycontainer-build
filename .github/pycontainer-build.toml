@@ -1,0 +1,21 @@
+schema = 1
+
+[profiles.0]
+python-version = "3.11"
+tag = "synthetic-private-tag-profile-0:{caller_sha}"
+base-image = "python:3.11-slim"
+context = "examples/fastapi-app"
+push = false
+dry-run = true
+include-deps = false
+sbom = ""
+
+[profiles.1]
+python-version = "3.12"
+tag = "synthetic-private-tag-profile-1:{caller_sha}"
+base-image = "python:3.12-slim"
+context = "examples/fastapi-app"
+push = false
+dry-run = true
+include-deps = true
+sbom = "spdx"

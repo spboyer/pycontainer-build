@@ -36,5 +36,5 @@ prove a container starts. Runtime evidence lives in `docs/TESTING.md`.
 | Fail builds on vulnerabilities (experimental) | [Vulnerability scanning](vulnerability-scanning.md) | [Scanning](../tests/test_scanning.py) |
 | Push non-runnable OCI artifacts (experimental) | [OCI artifacts](oci-artifacts.md) | [Artifacts](../tests/test_artifact.py) |
 | Generate Compose and Kubernetes files | [Deployment artifacts](deployment-artifacts.md) | [Deployment artifacts](../tests/test_deployment_artifacts.py) |
-| Build in GitHub Actions and other CI | [GitHub Actions](github-actions.md), [GitLab](ci/gitlab.md), [Jenkins](ci/jenkins.md), [CircleCI](ci/circleci.md) | [CI examples](../tests/test_ci_examples.py) |
+| Build in GitHub Actions and other CI | [GitHub Actions](github-actions.md), [GitLab](ci/gitlab.md), [Jenkins](ci/jenkins.md), [CircleCI](ci/circleci.md) | [Safe GitHub Actions workflow](../tests/test_github_actions_safe_workflow.py), [CI examples](../tests/test_ci_examples.py) |
 | Validate config in pre-commit | [Pre-commit](pre-commit.md) | [Pre-commit hook](../tests/test_pre_commit_hook.py) |

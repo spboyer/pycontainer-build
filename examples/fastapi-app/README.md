@@ -74,7 +74,23 @@ azd up
 
 ### CI/CD with GitHub Actions
 
-Create `.github/workflows/build.yml`:
+At the caller repository root, create `.github/pycontainer-build.toml`:
+
+```toml
+schema = 1
+
+[profiles.0]
+python-version = "3.11"
+tag = "ghcr.io/{caller_repository}/fastapi-demo:{caller_sha}"
+base-image = "python:3.11-slim"
+context = "examples/fastapi-app"
+push = true
+dry-run = false
+include-deps = true
+sbom = ""
+```
+
+Then create `.github/workflows/build.yml`:
 
 ```yaml
 name: Build Container
@@ -85,16 +101,17 @@ on:
 
 jobs:
   build:
-    uses: spboyer/pycontainer-build/.github/workflows/pycontainer-build.yml@main
+    uses: spboyer/pycontainer-build/.github/workflows/pycontainer-build-safe-v0.6.0.yml@v0.6.0
     with:
-      tag: ghcr.io/${{ github.repository }}/fastapi-demo:${{ github.sha }}
-      context: ./examples/fastapi-app
-      include-deps: true
-      push: true
+      profile: 0
     permissions:
       contents: read
       packages: write
 ```
+
+The fixed config keeps free-form build values out of the reusable-workflow
+input preamble. The legacy `pycontainer-build.yml@main` entry point remains
+available but does not provide the safe-log contract.
 
 ## Run Locally (Testing)
 

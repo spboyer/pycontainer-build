@@ -277,17 +277,16 @@ jobs:
         run: uv run --locked npm run package
 
   reusable-workflow-smoke:
-    name: Reusable workflow source-install smoke
+    name: Safe reusable workflow smoke
     needs: changes
     if: needs.changes.outputs.core == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    uses: ./.github/workflows/pycontainer-build.yml
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [0, 1]
+    uses: ./.github/workflows/pycontainer-build-safe-v0.6.0.yml
     with:
-      python-version: "3.11"
-      tag: smoke:local
-      context: examples/fastapi-app
-      push: false
-      include-deps: false
-      dry-run: true
+      profile: ${{ matrix.profile }}
     permissions:
       contents: read
       packages: write
