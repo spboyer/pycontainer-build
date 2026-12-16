@@ -2,6 +2,69 @@
 
 ## Current executable checks
 
+### Dependency grouping evidence (#33, 2026-12-16)
+
+On Windows, CPython 3.14.4, uv 0.13.9 and pip 26.3, the grouped dependency
+regressions exercise uv, Poetry, Pipenv, PDM static URLs, requirements and
+pure-Python virtualenvs. They compare installed files and inventory, verify
+layer/DiffID order, and reject malformed ownership records, corrupt blobs,
+missing historical manifests and shallow history. Existing Python-matrix
+restrictions, including grouped provenance rejection, remain unchanged.
+
+A one-run **hermetic** measurement used the loopback wheel fixtures in
+`tests/test_dependency_groups.py`, three tiny pure-Python distributions,
+reproducible layers and a mocked empty base with Python metadata. These are
+not representative application timings or live container results:
+
+| Build | Wall seconds | Reused layers / 3 | New uncompressed layer bytes | Wheel HTTP payload bytes |
+|-------|-------------:|------------------:|-----------------------------:|-------------------------:|
+| Cold | 5.6460 | 0 | 40,960 | 3,782 |
+| Unchanged warm | 0.2910 | 3 | 0 | 0 |
+| Application-only change | 0.3689 | 2 | 10,240 | 0 |
+| Frequent-dependency-only change | 3.5494 | 2 | 20,480 | 3,781 |
+
+Reuse is relative to the preceding build. HTTP payload counts include wheel
+bodies only, not index pages or headers. New layer bytes describe local OCI
+blobs absent from the preceding image, **not measured registry transfer**.
+The changed dependency build restaged the entire locked selection, then reused
+the unchanged stable layer and app layer. These results do not claim the
+broader incremental-build behavior tracked in #26.
+
+**Runtime acceptance remains incomplete.** `docker version` reported client
+29.10.1 but server error `Docker Desktop is unable to start`.
+`Get-Command podman,nerdctl,containerd,ctr,runc,crun,wsl -ErrorAction SilentlyContinue`
+found only WSL; `wsl --list --verbose` showed only the stopped
+`docker-desktop` distribution. No suitable independent daemon-free runtime
+was available, and no new daemon or runtime dependency was installed.
+Real grouped-image startup, target-native imports and registry transfer
+measurements still require a working Linux runtime and registry endpoint.
+Host-Python imports of extracted pure-Python layers are not substitutes.
+
+Local validation commands and observed results (selections overlap; do not
+sum these as unique tests). Scratch directories were removed afterward:
+
+```powershell
+# Existing grouping regressions: 79 passed.
+uv run --group test python -m pytest tests\test_dependency_groups.py --basetemp=.issue33-tests -q --maxfail=4
+
+# Cache, PDM, documentation links and matrix compatibility: 297 passed.
+.venv\Scripts\python.exe -m pytest tests\test_dependency_cache.py tests\test_pdm_static_urls.py tests\test_feature_map.py tests\test_python_matrix.py --basetemp=.issue33-cache-tests -q --maxfail=4
+
+# Final new-format, history, integrity, CLI and policy regressions: 41 passed.
+.venv\Scripts\python.exe -m pytest tests\test_dependency_groups.py tests\test_pdm_static_urls.py tests\test_cli_config.py tests\test_feature_map.py tests\test_analysis_policy.py -k 'supported_sources or virtualenv_once or other_lock_snapshots or group_partition_rejects or static_url_change or history_selects_pdm or grouped_lock_preserves or dependency_layer or feature_map or analysis_policy' --basetemp=.issue33-final-tests -q --maxfail=4
+
+# Final cache-layout restoration and notebook hosting detection: 34 passed.
+.venv\Scripts\python.exe -m pytest tests\test_dependency_groups.py tests\test_pdm_static_urls.py tests\test_framework_detection.py -k 'notebook_layout or grouped_static_lock_caches or jupyter' --basetemp=.issue33-notebook-tests -q --maxfail=3
+
+ruff check src\pycontainer\builder.py src\pycontainer\dependencies.py src\pycontainer\dependency_cache.py src\pycontainer\dependency_groups.py src\pycontainer\dependency_history.py src\pycontainer\lockfiles.py tests\test_dependency_groups.py tests\test_pdm_static_urls.py
+.issue33-py311\Scripts\python.exe scripts\check_type_baseline.py
+git --no-pager diff --check
+```
+
+Ruff passed. The Python 3.11 type baseline passed with 360 existing diagnostics,
+no new/stale entries; its fixture changed only to remove 60 resolved builder
+diagnostics after typing the dependency-cache keyword mapping.
+
 ### Static analysis and comment policy
 
 The required `Ruff and basic type baseline` job feeds `CI gate` for every

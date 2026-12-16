@@ -24,6 +24,7 @@ prove a container starts. Runtime evidence lives in `docs/TESTING.md`.
 | Tag one build several ways, including from git | [Multiple tags](multiple-tags.md) | [Multiple tags](../tests/test_multi_tags.py), [git tags](../tests/test_git_tags.py) |
 | Delete or prune registry tags | [Registry cleanup](REGISTRY_CLEANUP.md) | [Registry cleanup](../tests/test_registry_cleanup.py) |
 | Fast rebuilds in the inner loop | [Local development](local-development.md), [Skaffold and Tilt](skaffold-tilt.md) | [Cache](../tests/test_cache.py), [dependency cache](../tests/test_dependency_cache.py), [dev loop](../tests/test_devloop.py) |
+| Split stable and frequent dependency layers | [Dependency grouping](local-development.md#grouping-dependencies) | [Grouping and history](../tests/test_dependency_groups.py), [PDM artifact caching](../tests/test_pdm_static_urls.py) |
 | Add labels, health checks and image metadata | [Image metadata](metadata.md), [health checks](health-checks.md) | [Metadata](../tests/test_metadata.py), [health check](../tests/test_healthcheck.py) |
 | Harden the runtime user and filesystem | [Runtime security fragments](security-fragments.md) | [Security fragments](../tests/test_security_fragments.py), [process identity](../tests/test_process_identity.py) |
 | Inspect, analyze or squash image layers | [Image inspection](inspection.md), [layer squashing](layer-squashing.md) | [Layer inspection](../tests/test_layer_inspect.py), [squash](../tests/test_squash.py) |

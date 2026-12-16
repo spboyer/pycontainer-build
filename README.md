@@ -791,7 +791,7 @@ normal pip behavior, including your pip configuration.
 
 **Grouped dependency layers (experimental)**: The default remains one
 dependency layer. With `--include-deps`, select `explicit` or `history` to
-partition the target-selected `uv.lock` installation into stable and frequent
+partition the target-selected installation into stable and frequent
 layers, followed by the application layer:
 
 ```bash
@@ -815,9 +815,9 @@ Explicit assignments override history. A group with no packages produces no
 layer.
 
 The `history` strategy examines up to 20 first-parent commits that changed
-`uv.lock`; `--dependency-history-ref REF` selects a commit or ref instead of
+the selected lockfile; `--dependency-history-ref REF` selects a commit or ref instead of
 `HEAD`. It prints the resolved commit, evidence, and assignment reasons.
-For each historical snapshot, the uv lock graph is evaluated for the target
+For each historical snapshot, the lock graph is evaluated for the target
 environment, including markers and requested dependency extras. Packages with
 changed or missing target versions are frequent; consistently present,
 unchanged versions are stable. A snapshot that cannot identify a valid target
@@ -826,23 +826,33 @@ unmodified without `assume-unchanged` or `skip-worktree` flags, the repository
 must not be shallow or partial, and at least two distinct lock snapshots must
 be available. Missing evidence is an error, not an inferred classification.
 
-Grouping supports `uv.lock` and PDM `static_urls` locks. Poetry, Pipenv,
-filename-only PDM locks, plain requirements and virtualenv sources are rejected
-rather than silently grouped. Grouping installs the selected graph
+Explicit grouping supports uv, Poetry, Pipenv, PDM `static_urls`, requirements
+and compatible pure-Python virtualenv installations. History supports all four
+lock formats; Poetry, Pipenv and PDM additionally require clean, tracked
+manifests, and validate each historical lock against its historical manifest.
+Requirements and virtualenv history fail explicitly: their resolver inputs or
+installed files do not establish a historical target closure. Filename-only
+PDM locks remain unsupported. Grouping stages the selected graph
 once, verifies distribution file ownership, and rejects collisions or unowned
 files. The application cannot overwrite the reserved `<workdir>/.python`
 directory. Namespace packages, console scripts, metadata and SBOM inventory
-remain part of the selected installation. PDM `static_urls` grouped builds
-bypass dependency-cache reads and writes because recorded URLs are not covered
-by the cache key.
+remain part of the selected installation. Virtualenvs must carry complete
+wheel metadata and RECORD ownership; external launcher RECORD entries are
+removed and console scripts regenerated, as for wheel staging.
 
 A complete verified group-cache hit skips pip and package-index requests.
 The cache keys include the full manifest roots and extras, target environment,
-and type-stub setting; credentialed, query-bearing, and proxy sources remain
+type-stub setting, grouping policy, and recorded artifact filenames, URLs and
+hashes (including PDM `static_urls`); credentialed, query-bearing, and proxy sources remain
 explicit cache misses. When the lock changes, the full selection is staged and
 its wheel closure is verified again. An unchanged group may reuse its cached
 layer when the full roots are unchanged, and an unchanged layer digest can
-still reuse a registry blob. `--strip-type-stubs` applies before grouping, and
+still reuse a registry blob. Requirements always stage once before partitioning;
+hash-pinned inputs can reuse verified layer blobs after staging, but changing
+requirements conservatively invalidates their local group keys. Virtualenvs
+are restaged and are not dependency-cache eligible. No startup or network
+transfer performance is implied by matching layer digests.
+`--strip-type-stubs` applies before grouping, and
 `--squash` can flatten the grouped and application layers, at the cost of
 layer-level reuse. Grouping does not add build-time/dev dependency or
 project-extra selection ([#25](https://github.com/spboyer/pycontainer-build/issues/25)).

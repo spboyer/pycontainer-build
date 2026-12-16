@@ -101,6 +101,13 @@ class LockSelection:
     root_extras: Tuple[str, ...] = ()
     static_urls: bool = False
 
+    def subset(self, names: Iterable[str]) -> "LockSelection":
+        """Retain the source and verification contract when partitioning a selection."""
+        selected = set(names)
+        return replace(
+            self, packages=tuple(package for package in self.packages if package.name in selected)
+        )
+
     @property
     def index_urls(self) -> Tuple[str, ...]:
         """Recorded non-PyPI indexes, in first-use order."""

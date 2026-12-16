@@ -1,6 +1,7 @@
 """PDM ``static_urls`` locks install only verified wheels from their recorded HTTPS URLs (#59)."""
 import hashlib
 import json
+import os
 import ssl
 import subprocess
 import sys
@@ -372,13 +373,22 @@ def test_build_fails_closed_on_artifact_hash_or_fetch_failure(tmp_path, monkeypa
     assert rogue.requests == []
 
 
-def test_static_lock_bypasses_dependency_cache_reads_and_writes(tmp_path, monkeypatch, artifact_server, capsys):
+def _cacheable_environment(monkeypatch):
+    for name in tuple(os.environ):
+        if name.upper().startswith("PYTHON") or name.upper() in {
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        }:
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setenv("NETRC", os.devnull)
+    monkeypatch.setattr("pycontainer.dependency_cache._system_proxies", lambda: {})
+
+
+def test_static_lock_caches_verified_artifact_installation(tmp_path, monkeypatch, artifact_server, capsys):
     server = artifact_server()
-    context, _ = _hosted_project(tmp_path, server)
-    for method in ("_dependency_cache_key", "_cached_dependency_layer", "_store_dependency_layer"):
-        monkeypatch.setattr(
-            ImageBuilder, method, lambda *args, _method=method, **kwargs: pytest.fail(f"{_method} ran"),
-        )
+    context, wheel = _hosted_project(tmp_path, server)
+    _cacheable_environment(monkeypatch)
     monkeypatch.setattr(ImageBuilder, "_pull_base_image", lambda self, layers_dir, os_name, arch: ([], BASE_CONFIG))
     builder = ImageBuilder(BuildConfig(
         context_dir=str(context), output_dir=str(tmp_path / "output"), cache_dir=str(tmp_path / "cache"),
@@ -387,24 +397,18 @@ def test_static_lock_bypasses_dependency_cache_reads_and_writes(tmp_path, monkey
     assert builder.cache is not None
 
     builder.build()
+    builder.build()
 
-    assert "Dependency layer cache bypassed" in capsys.readouterr().out
+    assert "Dependency layer cache hit" in capsys.readouterr().out
+    assert server.requests == [f"/artifacts/{wheel.name}"]
 
 
-def test_grouped_static_lock_bypasses_dependency_cache_cold_and_warm(
+def test_grouped_static_lock_caches_cold_and_warm(
     tmp_path, monkeypatch, artifact_server, capsys
 ):
     server = artifact_server()
     context, wheel = _hosted_project(tmp_path, server)
-    for method in (
-        "_dependency_cache_key",
-        "_cached_group_bundle",
-        "_store_dependency_layer",
-    ):
-        monkeypatch.setattr(
-            ImageBuilder, method,
-            lambda *args, _method=method, **kwargs: pytest.fail(f"{_method} ran"),
-        )
+    _cacheable_environment(monkeypatch)
     monkeypatch.setattr(
         ImageBuilder, "_pull_base_image",
         lambda self, layers_dir, os_name, arch: ([], BASE_CONFIG),
@@ -422,8 +426,93 @@ def test_grouped_static_lock_bypasses_dependency_cache_cold_and_warm(
         builder.build()
 
     output = capsys.readouterr().out
-    assert output.count("Dependency layer cache bypassed") == 2
-    assert server.requests == [f"/artifacts/{wheel.name}", f"/artifacts/{wheel.name}"]
+    assert "Dependency group cache hit" in output
+    assert server.requests == [f"/artifacts/{wheel.name}"]
+
+
+@pytest.mark.parametrize("change", ["url", "hash", "filename"])
+def test_static_artifact_cache_identity_covers_recorded_sources(
+    tmp_path, monkeypatch, artifact_server, change
+):
+    from dataclasses import replace
+
+    server = artifact_server()
+    context, _ = _hosted_project(tmp_path, server)
+    _cacheable_environment(monkeypatch)
+    builder = _builder(tmp_path, monkeypatch, context=context, include_deps=True)
+    selection = load_lockfile(context, Path("pdm.lock"), PY311)
+
+    def key(selected):
+        return builder._dependency_cache_key(
+            "lock", Path("pdm.lock"), BASE_CONFIG, "linux", "amd64", "3.11",
+            "python:3.11-slim-bookworm", True, selection_override=selected,
+        )[0].layer
+
+    package = selection.packages[0]
+    artifact = package.files[0]
+    value = {
+        "url": artifact.url.replace("/artifacts/", "/mirror/"),
+        "hash": "sha256:" + "f" * 64,
+        "filename": "other-1.0-py3-none-any.whl",
+    }[change]
+    changed = replace(
+        selection, packages=(replace(package, files=(replace(artifact, **{change: value}),)),)
+    )
+    assert key(selection) != key(changed)
+    assert selection.subset([package.name]).static_urls
+
+
+def test_grouped_static_url_change_cannot_reuse_old_bundle(
+    tmp_path, monkeypatch, artifact_server
+):
+    server = artifact_server()
+    context, wheel = _hosted_project(tmp_path, server)
+    _cacheable_environment(monkeypatch)
+    monkeypatch.setattr(
+        ImageBuilder, "_pull_base_image",
+        lambda self, layers_dir, os_name, arch: ([], BASE_CONFIG),
+    )
+    options = dict(
+        context_dir=str(context), cache_dir=str(tmp_path / "cache"),
+        base_image="python:3.11-slim-bookworm", include_deps=True,
+        dependency_layer_strategy="explicit", include_paths=["app.py"],
+        stable_dependencies=["fixture-one"],
+    )
+    cold = ImageBuilder(BuildConfig(output_dir=str(tmp_path / "cold"), **options))
+    cold.build()
+    lock = context / "pdm.lock"
+    lock.write_text(
+        lock.read_text(encoding="utf-8").replace("/artifacts/", "/mirror/"),
+        encoding="utf-8",
+    )
+    server.files[f"/mirror/{wheel.name}"] = server.files[f"/artifacts/{wheel.name}"]
+    changed = ImageBuilder(BuildConfig(output_dir=str(tmp_path / "changed"), **options))
+    changed.build()
+    assert server.requests == [f"/artifacts/{wheel.name}", f"/mirror/{wheel.name}"]
+    assert cold.layers[0].digest == changed.layers[0].digest
+
+
+def test_history_selects_pdm_static_url_snapshots(tmp_path):
+    from pycontainer.dependency_groups import plan_groups
+    from test_dependency_groups import _git
+
+    url = "https://files.example.invalid/fixture_one-1.0-py3-none-any.whl"
+    context = _write_static_project(tmp_path, [_url_entry(url, "sha256:" + "1" * 64)])
+    _git(context, "init", "-b", "main")
+    _git(context, "config", "--local", "user.name", "Fixture")
+    _git(context, "config", "--local", "user.email", "fixture@example.invalid")
+    _git(context, "add", "--", "pdm.lock", "pyproject.toml")
+    _git(context, "commit", "-m", "test: first snapshot")
+    with (context / "pdm.lock").open("a", encoding="utf-8") as lock:
+        lock.write("\n# second distinct snapshot\n")
+    _git(context, "add", "--", "pdm.lock")
+    _git(context, "commit", "-m", "test: second snapshot")
+    selection = load_lockfile(context, Path("pdm.lock"), PY311)
+    plan = plan_groups(
+        selection, "history", [], [], context, "HEAD", "linux/amd64", environment=PY311
+    )
+    assert plan.assignments == (("fixture-one", "stable"),)
+    assert plan.history_snapshot == _git(context, "rev-parse", "HEAD")
 
 
 def test_static_lock_rejects_inactive_sdist_only_entries(tmp_path):

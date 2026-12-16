@@ -1635,6 +1635,21 @@ def _validate_wheel_metadata(site_packages: Path, python_version: str) -> None:
             )
 
 
+def staged_selection(site_packages: Path, kind: str, path: Path):
+    """Describe the verified installation without invoking a second resolver."""
+    from .lockfiles import LockedPackage, LockSelection, canonical_name
+
+    if kind == "venv":
+        _drop_external_record_entries(site_packages)
+    return LockSelection(
+        kind, path,
+        tuple(
+            LockedPackage(canonical_name(name), version, ())
+            for name, version in staged_packages(site_packages, strict=True)
+        ),
+    )
+
+
 def staged_packages(
     site_packages: Path, *, strict: bool = False
 ) -> List[Tuple[str, str]]:
