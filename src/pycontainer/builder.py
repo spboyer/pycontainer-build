@@ -617,7 +617,6 @@ class ImageBuilder:
     def __init__(self, config: BuildConfig, *, output_files=()):
         """``output_files`` are files this build writes, never inputs, even inside the context."""
         self._base_config_blobs=set()
-        self._pdm_filename_only_warning_suppressed = False
         config.validate_build_platforms()
         config.validate_metadata()
         config.validate_healthcheck()
@@ -897,7 +896,6 @@ class ImageBuilder:
         return timing.phase(name) if timing else nullcontext()
 
     def build(self):
-        self._pdm_filename_only_warning_emitted = False
         self.config.validate_git_tag()
         self.config.validate_build_platforms()
         validate_exposed_ports(self.config.exposed_ports)
@@ -930,32 +928,10 @@ class ImageBuilder:
                         kind = value = None
                     if kind == "lock":
                         assert isinstance(value, Path)
-                        filename_only = preflight_lockfile(
+                        preflight_lockfile(
                             Path(self.config.context_dir), value,
                             root_extras=tuple(self.config.root_extras),
-                            allow_pdm_filename_only=self.config.allow_pdm_filename_only,
                         )
-                        if (
-                            filename_only
-                            and self.config.dependency_layer_strategy != "single"
-                        ):
-                            raise LockfileError(
-                                "Grouped PDM dependency layers require the static_urls strategy."
-                            )
-                        if (
-                            filename_only
-                            and not getattr(self, "_pdm_filename_only_warning_emitted", False)
-                            and not getattr(self, "_pdm_filename_only_warning_suppressed", False)
-                        ):
-                            logger.warning(
-                                "--allow-pdm-filename-only / allow_pdm_filename_only is "
-                                "deprecated and will be removed in v0.6.0. The pdm.lock "
-                                "filename-only entries lack per-artifact provenance; artifacts "
-                                "are resolved from the single index by filename, so the lock does "
-                                "not pin where they come from."
-                            )
-                            self._pdm_filename_only_warning_emitted = True
-                            self.config._pdm_filename_only_warning_emitted = True
                 if self.dry_run:
                     if self.config.python_versions:
                         from .python_matrix import PythonMatrixBuilder
@@ -2362,7 +2338,6 @@ class ImageBuilder:
                     assert isinstance(value, Path)
                     preflight_lockfile(
                         Path(self.config.context_dir), value,
-                        allow_pdm_filename_only=self.config.allow_pdm_filename_only,
                     )
                 if kind == "lock" and self.config.dependency_layer_strategy == "history":
                     from .dependency_history import read_dependency_history
@@ -2466,7 +2441,6 @@ class ImageBuilder:
         assert isinstance(value, Path)
         preflight_lockfile(
             Path(self.config.context_dir), value, root_extras=tuple(self.config.root_extras),
-            allow_pdm_filename_only=self.config.allow_pdm_filename_only,
         )
 
     def _lock_selection(self, base_config, os_name, arch, *, variant=None, base_image_tag_verified=False):
@@ -2489,7 +2463,6 @@ class ImageBuilder:
             cache[key] = load_lockfile(
                 Path(self.config.context_dir), relative, environment,
                 root_extras=tuple(self.config.root_extras),
-                allow_pdm_filename_only=self.config.allow_pdm_filename_only,
             )
         return cache[key]
 

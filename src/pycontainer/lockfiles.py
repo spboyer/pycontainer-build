@@ -170,7 +170,7 @@ def target_environment(
 
 def load_lockfile(
     context_dir: Path, relative: Path, environment: Dict[str, Optional[str]],
-    *, root_extras: Sequence[str] = (), allow_pdm_filename_only: bool = False,
+    *, root_extras: Sequence[str] = (),
 ) -> LockSelection:
     """Validate a lock against its manifest and select the target's packages."""
     path, kind, reader = _lock_reader(context_dir, relative)
@@ -188,13 +188,10 @@ def load_lockfile(
     manifest_name = "Pipfile" if kind == "pipenv" else "pyproject.toml"
     manifest = _read_toml(_manifest(path, manifest_name, context_dir))
     extras = validate_root_extras(manifest, root_extras)
-    reader_options = (
-        {"allow_pdm_filename_only": allow_pdm_filename_only} if kind == "pdm" else {}
-    )
     if extras:
-        packages = reader(path, environment, context_dir, manifest, root_extras=extras, **reader_options)
+        packages = reader(path, environment, context_dir, manifest, root_extras=extras)
     else:
-        packages = reader(path, environment, context_dir, manifest, **reader_options)
+        packages = reader(path, environment, context_dir, manifest)
     roots = _verification_roots_from_manifest(kind, manifest, environment, extras)
     # Decided by the lock strategy, not the target's selection, so an empty selection still
     # bypasses the dependency cache.
@@ -207,8 +204,7 @@ def load_lockfile(
 
 def preflight_lockfile(
     context_dir: Path, relative: Path, *, root_extras: Sequence[str] = (),
-    allow_pdm_filename_only: bool = False,
-) -> bool:
+) -> None:
     """Check locally verifiable freshness before a dry run, without a target image."""
     path, kind, reader = _lock_reader(context_dir, relative)
     _require_extras_support(kind, root_extras)
@@ -216,18 +212,7 @@ def preflight_lockfile(
         manifest = _read_toml(_manifest(path, "pyproject.toml", context_dir))
         reader(path, None, context_dir, manifest, root_extras=validate_root_extras(manifest, root_extras))
     else:
-        if kind == "pdm":
-            reader(
-                path, None, context_dir,
-                allow_pdm_filename_only=allow_pdm_filename_only,
-            )
-        else:
-            reader(path, None, context_dir)
-    return (
-        kind == "pdm"
-        and allow_pdm_filename_only
-        and "static_urls" not in _read_toml(path).get("metadata", {}).get("strategy", [])
-    )
+        reader(path, None, context_dir)
 
 
 def _require_extras_support(kind: str, root_extras: Sequence[str]) -> None:
@@ -1023,12 +1008,11 @@ def _artifact_filename(url, label: str) -> str:
 
 
 def _pdm_recorded_artifacts(
-    lock: dict, strategy: list, *, allow_filename_only: bool = False,
-) -> Optional[List[Tuple[LockedFile, ...]]]:
+    lock: dict, strategy: list,
+) -> List[Tuple[LockedFile, ...]]:
     """Validate every recorded artifact URL; return each package's wheels for ``static_urls`` locks.
 
-    Filename-only locks return ``None`` only when explicitly allowed. Diagnostics name entry
-    positions, never package names or URLs.
+    Diagnostics name entry positions, never package names or URLs.
     """
     static = "static_urls" in strategy
     packages = lock.get("package", [])
@@ -1079,19 +1063,15 @@ def _pdm_recorded_artifacts(
                 "sdists and other source builds are unsupported."
             )
         recorded.append(tuple(wheels))
-    if not static and not allow_filename_only:
+    if not static:
         raise LockfileError(
             "pdm.lock filename-only entries lack per-artifact provenance. "
-            "Use --allow-pdm-filename-only (config: allow_pdm_filename_only) as a temporary "
-            "opt-out, or relock with `pdm lock --strategy static_urls`."
+            "Relock with `pdm lock -S static_urls`."
         )
-    return recorded if static else None
+    return recorded
 
 
-def _load_pdm(
-    path: Path, environment, context_dir: Path, manifest=None, *,
-    allow_pdm_filename_only: bool = False,
-):
+def _load_pdm(path: Path, environment, context_dir: Path, manifest=None):
     lock = _read_toml(path)
     pyproject = manifest if manifest is not None else _read_toml(
         _manifest(path, "pyproject.toml", context_dir)
@@ -1103,13 +1083,16 @@ def _load_pdm(
     if not isinstance(strategy, list) or any(not isinstance(item, str) for item in strategy):
         raise LockfileError("pdm.lock metadata strategy is invalid; relock with PDM.")
     if "inherit_metadata" not in strategy:
+        static_urls_guidance = (
+            " Filename-only locks also require `pdm lock -S static_urls`."
+            if "static_urls" not in strategy else ""
+        )
         raise LockfileError(
             "pdm.lock was created without the inherit_metadata strategy, so target "
             "markers are not recorded; relock with `pdm lock --strategy inherit_metadata`."
+            + static_urls_guidance
         )
-    recorded = _pdm_recorded_artifacts(
-        lock, strategy, allow_filename_only=allow_pdm_filename_only
-    )
+    recorded = _pdm_recorded_artifacts(lock, strategy)
     algorithm, _, expected = str(metadata.get("content_hash", "")).partition(":")
     if algorithm != "sha256" or expected != pdm_content_hash(pyproject):
         raise _stale("pdm.lock", "pdm lock")
@@ -1117,7 +1100,6 @@ def _load_pdm(
     if any(set(target) - {"requires_python"} for target in targets):
         raise LockfileError("pdm.lock platform-specific targets are unsupported; lock for requires-python only.")
     # static_urls locks name each artifact's origin, so no project index is consulted.
-    index = None if recorded is not None else _pdm_index(path, pyproject, context_dir)
     if environment is None:
         return []
     _require_python(pyproject.get("project", {}).get("requires-python"), environment, "pyproject.toml")
@@ -1148,10 +1130,9 @@ def _load_pdm(
         _require_python(entry.get("requires_python"), environment, f"pdm.lock package {name}")
         package = _package(
             name, entry.get("version"), [item.get("hash") for item in entry.get("files", [])],
-            "pdm.lock", index,
+            "pdm.lock", None,
         )
-        if recorded is not None:
-            package = replace(package, files=recorded[number])
+        package = replace(package, files=recorded[number])
         packages.append(package)
         selected_entries.append(entry)
     by_name = _packages_by_name(packages)
@@ -1174,31 +1155,6 @@ def _load_pdm(
                 extras=tuple(extras) or ("",),
             )
     return packages
-
-
-def _pdm_index(path: Path, pyproject: dict, context_dir: Path) -> Optional[str]:
-    """PDM locks do not record a package's index, so only a single project index is accepted."""
-    pdm_toml = path.parent / "pdm.toml"
-    if pdm_toml.is_symlink() or pdm_toml.exists():
-        pdm_toml = _manifest(path, "pdm.toml", context_dir)
-    if pdm_toml.is_file() and "pypi" in _read_toml(pdm_toml):
-        raise LockfileError("pdm.toml [pypi] index settings are unsupported; declare one [[tool.pdm.source]].")
-    sources = pyproject.get("tool", {}).get("pdm", {}).get("source", [])
-    indexes = []
-    for source in sources:
-        if source.get("type", "index") != "index":
-            raise LockfileError("PDM find_links sources are unsupported; use a package index.")
-        indexes.append(_index_url(source.get("url", ""), f"PDM source {source.get('name', '')}"))
-    if not any(str(source.get("name", "")).lower() == "pypi" for source in sources):
-        indexes.insert(0, None)
-    indexes = list(dict.fromkeys(indexes))
-    if len(indexes) != 1:
-        raise LockfileError(
-            "pdm.lock does not record which package index supplied each package, so it is "
-            "supported only with a single effective index; configure one [[tool.pdm.source]] "
-            "named pypi or use another lock format."
-        )
-    return indexes[0]
 
 
 def _locked_verification_backend() -> Optional[str]:

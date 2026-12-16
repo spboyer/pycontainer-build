@@ -27,7 +27,7 @@ from pycontainer.lockfiles import (
     target_environment,
 )
 
-from test_dependency_staging import BASE_CONFIG, _builder
+from test_dependency_staging import BASE_CONFIG, _builder, _write_named_wheel
 from test_lockfiles import _ambient_pip, _layer_names, _named_wheel, indexes
 
 trustme = pytest.importorskip("trustme")
@@ -148,6 +148,37 @@ def _hosted_project(tmp_path, server, *, digest=None):
         [_url_entry(url, digest or _sha256(data)), _url_entry(sdist, _sha256(b"sdist"))],
     )
     return context, wheel
+
+
+def test_pdm_build_rejects_missing_extra_dependency_from_wheel_metadata(
+    tmp_path, monkeypatch, artifact_server
+):
+    wheelhouse = tmp_path / "wheels"
+    _write_named_wheel(
+        wheelhouse, "marker-root",
+        requires=["missing-child>=1.0; extra == 'feature'"], extras=["feature"],
+    )
+    wheel = wheelhouse / "marker_root-1.0-py3-none-any.whl"
+    data = wheel.read_bytes()
+    url = artifact_server().add(f"/artifacts/{wheel.name}", data)
+    context = _write_static_project(
+        tmp_path / "context", [_url_entry(url, _sha256(data))], name="marker-root"
+    )
+    manifest_path = context / "pyproject.toml"
+    manifest = manifest_path.read_text(encoding="utf-8").replace(
+        "marker-root==1.0", "marker-root[feature]==1.0"
+    )
+    manifest_path.write_text(manifest, encoding="utf-8")
+    lock_path = context / "pdm.lock"
+    text = lock_path.read_text(encoding="utf-8")
+    old_hash = text.split('content_hash = "sha256:', 1)[1].split('"', 1)[0]
+    lock_path.write_text(
+        text.replace(old_hash, pdm_content_hash(tomllib.loads(manifest))),
+        encoding="utf-8",
+    )
+    builder = _builder(tmp_path, monkeypatch, context=context, include_deps=True)
+    with pytest.raises(LockfileError, match="marker-root.*missing-child"):
+        builder.build()
 
 
 def test_static_lock_records_wheel_urls_without_an_index(tmp_path):

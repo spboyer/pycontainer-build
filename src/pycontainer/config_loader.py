@@ -127,6 +127,11 @@ def _normalize_config_keys(config: Dict[str, Any], source: str) -> Dict[str, Any
 
     for key, value in config.items():
         normalized_key = key.replace('-', '_')
+        if normalized_key == "allow_pdm_filename_only":
+            raise ValueError(
+                f"{source}.{key} was removed; remove this setting and relock PDM "
+                "projects with `pdm lock -S static_urls`."
+            )
         if normalized_key in normalized:
             raise ValueError(
                 f"{source} contains both {original_keys[normalized_key]!r} and "

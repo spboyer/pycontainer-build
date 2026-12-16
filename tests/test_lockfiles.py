@@ -70,21 +70,21 @@ EXPECTED_311 = {
 }
 
 
-def load_lockfile(context_dir, relative, environment, **options):
-    if Path(relative).name == "pdm.lock":
-        options.setdefault("allow_pdm_filename_only", True)
-    return _load_lockfile(context_dir, relative, environment, **options)
+load_lockfile = _load_lockfile
+preflight_lockfile = _preflight_lockfile
 
 
-def preflight_lockfile(context_dir, relative, **options):
-    if Path(relative).name == "pdm.lock":
-        options.setdefault("allow_pdm_filename_only", True)
-    return _preflight_lockfile(context_dir, relative, **options)
-
-
-def _copy(tmp_path, kind):
+def _copy(tmp_path, kind, *, filename_only=False):
     context = tmp_path / kind
     shutil.copytree(FIXTURES / kind, context)
+    if kind == "pdm" and not filename_only:
+        lock = context / "pdm.lock"
+        text = lock.read_text(encoding="utf-8").replace(
+            'strategy = ["inherit_metadata"]',
+            'strategy = ["inherit_metadata", "static_urls"]',
+        )
+        text = re.sub(r'\{file = "([^"]+)"', r'{url = "https://files.example.invalid/\1"', text)
+        lock.write_text(text, encoding="utf-8")
     return context
 
 
@@ -246,6 +246,10 @@ def test_real_lockfiles_select_target_transitive_closure(tmp_path, kind, environ
     assert all(package.hashes for package in selection.packages)
     assert selection.index_urls == ()
     assert {package.index for package in selection.packages} == {None}
+    if kind == "pdm":
+        assert selection.static_urls
+        assert all(package.files for package in selection.packages)
+        return
     sets = selection.requirement_sets()
     assert [url for url, _ in sets] == ["https://pypi.org/simple"]
     assert "--index-url https://pypi.org/simple\n" in sets[0][1]
@@ -784,30 +788,29 @@ def _pdm_with_sources(tmp_path, *sources):
     return context
 
 
-def test_pdm_single_replacement_index_applies_to_every_package(tmp_path):
+def test_pdm_static_urls_ignore_project_index(tmp_path):
     context = _pdm_with_sources(tmp_path, ("pypi", PRIVATE))
 
     selection = load_lockfile(context, Path("pdm.lock"), PY311)
 
-    assert {package.index for package in selection.packages} == {PRIVATE}
+    assert {package.index for package in selection.packages} == {None}
 
 
 @pytest.mark.parametrize("preflight", [False, True])
-def test_pdm_multiple_indexes_fail_closed_including_preflight(tmp_path, preflight):
+def test_pdm_static_urls_ignore_multiple_indexes_including_preflight(tmp_path, preflight):
     context = _pdm_with_sources(tmp_path, ("private", PRIVATE))
 
-    with pytest.raises(LockfileError, match="single effective index"):
-        if preflight:
-            preflight_lockfile(context, Path("pdm.lock"))
-        else:
-            load_lockfile(context, Path("pdm.lock"), PY311)
+    if preflight:
+        preflight_lockfile(context, Path("pdm.lock"))
+    else:
+        assert load_lockfile(context, Path("pdm.lock"), PY311).static_urls
 
 
 PDM_ARTIFACT_URL = "https://one.example.invalid/secret-tenant/packages"
 
 
 def _pdm_with_recorded_urls(tmp_path, *, static_urls=True, package="anyio", package_url=False):
-    context = _copy(tmp_path, "pdm")
+    context = _copy(tmp_path, "pdm", filename_only=True)
     lock_path = context / "pdm.lock"
     text = lock_path.read_text(encoding="utf-8")
     if static_urls:
@@ -850,7 +853,7 @@ def test_pdm_recorded_artifact_urls_fail_closed_without_echoing_them(tmp_path, o
 
 
 def test_pdm_static_urls_strategy_alone_fails_closed(tmp_path):
-    context = _copy(tmp_path, "pdm")
+    context = _copy(tmp_path, "pdm", filename_only=True)
     lock_path = context / "pdm.lock"
     lock_path.write_text(
         lock_path.read_text(encoding="utf-8").replace(
@@ -895,7 +898,7 @@ def test_pdm_url_guard_diagnostics_do_not_echo_package_names(tmp_path, name, dia
 
 @pytest.mark.parametrize("malformed", ["strategy", "packages", "files"])
 def test_pdm_malformed_strategy_or_files_fail_closed(tmp_path, malformed):
-    context = _copy(tmp_path, "pdm")
+    context = _copy(tmp_path, "pdm", filename_only=True)
     lock_path = context / "pdm.lock"
     text = lock_path.read_text(encoding="utf-8")
     if malformed == "strategy":
@@ -912,12 +915,11 @@ def test_pdm_malformed_strategy_or_files_fail_closed(tmp_path, malformed):
 
 
 def test_pdm_filename_only_locks_fail_closed_by_default(tmp_path):
-    context = _copy(tmp_path, "pdm")
+    context = _copy(tmp_path, "pdm", filename_only=True)
 
     expected = (
         "pdm.lock filename-only entries lack per-artifact provenance. "
-        "Use --allow-pdm-filename-only (config: allow_pdm_filename_only) as a temporary "
-        "opt-out, or relock with `pdm lock --strategy static_urls`."
+        "Relock with `pdm lock -S static_urls`."
     )
     with pytest.raises(LockfileError) as preflight_error:
         _preflight_lockfile(context, Path("pdm.lock"))
@@ -929,18 +931,33 @@ def test_pdm_filename_only_locks_fail_closed_by_default(tmp_path):
     assert not any(name in expected for name in EXPECTED_311)
 
 
-def test_pdm_filename_only_lock_temporary_opt_out_preserves_single_index(tmp_path):
-    context = _copy(tmp_path, "pdm")
-
-    preflight_lockfile(context, Path("pdm.lock"))
-    assert _selected(load_lockfile(context, Path("pdm.lock"), PY311)) == EXPECTED_311
+@pytest.mark.parametrize("preflight", [False, True])
+def test_pdm_filename_only_lock_without_inherit_metadata_has_migration_guidance(
+    tmp_path, preflight
+):
+    context = _copy(tmp_path, "pdm", filename_only=True)
+    lock_path = context / "pdm.lock"
+    lock_path.write_text(
+        lock_path.read_text(encoding="utf-8").replace(
+            'strategy = ["inherit_metadata"]', "strategy = []"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(LockfileError, match="pdm lock -S static_urls") as error:
+        if preflight:
+            preflight_lockfile(context, Path("pdm.lock"))
+        else:
+            load_lockfile(context, Path("pdm.lock"), PY311)
+    assert "inherit_metadata" in str(error.value)
 
 
 @pytest.mark.parametrize("cache_state", ["cold", "warm"])
+@pytest.mark.parametrize("strategy", ["single", "explicit"])
+@pytest.mark.parametrize("dry_run", [True, False])
 def test_pdm_filename_only_gate_precedes_dependency_cache_lookup(
-    tmp_path, monkeypatch, cache_state
+    tmp_path, monkeypatch, cache_state, strategy, dry_run
 ):
-    context = _copy(tmp_path, "pdm")
+    context = _copy(tmp_path, "pdm", filename_only=True)
     (context / "app.py").write_text("print('ok')\n", encoding="utf-8")
     cache_dir = tmp_path / "cache"
     if cache_state == "warm":
@@ -961,46 +978,12 @@ def test_pdm_filename_only_gate_precedes_dependency_cache_lookup(
     )
     builder = ImageBuilder(BuildConfig(
         context_dir=str(context), output_dir=str(tmp_path / cache_state),
-        include_deps=True, allow_pdm_filename_only=False,
+        include_deps=True, dependency_layer_strategy=strategy, dry_run=dry_run,
         use_cache=True, cache_dir=str(cache_dir),
     ))
 
-    with pytest.raises(LockfileError, match="--allow-pdm-filename-only"):
+    with pytest.raises(LockfileError, match="pdm lock -S static_urls"):
         builder.build()
-
-
-@pytest.mark.parametrize(
-    "matrix_options",
-    [
-        {"platform": "linux/amd64,linux/arm64"},
-        {"python_versions": ["3.11", "3.12"]},
-    ],
-    ids=["platform-matrix", "python-matrix"],
-)
-def test_pdm_filename_only_opt_out_warns_once_per_build(
-    tmp_path, monkeypatch, caplog, matrix_options
-):
-    context = _copy(tmp_path, "pdm")
-    (context / "app.py").write_text("print('ok')\n", encoding="utf-8")
-    builder = ImageBuilder(BuildConfig(
-        context_dir=str(context), output_dir=str(tmp_path / "output"),
-        include_deps=True, dry_run=True, allow_pdm_filename_only=True,
-        include_paths=["app.py"], **matrix_options,
-    ))
-    warning = (
-        "--allow-pdm-filename-only / allow_pdm_filename_only is deprecated and will be "
-        "removed in v0.6.0. The pdm.lock filename-only entries lack per-artifact provenance; "
-        "artifacts are resolved from the single index by filename, so the lock does not pin "
-        "where they come from."
-    )
-
-    with caplog.at_level(logging.WARNING, logger="pycontainer.builder"):
-        builder.build()
-
-    assert [
-        record.message for record in caplog.records
-        if record.message == warning
-    ] == [warning]
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
@@ -1034,24 +1017,11 @@ def test_pdm_recorded_artifact_urls_block_build_install_and_cache(tmp_path, monk
         builder.build()
 
 
-def test_pdm_toml_index_settings_are_rejected(tmp_path):
+def test_pdm_static_urls_ignore_pdm_toml_index_settings(tmp_path):
     context = _copy(tmp_path, "pdm")
     (context / "pdm.toml").write_text(f'[pypi]\nurl = "{PRIVATE}"\n')
 
-    with pytest.raises(LockfileError, match=r"pdm.toml \[pypi\]"):
-        load_lockfile(context, Path("pdm.lock"), PY311)
-
-
-@pytest.mark.parametrize("target_kind", ["outside", "dangling"])
-def test_pdm_toml_link_cannot_leave_context(tmp_path, target_kind):
-    context = _copy(tmp_path, "pdm")
-    target = tmp_path / "outside.toml"
-    if target_kind == "outside":
-        target.write_text("[other]\n")
-    _symlink_or_skip(context / "pdm.toml", target)
-
-    with pytest.raises(LockfileError, match="inside the build context|requires .* next to it"):
-        load_lockfile(context, Path("pdm.lock"), PY311)
+    assert load_lockfile(context, Path("pdm.lock"), PY311).static_urls
 
 
 def test_uv_records_each_packages_registry(tmp_path):
@@ -1239,7 +1209,7 @@ def test_index_urls_reject_query_secrets_and_injected_directives(tmp_path, regis
         load_lockfile(context, Path("uv.lock"), PY311)
 
 
-@pytest.mark.parametrize("lock_format", ["uv", "poetry", "pipenv", "pdm"])
+@pytest.mark.parametrize("lock_format", ["uv", "poetry", "pipenv"])
 @pytest.mark.parametrize(
     "url, message",
     [
@@ -1258,10 +1228,8 @@ def test_recorded_index_urls_reject_path_tokens_and_query_name_placeholders(
         context, lock = _write_uv_project(tmp_path / "ctx", registry=url), "uv.lock"
     elif lock_format == "poetry":
         context, lock = _poetry_with_source(tmp_path, "supplemental"), "poetry.lock"
-    elif lock_format == "pipenv":
-        context, lock = _pipenv_sources(tmp_path), "Pipfile.lock"
     else:
-        context, lock = _pdm_with_sources(tmp_path, ("pypi", url)), "pdm.lock"
+        context, lock = _pipenv_sources(tmp_path), "Pipfile.lock"
 
     with pytest.raises(LockfileError, match=message) as error:
         load_lockfile(context, Path(lock), PY311)
@@ -1904,45 +1872,6 @@ content-hash = "{poetry_content_hash(tomllib.loads(manifest))}"
 
     with pytest.raises(LockfileError, match="fixture-dep.*missing-child"):
         verify_locked_installation(selection, context, site, PY311)
-
-
-def test_pdm_build_rejects_missing_extra_dependency_from_wheel_metadata(tmp_path, monkeypatch, indexes):
-    context = tmp_path / "context"
-    wheelhouse = context / "wheelhouse"
-    _write_named_wheel(
-        wheelhouse, "marker-root",
-        requires=["missing-child>=1.0; extra == 'feature'"], extras=["feature"],
-    )
-    wheel = wheelhouse / "marker_root-1.0-py3-none-any.whl"
-    index = indexes(wheel)
-    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
-    manifest = (
-        '[project]\nname = "demo"\nversion = "1.0"\nrequires-python = ">=3.10"\n'
-        'dependencies = ["marker-root[feature]==1.0"]\n'
-        f'[[tool.pdm.source]]\nname = "pypi"\nurl = "{index.url}"\n'
-    )
-    (context / "pyproject.toml").write_text(manifest, encoding="utf-8")
-    (context / "pdm.lock").write_text(
-        f'''[metadata]
-lock_version = "4.5.1"
-strategy = ["inherit_metadata"]
-content_hash = "sha256:{pdm_content_hash(tomllib.loads(manifest))}"
-
-[[package]]
-name = "marker-root"
-version = "1.0"
-groups = ["default"]
-files = [{{file = "{wheel.name}", hash = "sha256:{digest}"}}]
-''',
-        encoding="utf-8",
-    )
-    builder = _builder(
-        tmp_path, monkeypatch, context=context, include_deps=True,
-        allow_pdm_filename_only=True,
-    )
-
-    with pytest.raises(LockfileError, match="marker-root.*missing-child"):
-        builder.build()
 
 
 def _write_target_marker_uv_project(context, registry="https://pypi.org/simple"):
@@ -3086,7 +3015,6 @@ def test_dry_run_rejects_stale_lock_offline(tmp_path, kind, monkeypatch):
     builder = ImageBuilder(
         BuildConfig(
             context_dir=str(context), output_dir=str(output), include_deps=True, dry_run=True,
-            allow_pdm_filename_only=kind == "pdm",
         )
     )
     monkeypatch.setattr(builder, "_pull_base_image", lambda *args: pytest.fail("dry-run pulled the base"))

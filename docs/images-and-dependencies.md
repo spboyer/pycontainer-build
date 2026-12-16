@@ -55,27 +55,19 @@ See [configuration](../README.md#explicit-configuration) for supported selectors
 and [private package indexes](AUTHENTICATION.md#private-package-indexes) for
 credential handling.
 
-PDM locks must be created with `pdm lock --strategy static_urls`. Those locks
+PDM locks must be created with `pdm lock -S static_urls`. Those locks
 record an HTTPS URL and hash for every artifact, so installation does not guess
 the artifact origin from an index. Recorded URLs cannot contain credentials,
 queries, fragments or placeholders, and redirects are rejected rather than
 followed. The static-URL downloader does not inject credentials, headers,
 cookies or query parameters. Private artifacts that require authentication are
 therefore unsupported in this mode. Signed URLs are also unsupported because
-query-bearing lock entries are rejected; use a stable public artifact URL or
-temporarily use filename-only index resolution where the index supports the
-existing authentication mechanisms.
+query-bearing lock entries are rejected; use a stable public artifact URL.
 
 Legacy PDM filename-only locks fail closed because they record filenames but not
-where each artifact comes from. The temporary migration opt-out is
-`--allow-pdm-filename-only` or `[tool.pycontainer] allow_pdm_filename_only =
-true` (also accepted in `pycontainer.toml`'s `[build]` table). It preserves the
-old single-index-by-filename behavior: artifact hashes are still checked, but
-the lock does not prove where an artifact came from. The opt-out emits one
-deprecation warning per build and does not apply to grouped dependency layers.
-It is deprecated and will be removed in v0.6.0; relock with
-`pdm lock --strategy static_urls` instead. The flag and configuration value do
-not affect the dependency cache key, and the fail-closed check runs before any
+where each artifact comes from. Remove the former `--allow-pdm-filename-only`
+option or `allow_pdm_filename_only` setting, including when set to false, and
+relock with `pdm lock -S static_urls`. The fail-closed check runs before any
 dependency-cache lookup.
 
 ## Base-image metadata matters

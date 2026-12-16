@@ -51,6 +51,13 @@ class ContainerBuildCommand(Command):
         # Read configuration from pyproject.toml [tool.pycontainer]
         pyproject = poetry.pyproject
         tool_config = pyproject.data.get("tool", {}).get("pycontainer", {})
+        for key in tool_config:
+            if key.replace("-", "_") == "allow_pdm_filename_only":
+                self.line_error(
+                    f"<error>[tool.pycontainer].{key} was removed; remove it and "
+                    "relock PDM projects with `pdm lock -S static_urls`.</error>"
+                )
+                return 1
         
         # Determine tag
         tag = self.option("tag")
@@ -133,7 +140,6 @@ class ContainerBuildCommand(Command):
             verbose=verbose,
             dry_run=dry_run,
             use_cache=not no_cache,
-            allow_pdm_filename_only=tool_config.get("allow_pdm_filename_only", False),
         )
         
         # Build the image

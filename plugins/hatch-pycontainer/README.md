@@ -74,6 +74,9 @@ This will:
 
 ## Configuration
 
+Remove the former `allow-pdm-filename-only` setting, even when false. PDM
+filename-only locks are no longer supported; relock with `pdm lock -S static_urls`.
+
 ### Basic Configuration
 
 ```toml
@@ -121,9 +124,6 @@ verbose = true
 
 # Disable layer caching
 no-cache = false
-
-# Deprecated: allow a pdm.lock without static_urls (removed in v0.6.0)
-allow-pdm-filename-only = false
 
 # Preview without building
 dry-run = false
