@@ -2,11 +2,37 @@
 
 This guide shows how to use pycontainer-build in GitHub Actions workflows to build and push container images without Docker.
 
-## Reusable Workflow
+## Safe reusable workflow (v0.6.0)
 
-pycontainer-build provides a reusable GitHub Actions workflow that makes it easy to integrate container builds into your CI/CD pipeline.
+The documented default is the separate, versioned
+`pycontainer-build-safe-v0.6.0.yml` workflow. It accepts only a bounded numeric
+profile selector. Free-form build values stay in the caller checkout at the
+fixed path `.github/pycontainer-build.toml`, so GitHub does not print them in
+the reusable-workflow input preamble.
 
-### Basic Usage
+The existing `.github/workflows/pycontainer-build.yml` entry point is retained
+unchanged for compatibility. It is legacy and does **not** provide this safe-log
+contract: existing `@main` callers are not silently switched or protected.
+
+### Basic usage
+
+Create `.github/pycontainer-build.toml`:
+
+```toml
+schema = 1
+
+[profiles.0]
+python-version = "3.11"
+tag = "ghcr.io/{caller_repository}:{caller_sha}"
+base-image = "python:3.11-slim"
+context = "."
+push = true
+dry-run = false
+include-deps = true
+sbom = "spdx"
+```
+
+Then call the versioned workflow:
 
 ```yaml
 name: Build Container
@@ -17,28 +43,109 @@ on:
 
 jobs:
   build:
-    uses: spboyer/pycontainer-build/.github/workflows/pycontainer-build.yml@main
+    uses: spboyer/pycontainer-build/.github/workflows/pycontainer-build-safe-v0.6.0.yml@v0.6.0
     with:
-      tag: ghcr.io/${{ github.repository }}:${{ github.sha }}
-      push: true
+      profile: 0
     permissions:
       contents: read
       packages: write
 ```
 
-This will:
-1. Check out your code
-2. Set up Python 3.11
-3. Check out and install pycontainer-build from the immutable commit that contains the called workflow
-4. Build your container image
-5. Push to GitHub Container Registry (ghcr.io)
+Pin the `uses` reference to the `v0.6.0` release tag or its full commit SHA.
+The workflow checks out and installs pycontainer-build from the immutable
+`job.workflow_repository` and `job.workflow_sha` that serve the called
+workflow. Pinned Node 24 actions require Actions Runner 2.327.1 or later; the
+workflow's `ubuntu-latest` runner satisfies this requirement.
 
-The reusable workflow deliberately keeps its immutable source install rather
-than using PyPI. It uses GitHub's `job.workflow_repository` and `job.workflow_sha` values
-to install from the exact commit serving the workflow. Pin the `uses` reference
-to a commit or release tag when you also need a fixed workflow definition.
-Pinned Node 24 actions require Actions Runner 2.327.1 or later; the workflow's
-`ubuntu-latest` runner satisfies this requirement.
+Profile `0` is required. Selectors are integers from `0` through `15`; they are
+the only reusable-workflow input and are safe to expose in GitHub's native
+input preamble. Each profile supports these settings:
+
+| Setting | Default | Notes |
+|---------|---------|-------|
+| `python-version` | `"3.11"` | Canonical allowlisted CPython minor: `3.11`, `3.12`, `3.13`, or `3.14` |
+| `tag` | required | Supports only `{caller_repository}`, `{caller_sha}`, and, on PR events, `{pull_request_number}` |
+| `base-image` | `"python:3.11-slim"` | Passed to `--base-image` inside the private helper |
+| `context` | `"."` | Relative caller-checkout path; absolute paths and `..` are rejected |
+| `push` | `true` | Adds `--push` |
+| `dry-run` | `false` | Adds `--dry-run` |
+| `include-deps` | `true` | Adds `--include-deps` |
+| `sbom` | `""` | Empty, `spdx`, or `cyclonedx` |
+
+`registry` is not a safe-profile setting. The legacy workflow's ignored
+`registry` input remains ignored and is not activated here. Use a fully
+qualified image tag.
+
+### Native log boundary
+
+GitHub prints reusable-workflow inputs before any runner step. That is why the
+safe workflow has no tag, base-image, context, Python-version, or SBOM string
+inputs. Its first shell step, before checkout, registers the exact
+runner-provided `GITHUB_WORKSPACE` paths and the native
+`/github/workspace/.pycontainer-build` alias and root with GitHub's
+[`::add-mask::` command](https://docs.github.com/actions/reference/workflows-and-actions/workflow-commands#masking-a-value-in-a-log).
+Until exact-head hosted verification is complete, this is a candidate
+mitigation for checkout and post-checkout path messages, including the pinned
+checkout action's
+[`Working directory is` line](https://github.com/actions/checkout/blob/3d3c42e5aac5ba805825da76410c181273ba90b1/src/git-source-provider.ts#L376).
+The selected
+Python version is validated against the fixed allowlist before it reaches
+`actions/setup-python`.
+
+The build helper constructs argv in-process and sends build stdout and stderr
+to the null device. It does not retain or export that output. Logs contain only
+allowlisted JSON events with caller repository, run ID, attempt, profile, and a
+fresh per-job `build_id`. Start and terminal events use fixed phase, status,
+and reason values; concurrent calls in one run receive different build IDs.
+The subprocess exit code still controls the job result. A cancellation event is
+best effort when a runner has started; the native job conclusion is
+authoritative.
+
+The caller checkout, selected build context, and all code and dependencies
+executed during the build must be trusted. Suppressing subprocess stdout and
+stderr limits log exposure; it does not sandbox or contain malicious code
+running with the job's runner permissions.
+
+Masking is defense in depth, not a sanitizer for arbitrary subprocess output.
+The safe workflow suppresses that output instead of relying on regexes or
+GitHub secret masking. Runner debug logging, caller jobs, caller-added steps,
+and other workflows are outside this boundary. Do not send registry credentials
+to untrusted pull requests.
+
+Repository tests for malformed config, synthetic canaries, build failure,
+cancellation, concurrency, and unavailable retrieval are simulations. They
+verify helper and workflow contracts but do not prove GitHub's hosted runner,
+checkout, setup, post-step, or downloaded whole-job log behavior.
+
+### Retrieving one job log
+
+Use the caller repository's **Actions** page, open the run attempt, and select
+the called `Safe Container Build` job. Repository read access is required.
+For a fine-grained token or app, grant repository Contents read and Actions
+read. GitHub documents the UI, download, and CLI behavior in
+[Using workflow run logs](https://docs.github.com/actions/how-tos/monitor-workflows/use-workflow-run-logs).
+The workflow itself does not upload a second archive or claim that a separate
+destination was saved.
+
+With GitHub CLI:
+
+```bash
+gh run view RUN_ID --repo OWNER/REPOSITORY --attempt ATTEMPT
+gh run view RUN_ID --repo OWNER/REPOSITORY --attempt ATTEMPT --job JOB_ID --log
+```
+
+Use `build_id` plus `caller_run_id` and `caller_run_attempt` to correlate the
+structured start and terminal records. A partial rerun has separate attempt
+logs; GitHub's downloaded run archive can contain only the jobs rerun in that
+attempt, so retrieve earlier attempts separately when needed.
+
+Log access can be unavailable because the reader is unauthorized, the workflow
+or job never started, the run is still queued, logs were deleted or expired, or
+GitHub Actions is unavailable. A cancellation before runner start produces no
+job log. GitHub retains logs according to the caller repository's Actions
+retention policy (`GITHUB_RETENTION_DAYS` while a job runs), and authorized
+users can delete them earlier. Offline builds have no remote GitHub log. A CLI
+or UI retrieval failure is not proof that logs were saved elsewhere.
 
 The Squad workflows also pin checkout v7.0.1 and github-script v9. Checkout v7
 blocks unsafe fork checkouts on `pull_request_target` and `workflow_run`; the
@@ -47,7 +154,7 @@ GitHub-script v9 no longer supports `require('@actions/github')`: scripts use
 the injected `github` client (or `getOctokit` for additional clients), while
 Node built-ins such as `require('fs')` remain supported.
 
-### Package releases
+## Package releases
 
 The MIT-licensed core is published on `v*.*.*` tags via PyPI Trusted Publishing,
 starting with `v0.4.0`. The tag must exactly equal `v` plus `[project].version`;
@@ -149,138 +256,107 @@ requires an owner-reviewed new patch version and new tag. If both files and
 attestations are present but the job lost its response, record that verified
 outcome rather than uploading again.
 
-### Complete Configuration
+## Profile examples
+
+### Build on every commit
+
+Use profile `0` from the basic example and call only that number:
 
 ```yaml
 jobs:
   build:
-    uses: spboyer/pycontainer-build/.github/workflows/pycontainer-build.yml@main
+    uses: spboyer/pycontainer-build/.github/workflows/pycontainer-build-safe-v0.6.0.yml@v0.6.0
     with:
-      # Python version for the build environment
-      python-version: '3.11'
-      
-      # Container image tag (required)
-      tag: 'ghcr.io/myorg/myapp:v1.0.0'
-      
-      # Base image for the container
-      base-image: 'python:3.11-slim'
-      
-      # Build context directory
-      context: '.'
-      
-      # Push to registry (true/false)
-      push: true
-
-      # Preview without pulling images or writing output
-      dry-run: false
-      
-      # Include dependencies from venv/requirements.txt
-      include-deps: true
-      
-      # Generate SBOM (spdx or cyclonedx)
-      sbom: 'spdx'
-      
-      # Container registry
-      registry: 'ghcr.io'
-    
-    secrets:
-      # Optional: Custom registry credentials
-      # If not provided, uses GITHUB_TOKEN for ghcr.io
-      REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
-      REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
-```
-
-## Use Cases
-
-### 1. Build on Every Commit
-
-```yaml
-name: Build Container
-
-on:
-  push:
-    branches: [main, develop]
-
-jobs:
-  build:
-    uses: spboyer/pycontainer-build/.github/workflows/pycontainer-build.yml@main
-    with:
-      tag: ghcr.io/${{ github.repository }}:${{ github.sha }}
-      push: true
+      profile: 0
     permissions:
       contents: read
       packages: write
 ```
 
-### 2. Build and Tag Releases
+### Matrix builds
 
-```yaml
-name: Release Container
+Keep the Python version, image tag, base image, and flags in TOML:
 
-on:
-  release:
-    types: [published]
+```toml
+schema = 1
 
-jobs:
-  build:
-    uses: spboyer/pycontainer-build/.github/workflows/pycontainer-build.yml@main
-    with:
-      tag: ghcr.io/${{ github.repository }}:${{ github.event.release.tag_name }}
-      base-image: 'python:3.11-slim'
-      include-deps: true
-      sbom: 'spdx'
-      push: true
-    permissions:
-      contents: read
-      packages: write
+[profiles.0]
+python-version = "3.11"
+tag = "ghcr.io/{caller_repository}:py311-{caller_sha}"
+base-image = "python:3.11-slim"
+push = true
+include-deps = true
+sbom = "spdx"
+
+[profiles.1]
+python-version = "3.12"
+tag = "ghcr.io/{caller_repository}:py312-{caller_sha}"
+base-image = "python:3.12-slim"
+push = true
+include-deps = true
+sbom = "spdx"
+
+[profiles.2]
+python-version = "3.13"
+tag = "ghcr.io/{caller_repository}:py313-{caller_sha}"
+base-image = "python:3.13-slim"
+push = true
+include-deps = true
+sbom = "cyclonedx"
 ```
 
-### 3. Matrix Builds (Multiple Python Versions)
+The workflow matrix passes only selectors:
 
 ```yaml
-name: Multi-Version Build
-
-on:
-  push:
-    branches: [main]
-
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ['3.10', '3.11', '3.12']
-    uses: spboyer/pycontainer-build/.github/workflows/pycontainer-build.yml@main
+        profile: [0, 1, 2]
+    uses: spboyer/pycontainer-build/.github/workflows/pycontainer-build-safe-v0.6.0.yml@v0.6.0
     with:
-      python-version: ${{ matrix.python-version }}
-      tag: ghcr.io/${{ github.repository }}:py${{ matrix.python-version }}
-      base-image: python:${{ matrix.python-version }}-slim
-      push: true
+      profile: ${{ matrix.profile }}
     permissions:
       contents: read
       packages: write
 ```
 
-### 4. PR Preview Images (Don't Push)
+### Pull-request preview
+
+Use a fixed PR profile:
+
+```toml
+[profiles.3]
+python-version = "3.11"
+tag = "ghcr.io/{caller_repository}:pr-{pull_request_number}"
+base-image = "python:3.11-slim"
+context = "."
+push = false
+dry-run = false
+include-deps = true
+sbom = ""
+```
 
 ```yaml
-name: PR Build
-
-on:
-  pull_request:
-
 jobs:
-  build:
-    uses: spboyer/pycontainer-build/.github/workflows/pycontainer-build.yml@main
+  preview:
+    uses: spboyer/pycontainer-build/.github/workflows/pycontainer-build-safe-v0.6.0.yml@v0.6.0
     with:
-      tag: ghcr.io/${{ github.repository }}:pr-${{ github.event.pull_request.number }}
-      push: false  # Just build, don't push
+      profile: 3
     permissions:
       contents: read
 ```
 
+`{pull_request_number}` is accepted only when the caller event contains a
+positive integer pull-request number. Release names, branch names, arbitrary
+expressions, and general string interpolation are intentionally unsupported.
+
 ## Custom Workflow (Direct Usage)
 
-If you need more control, you can use pycontainer-build directly:
+If you need more control, you can use pycontainer-build directly. This example
+is outside the safe reusable workflow's log boundary: GitHub can print its
+expressions, environment, command source, action inputs, and subprocess output.
 
 ```yaml
 name: Custom Build
@@ -384,65 +460,75 @@ What to expect after a restore:
 
 ### GitHub Container Registry (ghcr.io)
 
-The workflow automatically uses `GITHUB_TOKEN` for authentication to ghcr.io. No additional configuration needed.
+The workflow passes the native `GITHUB_TOKEN` secret directly to the private
+build process. Grant `packages: write` when the selected profile pushes to
+GHCR. The token is not accepted as a workflow input or config value.
 
 ### Other Registries
 
-For Docker Hub, Azure Container Registry, or private registries:
+Put the full registry host in the profile's tag, then map credentials only
+through reusable-workflow secrets:
 
 ```yaml
 jobs:
   build:
-    uses: spboyer/pycontainer-build/.github/workflows/pycontainer-build.yml@main
+    uses: spboyer/pycontainer-build/.github/workflows/pycontainer-build-safe-v0.6.0.yml@v0.6.0
     with:
-      tag: 'myregistry.azurecr.io/myapp:latest'
-      registry: 'myregistry.azurecr.io'
-      push: true
+      profile: 0
     secrets:
       REGISTRY_USERNAME: ${{ secrets.ACR_USERNAME }}
       REGISTRY_PASSWORD: ${{ secrets.ACR_PASSWORD }}
 ```
 
-## Environment Variables
+Do not put usernames, passwords, tokens, or credential placeholders in
+`.github/pycontainer-build.toml`.
 
-The workflow sets these environment variables automatically:
+## Structured log events
 
-- `GITHUB_TOKEN` - For ghcr.io authentication
-- `REGISTRY_USERNAME` - Custom registry username (if provided)
-- `REGISTRY_PASSWORD` - Custom registry password (if provided)
+The safe workflow emits compact JSON lines, not a step summary. The field
+allowlist is:
 
-## Build Summary
+- `schema`, fixed to `pycontainer.github-actions/v1`
+- `event`, fixed to `pycontainer_build`
+- `phase`, one of `configuration`, `build`, or `terminal`
+- `status`, one of `started`, `success`, `failure`, or `cancelled`
+- `reason`, a fixed workflow reason such as `build_completed`
+- `caller_repository`, `caller_run_id`, and `caller_run_attempt`
+- `build_id`, a fresh 32-character marker for this called job
+- `profile`, the numeric selector
 
-The workflow generates a build summary in the GitHub Actions UI showing:
-- Image tag
-- Base image used
-- Python version
-- Build context
-- Whether the image was pushed
-- SBOM generation status
+No image tag, base image, context, SBOM value, environment dump, argv, or
+subprocess output is included.
 
 ## Troubleshooting
 
-### Build Fails: "Module not found"
+### The safe job reports `invalid_configuration`
 
-Ensure your dependencies are properly specified:
-- Include a `requirements.txt` or `pyproject.toml`
-- Use `--include-deps` flag
-- Or pre-install dependencies in your workflow
+Check the fixed TOML path, schema, selected profile, supported keys, canonical
+Python version, relative context, placeholder availability, and SBOM enum.
+The remote event deliberately does not echo the invalid value.
 
-### Push Fails: "Authentication required"
+### The safe job reports `build_failed`
 
 Check:
-- Workflow has `packages: write` permission
-- For custom registries, `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` secrets are set
-- Registry URL is correct
 
-### Image Size Too Large
+- the caller granted the permissions required by the selected profile
+- native registry secrets are configured for the push target
+- the profile uses a full image tag and an existing relative context
+- dependencies are declared when `include-deps = true`
 
-Optimize your base image:
-- Use slim images: `python:3.11-slim` instead of `python:3.11`
-- Consider distroless: `gcr.io/distroless/python3-debian12`
-- Exclude unnecessary files in your project
+The remote workflow intentionally suppresses detailed build output. Reproduce
+the selected profile locally with the equivalent `pycontainer build` flags in
+a trusted terminal when detailed diagnostics are needed. Local output is not
+uploaded by this workflow.
+
+### The log cannot be retrieved
+
+Confirm the repository, run ID, attempt, and job ID; authenticate an account
+with repository and Actions read access; then check whether the job started and
+whether the log is still within the repository retention period. An
+unauthorized, missing, expired, deleted, queued, or pre-start-cancelled log is
+reported by GitHub as unavailable. There is no fallback sink.
 
 ## Benefits Over Docker-Based Builds
 
