@@ -43,7 +43,6 @@ CLI_FLAGS = {
     "cache_to": "--cache-to",
     "include_deps": "--include-deps",
     "requirements_file": "--requirements",
-    "allow_pdm_filename_only": "--allow-pdm-filename-only",
     "root_extras": "--extra",
     "verbose": "--verbose",
     "dry_run": "--dry-run",

@@ -601,11 +601,6 @@ pycontainer build \
 - `--lockfile FILE` — Stage dependencies from `poetry.lock`, `Pipfile.lock`,
   `pdm.lock`, or `uv.lock` (`[build] lockfile`). `--no-lockfile`
   (`use-lockfile = false`) ignores auto-detected lockfiles.
-- `--allow-pdm-filename-only` — Temporarily allow a PDM lock without the
-  `static_urls` strategy (`[build] allow_pdm_filename_only = true`, or
-  `allow_pdm_filename_only` under `[tool.pycontainer]`). This deprecated opt-out
-  emits one warning and is removed in v0.6.0. Relock with
-  `pdm lock --strategy static_urls` instead.
 - `--extra NAME` — Also stage the project's `NAME` optional-dependency extra
   from `uv.lock` (`[build] root-extras = ["NAME"]`). Repeat it to select
   several extras; CLI values replace the TOML list, and `--no-extras` clears
@@ -674,17 +669,15 @@ is added as a dependency:
    Pip does not resolve transitive dependencies in this mode: the lock must
    record the complete target graph and a matching wheel hash for each target.
 
-PDM locks require `static_urls` by default. Each locked wheel must record a
+PDM locks require `static_urls`. Each locked wheel must record a
 plain HTTPS artifact URL and hash, so the builder installs that exact origin
 rather than resolving the filename through one index. Credential-bearing URLs,
 queries, fragments, placeholders and redirects are rejected. Private artifact
 hosts that require injected credentials, headers or cookies are unsupported in
 static-URL mode. Signed or expiring query URLs are also rejected; use a stable
-public artifact URL. Filename-only PDM locks fail unless the temporary
-`--allow-pdm-filename-only` opt-out is explicitly selected. That opt-out keeps
-the old single-index behavior. Artifacts are still hash-checked, but the lock
-does not prove their source; the build warns once and the opt-out is removed in
-v0.6.0. Grouped dependency layers never accept filename-only PDM locks.
+public artifact URL. Filename-only PDM locks fail closed. Remove the former
+`--allow-pdm-filename-only` option or `allow_pdm_filename_only` setting (even
+when false), then relock with `pdm lock -S static_urls`.
 
 The build context must be writable: temporary `.pycontainer-lockfile-*`
 directories hold generated requirements, are excluded from images, and are
@@ -704,7 +697,7 @@ Only the default/main dependencies are staged by default; dev groups and
 project extras are not. Supported formats: Poetry lock-version 2.1+, Pipenv pipfile-spec 6,
 PDM lock_version 4 with `inherit_metadata` (Python-only targets), and uv lock
 version 1 for a single project. Git, path, URL, and editable packages, uv
-workspaces, sources, overrides and constraints, and PDM `find_links` fail with
+workspaces, sources, overrides and constraints fail with
 an explicit error rather than falling back to an unconstrained install.
 PDM locks with the `static_urls` strategy install each selected package only
 from a target-compatible wheel at its recorded URL (#59, partial support).
@@ -780,13 +773,12 @@ ignored, so `PIP_INDEX_URL`, `pip.conf`, `--find-links` wheelhouses or another
 index serving the same hash cannot substitute an artifact. Per-package sources
 come from uv `source.registry`, Poetry `source` (none means PyPI, which must
 then be an enabled Poetry source) and Pipenv `index` (unset means Pipenv's
-first source; `install_search_all_sources` fails closed). PDM records no per-package index, so a PDM lock is accepted
-only with a single effective index (PyPI or one source named `pypi`), and
-`pdm.toml` `[pypi]` settings are rejected. User or global PDM index settings
-(`pdm config pypi.url`, `PDM_PYPI_URL`) are not recorded in the lock and
-cannot be detected; such a lock is installed from PyPI, where its hashes must
-still match. To build through a PyPI mirror,
-relock against the mirror so the lock records it. The recorded index is
+first source; `install_search_all_sources` fails closed). PDM `static_urls`
+locks record each artifact's URL, so recorded URLs are authoritative: PDM
+sources, `pdm.toml` `[pypi]` settings and user or global PDM index settings
+(`pdm config pypi.url`, `PDM_PYPI_URL`) do not select artifacts. To build
+through a mirror, relock against the mirror so the lock records its URLs.
+For the other lock formats, the recorded index is
 trusted for the files its pages link to (PyPI serves them from
 files.pythonhosted.org), and hashes verify the bytes. Recorded indexes must
 use HTTPS; plain HTTP is accepted only for loopback hosts, because pip may
@@ -836,8 +828,7 @@ be available. Missing evidence is an error, not an inferred classification.
 
 Grouping supports `uv.lock` and PDM `static_urls` locks. Poetry, Pipenv,
 filename-only PDM locks, plain requirements and virtualenv sources are rejected
-rather than silently grouped. The single-layer mode supports the filename-only
-PDM migration opt-out described above. Grouping installs the selected graph
+rather than silently grouped. Grouping installs the selected graph
 once, verifies distribution file ownership, and rejects collisions or unowned
 files. The application cannot overwrite the reserved `<workdir>/.python`
 directory. Namespace packages, console scripts, metadata and SBOM inventory

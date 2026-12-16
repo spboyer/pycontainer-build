@@ -20,6 +20,19 @@ All notable changes to this project are documented here.
   prove a bind; PCB009 and PCB010 are unchanged, and nothing changes without
   these flags.
 
+### Removed
+
+- **Breaking:** Remove the deprecated `--allow-pdm-filename-only` option and
+  `allow_pdm_filename_only` setting (#323), as scheduled in 0.5.0. PDM locks
+  must now use the `static_urls` strategy, and filename-only locks fail closed
+  for both single and grouped dependency layers. Passing the option, or setting
+  `allow_pdm_filename_only` in `[tool.pycontainer]` or `pycontainer.toml`'s
+  `[build]` table (even to `false`), now fails with an actionable error. To
+  migrate, remove the option or setting and relock with
+  `pdm lock -S static_urls`. `static_urls` PDM locks remain supported unchanged.
+  The Hatch plugin likewise rejects `allow-pdm-filename-only`, and the Poetry
+  plugin rejects it in `[tool.pycontainer]`.
+
 ### Fixed
 
 - When redirected output uses a legacy code page such as cp1252 on Windows,

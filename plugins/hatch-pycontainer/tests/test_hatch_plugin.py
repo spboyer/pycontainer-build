@@ -6,10 +6,13 @@ import shutil
 import subprocess
 import os
 import sys
+import tomllib
 from types import SimpleNamespace
 
+import pytest
 import pycontainer.builder
 from hatch_pycontainer.hooks import ContainerBuildHook, hatch_register_build_hook
+from pycontainer.lockfiles import pdm_content_hash
 
 
 def test_hatch_build_hook_entry_point_is_registered():
@@ -80,7 +83,6 @@ def test_hook_maps_build_and_push_options(monkeypatch, tmp_path):
         "sbom": "spdx",
         "dry-run": True,
         "no-cache": True,
-        "allow-pdm-filename-only": True,
         "env": {"APP_MODE": "test"},
         "labels": labels,
         "user": "1000:staff",
@@ -104,7 +106,6 @@ def test_hook_maps_build_and_push_options(monkeypatch, tmp_path):
     assert builder.config.generate_sbom == "spdx"
     assert builder.config.dry_run is True
     assert builder.config.use_cache is False
-    assert builder.config.allow_pdm_filename_only is True
     assert builder.config.env == {"APP_MODE": "test"}
     assert builder.config.labels["custom.label"] == "kept"
     assert builder.config.user == "1000:staff"
@@ -115,6 +116,44 @@ def test_hook_maps_build_and_push_options(monkeypatch, tmp_path):
         "base_image": "python:3.12-slim",
         "pushed": True,
     }
+
+
+@pytest.mark.parametrize("key", ["allow-pdm-filename-only", "allow_pdm_filename_only", "allow-pdm_filename-only"])
+@pytest.mark.parametrize("value", [True, False])
+def test_removed_pdm_setting_rejected_even_when_skipped(tmp_path, key, value):
+    hook = ContainerBuildHook(
+        str(tmp_path), {key: value, "skip": True}, None, None, str(tmp_path), "wheel"
+    )
+    with pytest.raises(ValueError, match="removed.*pdm lock -S static_urls"):
+        hook.initialize("1.0", {})
+
+
+@pytest.mark.parametrize("static", [True, False])
+def test_hook_preflights_pdm_lock(tmp_path, static):
+    manifest = '[project]\nname = "demo"\nversion = "1.0"\ndependencies = ["demo-dep==1.0"]\n'
+    (tmp_path / "pyproject.toml").write_text(manifest, encoding="utf-8")
+    (tmp_path / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    strategy = '["inherit_metadata", "static_urls"]' if static else '["inherit_metadata"]'
+    artifact = (
+        'url = "https://files.example.invalid/demo_dep-1.0-py3-none-any.whl"'
+        if static else 'file = "demo_dep-1.0-py3-none-any.whl"'
+    )
+    (tmp_path / "pdm.lock").write_text(
+        f'[metadata]\nlock_version = "4.5.1"\nstrategy = {strategy}\n'
+        f'content_hash = "sha256:{pdm_content_hash(tomllib.loads(manifest))}"\n'
+        f'[[package]]\nname = "demo-dep"\nversion = "1.0"\ngroups = ["default"]\n'
+        f'files = [{{{artifact}, hash = "sha256:{"a" * 64}"}}]\n',
+        encoding="utf-8",
+    )
+    hook = ContainerBuildHook(
+        str(tmp_path), {"dry-run": True, "no-cache": True}, None,
+        SimpleNamespace(name="demo", version="1.0"), str(tmp_path), "wheel",
+    )
+    if static:
+        hook.initialize("1.0", {})
+    else:
+        with pytest.raises(RuntimeError, match="pdm lock -S static_urls"):
+            hook.initialize("1.0", {})
 
 
 def test_skip_does_not_create_an_image(monkeypatch, tmp_path):

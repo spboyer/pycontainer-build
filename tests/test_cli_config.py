@@ -481,24 +481,31 @@ frequent-dependencies = ["frequent-from-file"]
 
 
 @pytest.mark.parametrize("table", ["build", "tool.pycontainer"])
-def test_pdm_filename_only_cli_config_precedence(tmp_path, monkeypatch, table):
+@pytest.mark.parametrize("key", ["allow-pdm-filename-only", "allow_pdm_filename_only", "allow-pdm_filename-only"])
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_pdm_filename_only_config_is_rejected(tmp_path, table, key, value):
     config_path = tmp_path / "pycontainer.toml"
-    key = "allow-pdm-filename-only" if table == "build" else "allow_pdm_filename_only"
-    config_path.write_text(f"[{table}]\n{key} = true\n")
+    config_path.write_text(f"[{table}]\n{key} = {value}\n")
+    with pytest.raises(ValueError, match="removed.*pdm lock -S static_urls"):
+        effective_config.resolve_build_config(config_path, {})
 
-    configured = _capture_config(monkeypatch, ["build", "--config", str(config_path)])
-    assert configured.allow_pdm_filename_only is True
 
-    config_path.write_text(f"[{table}]\n{key} = false\n")
-    overridden = _capture_config(
-        monkeypatch,
-        ["build", "--config", str(config_path), "--allow-pdm-filename-only"],
-    )
-    assert overridden.allow_pdm_filename_only is True
+@pytest.mark.parametrize("command", [["build"], ["validate", "config"], ["preview", "--baseline", "x"]])
+@pytest.mark.parametrize("option", ["--allow-pdm-filename-only", "--allow-pdm-filename-only=false", "--allow-pdm", "--allow-p=true"])
+def test_removed_pdm_cli_option_has_migration_guidance(monkeypatch, capsys, command, option):
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(monkeypatch, [*command, option])
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert "removed" in error
+    assert "pdm lock -S static_urls" in error
 
-    monkeypatch.setattr(effective_config, "detect_python_version", lambda context: "3.12")
-    default = _capture_config(monkeypatch, ["build"])
-    assert default.allow_pdm_filename_only is False
+
+def test_removed_pdm_cli_option_not_in_help(monkeypatch, capsys):
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(monkeypatch, ["build", "--help"])
+    assert exc.value.code == 0
+    assert "--allow-pdm-filename-only" not in capsys.readouterr().out
 
 
 def test_cli_uses_build_config_defaults_without_a_config_file(monkeypatch):

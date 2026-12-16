@@ -346,12 +346,6 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
     b.add_argument("--requirements",dest="requirements_file",help="Requirements file for dependency layer (takes precedence over auto-detected lockfiles and venvs)")
     b.add_argument("--lockfile",help="poetry.lock, Pipfile.lock, pdm.lock or uv.lock to stage dependencies from")
     b.add_argument("--no-lockfile",dest="use_lockfile",action="store_false",default=None,help="Ignore auto-detected lockfiles")
-    b.add_argument(
-        "--allow-pdm-filename-only",
-        action="store_true",
-        default=None,
-        help="Temporarily allow PDM filename-only locks (deprecated; removed in v0.6.0)",
-    )
     b.add_argument("--dependency-layer-strategy",choices=DEPENDENCY_LAYER_STRATEGIES,help="Dependency grouping strategy (default: single)")
     b.add_argument("--stable-dependency",dest="stable_dependencies",action="append",help="Assign a distribution to the stable group (repeatable)")
     b.add_argument("--frequent-dependency",dest="frequent_dependencies",action="append",help="Assign a distribution to the frequent group (repeatable)")
@@ -404,6 +398,23 @@ def _add_build_options(b,*,tagging=True,context=True,push=True,platform=True,val
     b.add_argument("--stop-signal",help="OCI StopSignal, e.g. SIGTERM or SIGRTMIN+3 (overrides the base image value)")
     b.add_argument("--volume",dest="volumes",action="append",help="Declare an absolute container path as an OCI volume (repeatable; merged with base volumes; metadata only, no mount is created)")
     b.add_argument("--image-user",dest="user",metavar="USER[:GROUP]",help="OCI image User: user, uid, user:group, uid:gid, uid:group or user:gid; an empty value inherits the base image User (metadata only; names resolve in the target image at run time)")
+
+REMOVED_PDM_OPTION = "--allow-pdm-filename-only"
+
+def _option_strings(parser):
+    for action in parser._actions:
+        yield from action.option_strings
+        if isinstance(action, argparse._SubParsersAction):
+            for child in action.choices.values():
+                yield from _option_strings(child)
+
+def _is_removed_pdm_option(name, parser):
+    """Match the removed option or an abbreviation argparse would have resolved to it."""
+    if not name.startswith("--") or not REMOVED_PDM_OPTION.startswith(name):
+        return False
+    return name == REMOVED_PDM_OPTION or not any(
+        option.startswith(name) for option in _option_strings(parser)
+    )
 
 def main():
     _tolerate_unencodable_output()
@@ -539,6 +550,14 @@ def main():
         target.add_argument("--output","-o",required=True,help="New output directory or file")
     kubernetes.add_argument("--service-port",type=int,help="Kubernetes Service port (default: container port)")
     compose.add_argument("--host-port",type=int,help="Compose loopback host port (default: container port)")
+    for argument in sys.argv[1:]:
+        if argument == "--":
+            break
+        if _is_removed_pdm_option(argument.split("=", 1)[0], parser):
+            parser.error(
+                "--allow-pdm-filename-only was removed; remove the option and "
+                "relock PDM projects with `pdm lock -S static_urls`."
+            )
     args=parser.parse_args()
 
     if args.cmd=="inspect":
@@ -563,7 +582,6 @@ def main():
             'requirements_file': args.requirements_file,
             'lockfile': args.lockfile,
             'use_lockfile': args.use_lockfile,
-            'allow_pdm_filename_only': args.allow_pdm_filename_only,
             'dependency_layer_strategy': args.dependency_layer_strategy,
             'stable_dependencies': args.stable_dependencies,
             'frequent_dependencies': args.frequent_dependencies,
@@ -714,7 +732,6 @@ def main():
         'requirements_file': args.requirements_file,
         'lockfile': args.lockfile,
         'use_lockfile': args.use_lockfile,
-        'allow_pdm_filename_only': args.allow_pdm_filename_only,
         'dependency_layer_strategy': args.dependency_layer_strategy,
         'stable_dependencies': args.stable_dependencies,
         'frequent_dependencies': args.frequent_dependencies,

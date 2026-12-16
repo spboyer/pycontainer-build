@@ -126,6 +126,9 @@ poetry build-container --dry-run --verbose
 
 ## Configuration Reference
 
+Remove the former `allow_pdm_filename_only` setting, even when false. PDM
+filename-only locks are no longer supported; relock with `pdm lock -S static_urls`.
+
 All configuration is under `[tool.pycontainer]` in `pyproject.toml`:
 
 ```toml
@@ -156,9 +159,6 @@ dry_run = false
 
 # Disable layer caching
 no_cache = false
-
-# Deprecated: allow a pdm.lock without static_urls (removed in v0.6.0)
-allow_pdm_filename_only = false
 
 # Environment variables to set in the container
 [tool.pycontainer.env]
