@@ -81,7 +81,8 @@ qualified image tag.
 GitHub prints reusable-workflow inputs before any runner step. That is why the
 safe workflow has no tag, base-image, context, Python-version, or SBOM string
 inputs. Its first shell step, before checkout, registers the exact
-`GITHUB_WORKSPACE` and workflow-source checkout paths with GitHub's native
+runner-provided `GITHUB_WORKSPACE` paths and the native
+`/github/workspace/.pycontainer-build` alias and root with GitHub's
 [`::add-mask::` command](https://docs.github.com/actions/reference/workflows-and-actions/workflow-commands#masking-a-value-in-a-log).
 Until exact-head hosted verification is complete, this is a candidate
 mitigation for checkout and post-checkout path messages, including the pinned

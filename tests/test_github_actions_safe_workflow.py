@@ -2,8 +2,10 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 import pytest
@@ -14,6 +16,27 @@ HELPER_PATH = ROOT / ".github" / "scripts" / "pycontainer_safe_workflow.py"
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "pycontainer-build-safe-v0.6.0.yml"
 CALLER_CONFIG = ROOT / ".github" / "pycontainer-build.toml"
 DOCS = ROOT / "docs" / "github-actions.md"
+
+
+def _mask_preamble():
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    match = re.search(
+        r"      - name: Protect runner checkout paths\n"
+        r"        shell: bash\n"
+        r"        run: \|\n"
+        r"(?P<body>(?: {10}.+\n)+)",
+        workflow,
+    )
+    assert match
+    return "".join(line[10:] for line in match.group("body").splitlines(keepends=True))
+
+
+def _bash():
+    if os.name == "nt":
+        git_bash = Path(os.environ["ProgramFiles"]) / "Git" / "bin" / "bash.exe"
+        assert git_bash.is_file()
+        return str(git_bash)
+    return "bash"
 
 
 def _helper():
@@ -271,12 +294,44 @@ tag = "app:one"
     assert {event["profile"] for event in events} == {0, 1}
 
 
-def test_workflow_masks_paths_before_actions_and_accepts_only_profile():
-    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-    assert workflow.index("name: Protect runner checkout paths") < workflow.index(
-        "uses: actions/checkout@"
+def test_workflow_mask_preamble_assembles_native_alias_at_runtime():
+    preamble = _mask_preamble()
+    assert "/github/workspace" not in preamble
+    assert ".pycontainer-build" not in preamble
+    assert "native_workspace='/github/work''space'" in preamble
+    assert "workflow_alias='.pycontainer''-build'" in preamble
+
+
+def test_workflow_mask_preamble_emits_exact_nested_paths_before_roots():
+    host_workspace = "/home/runner/work/example/example"
+    result = subprocess.run(
+        [_bash(), "-c", _mask_preamble()],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "GITHUB_WORKSPACE": host_workspace},
     )
-    assert workflow.count("::add-mask::") == 2
+    assert result.stdout.splitlines() == [
+        "::add-mask::/github/workspace/.pycontainer-build",
+        "::add-mask::/github/workspace",
+        f"::add-mask::{host_workspace}/.pycontainer-build",
+        f"::add-mask::{host_workspace}",
+    ]
+
+
+def test_workflow_masks_paths_before_caller_and_source_checkouts():
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    mask_step = workflow.index("name: Protect runner checkout paths")
+    caller_checkout = workflow.index("name: Checkout caller repository")
+    source_checkout = workflow.index(
+        "name: Checkout immutable pycontainer-build workflow source"
+    )
+    assert mask_step < caller_checkout < source_checkout
+
+
+def test_workflow_accepts_only_profile():
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert workflow.count("::add-mask::") == 4
     assert "inputs:\n      profile:" in workflow
     assert "type: number" in workflow
     inputs = workflow.split("inputs:", 1)[1].split("secrets:", 1)[0]

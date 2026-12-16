@@ -31,7 +31,11 @@ jobs:
       - name: Protect runner checkout paths
         shell: bash
         run: |
-          printf '::add-mask::%s\n' "$GITHUB_WORKSPACE/.pycontainer-build"
+          native_workspace='/github/work''space'
+          workflow_alias='.pycontainer''-build'
+          printf '::add-mask::%s\n' "$native_workspace/$workflow_alias"
+          printf '::add-mask::%s\n' "$native_workspace"
+          printf '::add-mask::%s\n' "$GITHUB_WORKSPACE/$workflow_alias"
           printf '::add-mask::%s\n' "$GITHUB_WORKSPACE"
 
       - name: Checkout caller repository
