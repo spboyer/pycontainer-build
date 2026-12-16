@@ -78,7 +78,22 @@ def test_manual_selection_publishes_full_outputs(tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     ci_changes.main()
-    assert output.read_text(encoding="utf-8") == "core=true\nbenchmark=true\n"
+    assert output.read_text(encoding="utf-8") == "core=true\nbenchmark=true\ndependency-groups=false\n"
+
+
+@pytest.mark.parametrize("event_name,body,expected", [
+    ("pull_request", "Closes #33. Grouped image acceptance.", True),
+    ("pull_request", "Relates to https://github.com/spboyer/pycontainer-build/issues/33", True),
+    ("pull_request", "Closes #330", False),
+    ("pull_request", "other/repo#33", False),
+    ("pull_request", "https://github.com/other/repo/issues/33", False),
+    ("pull_request", None, False),
+    ("push", "Closes #33", False),
+    ("workflow_dispatch", "#33", False),
+])
+def test_dependency_groups_runtime_selection_is_issue_scoped(event_name, body, expected):
+    event = {"pull_request": {"body": body}}
+    assert ci_changes.dependency_groups_requested(event_name, event) is expected
 
 
 def job_block(name):

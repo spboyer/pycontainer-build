@@ -1,6 +1,7 @@
 """Conservative change selection for the tests workflow (not release gates)."""
 import json
 import os
+import re
 from pathlib import Path, PurePosixPath
 import subprocess
 
@@ -43,10 +44,23 @@ def selection(event_name, paths):
     }
 
 
+def dependency_groups_requested(event_name, event):
+    """Keep the new runtime extension scoped to PRs explicitly referencing #33."""
+    if event_name != "pull_request":
+        return False
+    pull_request = event.get("pull_request", {})
+    text = f"{pull_request.get('title') or ''}\n{pull_request.get('body') or ''}"
+    return bool(re.search(
+        r"(?<![\w/])#33(?!\w)|https://github\.com/spboyer/pycontainer-build/issues/33(?!\w)",
+        text,
+    ))
+
+
 def main():
     event_name = os.environ["GITHUB_EVENT_NAME"]
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     selected = selection(event_name, changed_paths(event_name, event))
+    selected["dependency-groups"] = dependency_groups_requested(event_name, event)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         for name, enabled in selected.items():
             output.write(f"{name}={str(enabled).lower()}\n")
