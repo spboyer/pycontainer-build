@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import traceback
+import tomllib
 import zipfile
 from dataclasses import replace
 from pathlib import Path
@@ -1219,22 +1220,22 @@ def test_grouping_does_not_infer_local_or_digest_target_from_tag(
         builder.build()
 
 
-def test_grouping_fails_closed_for_requirements_sources(tmp_path, monkeypatch):
+def test_history_rejects_requirements_without_silently_switching_strategy(tmp_path, monkeypatch):
     context = tmp_path / "context"
     context.mkdir()
     (context / "app.py").write_text("print('app')\n", encoding="utf-8")
     (context / "requirements.txt").write_text("example==1.0\n", encoding="utf-8")
     builder = _builder(
         tmp_path, monkeypatch, context, "requirements",
-        dependency_layer_strategy="explicit", stable_dependencies=["example"],
+        dependency_layer_strategy="history", stable_dependencies=["example"],
     )
     with pytest.raises((ValueError, RuntimeError), match="(?i)(lock|requirements)"):
         builder.build()
     dry_run = _builder(
         tmp_path, monkeypatch, context, "dry-run", dry_run=True,
-        dependency_layer_strategy="explicit", stable_dependencies=["example"],
+        dependency_layer_strategy="history", stable_dependencies=["example"],
     )
-    with pytest.raises(ValueError, match="require uv.lock"):
+    with pytest.raises(ValueError, match="requires a supported lockfile"):
         dry_run.build()
 
 
@@ -1253,19 +1254,19 @@ def test_grouping_validates_sources_and_configuration_before_pulling_base(
     (context / "app.py").write_text("print('app')\n", encoding="utf-8")
     builder = _builder(
         tmp_path, monkeypatch, context, "venv",
-        dependency_layer_strategy="explicit",
+        dependency_layer_strategy="history",
     )
     monkeypatch.setattr(ImageBuilder, "_dependency_source", lambda self: ("venv", []))
     monkeypatch.setattr(
         ImageBuilder, "_pull_base_image",
         lambda *_args: pytest.fail("unsupported grouping must fail before a registry pull"),
     )
-    with pytest.raises(ValueError, match="virtualenv grouping"):
+    with pytest.raises(ValueError, match="virtualenvs support only explicit"):
         builder.build()
 
 
 @pytest.mark.parametrize("lockfile", ["poetry.lock", "Pipfile.lock"])
-def test_grouping_rejects_other_lock_formats_before_pulling_base(
+def test_grouping_rejects_malformed_lock_formats_before_pulling_base(
     tmp_path, monkeypatch, lockfile
 ):
     context = tmp_path / "context"
@@ -1280,7 +1281,7 @@ def test_grouping_rejects_other_lock_formats_before_pulling_base(
         ImageBuilder, "_pull_base_image",
         lambda *_args: pytest.fail("unsupported grouping must fail before a registry pull"),
     )
-    with pytest.raises(ValueError, match="other lock formats"):
+    with pytest.raises((ValueError, FileNotFoundError), match="(?i)(manifest|pipfile|pyproject|parse|json)"):
         builder.build()
 
 
@@ -1823,3 +1824,254 @@ def test_history_dry_run_checks_evidence_without_staging(tmp_path, monkeypatch, 
     )
     _builder(tmp_path, monkeypatch, context, "dry-valid", **options).build()
     assert snapshot in capsys.readouterr().out
+
+
+def _rewrite_group_input(context, wheels, index, kind):
+    from pycontainer.lockfiles import pipfile_hash, poetry_content_hash
+
+    hashes = {
+        name: "sha256:" + hashlib.sha256(wheel.read_bytes()).hexdigest()
+        for name, wheel in wheels.items()
+    }
+    if kind == "requirements":
+        (context / "requirements.txt").write_text(
+            f"--index-url {index.url}\n--trusted-host 127.0.0.1\n"
+            + "".join(f"{name}==1.0 --hash={digest}\n" for name, digest in hashes.items()),
+            encoding="utf-8",
+        )
+        return "requirements.txt"
+    if kind == "pipenv":
+        pipfile = {
+            "source": [{"name": "fixture", "url": index.url, "verify_ssl": False}],
+            "packages": {"stable-dep": "==1.0", "frequent-dep": "==1.0"},
+        }
+        (context / "Pipfile").write_text(
+            '[[source]]\nname = "fixture"\n'
+            f'url = "{index.url}"\nverify_ssl = false\n'
+            '[packages]\nstable-dep = "==1.0"\nfrequent-dep = "==1.0"\n',
+            encoding="utf-8",
+        )
+        (context / "Pipfile.lock").write_text(json.dumps({
+            "_meta": {
+                "hash": {"sha256": pipfile_hash(pipfile)}, "pipfile-spec": 6,
+                "sources": pipfile["source"], "requires": {},
+            },
+            "default": {
+                name: {"version": "==1.0", "hashes": [digest], "index": "fixture"}
+                for name, digest in hashes.items()
+            },
+            "develop": {},
+        }), encoding="utf-8")
+        return "Pipfile.lock"
+    manifest = context / "pyproject.toml"
+    with manifest.open("a", encoding="utf-8") as output:
+        output.write(
+            '\n[[tool.poetry.source]]\nname = "fixture"\n'
+            f'url = "{index.url}"\npriority = "primary"\n'
+        )
+    document = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    entries = []
+    for name, wheel in wheels.items():
+        entries.append(
+            f'[[package]]\nname = "{name}"\nversion = "1.0"\n'
+            'groups = ["main"]\npython-versions = ">=3.10"\n'
+            f'files = [{{file = "{wheel.name}", hash = "{hashes[name]}"}}]\n'
+            + ('[package.dependencies]\nshared-dep = ">=1.0"\n' if name != "shared-dep" else "")
+            + f'[package.source]\ntype = "legacy"\nurl = "{index.url}"\nreference = "fixture"\n'
+        )
+    (context / "poetry.lock").write_text(
+        "\n".join(entries)
+        + '\n[metadata]\nlock-version = "2.1"\npython-versions = ">=3.10"\n'
+        + f'content-hash = "{poetry_content_hash(document)}"\n',
+        encoding="utf-8",
+    )
+    return "poetry.lock"
+
+
+@pytest.mark.parametrize("kind", ["poetry", "pipenv", "requirements"])
+def test_grouping_supported_sources_preserves_files_inventory_and_warm_layers(
+    tmp_path, monkeypatch, indexes, kind, capsys
+):
+    context, wheels, index = _fixture(tmp_path, indexes)
+    filename = _rewrite_group_input(context, wheels, index, kind)
+    source = (
+        {"requirements_file": filename} if kind == "requirements" else {"lockfile": filename}
+    )
+    single = _builder(tmp_path, monkeypatch, context, "source-single", **source)
+    single.build()
+    options = dict(
+        **source, dependency_layer_strategy="explicit", stable_dependencies=["stable-dep"]
+    )
+    grouped = _builder(tmp_path, monkeypatch, context, "source-grouped", **options)
+    grouped.build()
+    assert len(grouped.layers) == 3
+    assert _layer_files(single.layers) == _layer_files(grouped.layers)
+    assert grouped._staged_packages == single._staged_packages
+    config = _image_json(grouped, grouped.config_digest)
+    assert config["rootfs"]["diff_ids"] == [layer.digest for layer in grouped.layers]
+    warm = _builder(tmp_path, monkeypatch, context, "source-warm", **options)
+    if kind != "requirements":
+        monkeypatch.setattr(
+            builder_module, "install_locked_requirements",
+            lambda *_args, **_kwargs: pytest.fail("warm lock selection was installed again"),
+        )
+    warm.build()
+    assert [layer.digest for layer in warm.layers] == [layer.digest for layer in grouped.layers]
+    assert "Dependency group cache hit" in capsys.readouterr().out
+
+
+def test_explicit_grouping_stages_virtualenv_once(tmp_path, monkeypatch, indexes):
+    context, wheels, _index = _fixture(tmp_path, indexes)
+    site = context / ".venv" / "Lib" / "site-packages"
+    site.mkdir(parents=True)
+    (site.parent.parent / "pyvenv.cfg").write_text(
+        "version = 3.11.8\n", encoding="utf-8"
+    )
+    for wheel in wheels.values():
+        with zipfile.ZipFile(wheel) as archive:
+            archive.extractall(site)
+    # Real venv RECORDs include launchers outside site-packages; these are regenerated.
+    record = site / "stable_dep-1.0.dist-info" / "RECORD"
+    with record.open("a", encoding="utf-8") as output:
+        output.write("../../Scripts/stable-dep.exe,,\n")
+    calls = []
+    stage = builder_module.stage_virtualenv
+
+    def observe(*args, **kwargs):
+        calls.append(True)
+        return stage(*args, **kwargs)
+
+    monkeypatch.setattr(builder_module, "stage_virtualenv", observe)
+    options = dict(use_lockfile=False)
+    single = _builder(tmp_path, monkeypatch, context, "venv-single", **options)
+    single.build()
+    calls.clear()
+    grouped = _builder(
+        tmp_path, monkeypatch, context, "venv-grouped", **options,
+        dependency_layer_strategy="explicit", stable_dependencies=["stable-dep"],
+    )
+    grouped.build()
+    assert calls == [True]
+    assert grouped._staged_packages == single._staged_packages
+    assert len(grouped.layers) == 3
+    files = _layer_files(grouped.layers)
+    assert "app/.python/bin/stable-dep" in files
+    assert "app/.python/site-packages/shared_namespace/stable.py" in files
+
+
+@pytest.mark.parametrize("kind", ["poetry", "pipenv"])
+@pytest.mark.parametrize("failure", [None, "malformed", "missing-manifest", "shallow"])
+def test_history_validates_other_lock_snapshots(tmp_path, indexes, kind, failure):
+    from pycontainer.lockfiles import load_lockfile, target_environment
+
+    context, wheels, index = _fixture(tmp_path, indexes)
+    filename = _rewrite_group_input(context, wheels, index, kind)
+    _git(context, "init", "-b", "main")
+    _git(context, "config", "--local", "user.name", "Fixture")
+    _git(context, "config", "--local", "user.email", "fixture@example.invalid")
+    manifest = "Pipfile" if kind == "pipenv" else "pyproject.toml"
+    original = (context / filename).read_bytes()
+    if failure == "malformed":
+        (context / filename).write_bytes(b"malformed historical lock")
+    _git(context, "add", "--", filename, *([] if failure == "missing-manifest" else [manifest]))
+    _git(context, "commit", "-m", "test: first snapshot")
+    (context / filename).write_bytes(original + b"\n")
+    _git(context, "add", "--", filename)
+    _git(context, "commit", "-m", "test: second snapshot")
+    if failure == "shallow":
+        (context / ".git" / "shallow").write_text(
+            _git(context, "rev-parse", "HEAD") + "\n", encoding="ascii"
+        )
+    environment = target_environment("linux", "amd64", "3.11", "3.11.8")
+    selection = load_lockfile(context, Path(filename), environment)
+    if failure:
+        with pytest.raises(ValueError, match="(?i)(history|manifest|snapshot|shallow)"):
+            plan_groups(
+                selection, "history", [], [], context, "HEAD", "linux/amd64",
+                environment=environment,
+            )
+    else:
+        plan = plan_groups(
+            selection, "history", [], [], context, "HEAD", "linux/amd64",
+            environment=environment,
+        )
+        assert set(dict(plan.assignments).values()) == {"stable"}
+        assert plan.history_snapshot == _git(context, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("damage", ["malformed-record", "corrupt-file", "missing-file", "unowned"])
+def test_group_partition_rejects_malformed_or_damaged_owned_files(tmp_path, damage):
+    from pycontainer.dependency_groups import partition_staged_files
+
+    wheel = _wheel(tmp_path / "wheels", "example", "1.0")
+    stage = tmp_path / "stage"
+    site = stage / "site-packages"
+    with zipfile.ZipFile(wheel) as archive:
+        archive.extractall(site)
+    if damage == "malformed-record":
+        (site / "example-1.0.dist-info" / "RECORD").write_text(
+            "example/__init__.py,only-two-columns\n", encoding="utf-8"
+        )
+    elif damage == "corrupt-file":
+        (site / "example" / "__init__.py").write_bytes(b"corrupt")
+    elif damage == "missing-file":
+        (site / "example" / "__init__.py").unlink()
+    else:
+        (site / "unowned.py").write_bytes(b"unowned")
+    selection = LockSelection("requirements", Path("requirements.txt"), (
+        LockedPackage("example", "1.0", ()),
+    ))
+    plan = plan_groups(selection, "explicit", [], [], tmp_path, None, "linux/amd64")
+    with pytest.raises(ValueError, match="(?i)(malformed|integrity|missing file|unowned)"):
+        partition_staged_files(stage, selection, plan, {})
+
+
+def test_group_partition_rejects_selected_egg_info_distribution(tmp_path):
+    from pycontainer.dependency_groups import partition_staged_files
+
+    wheel = _wheel(tmp_path / "wheels", "example", "1.0")
+    stage = tmp_path / "stage"
+    site = stage / "site-packages"
+    with zipfile.ZipFile(wheel) as archive:
+        archive.extractall(site)
+    (site / "legacy-1.0.egg-info").mkdir()
+    (site / "legacy-1.0.egg-info" / "PKG-INFO").write_text(
+        "Name: legacy\nVersion: 1.0\n", encoding="utf-8"
+    )
+    selection = LockSelection("venv", Path(".venv"), (
+        LockedPackage("example", "1.0", ()),
+        LockedPackage("legacy", "1.0", ()),
+    ))
+    plan = plan_groups(selection, "explicit", [], [], tmp_path, None, "linux/amd64")
+    with pytest.raises(ValueError, match="egg-info installations are unsupported: legacy-1.0.egg-info"):
+        partition_staged_files(stage, selection, plan, {})
+
+
+@pytest.mark.parametrize("strategy", ["single", "explicit"])
+def test_dependency_cache_restores_notebook_layout_without_staging(
+    tmp_path, monkeypatch, indexes, strategy
+):
+    context, wheels, index = _fixture(tmp_path, indexes)
+    wheels["stable-dep"] = _wheel(
+        context / "wheelhouse", "stable-dep", "1.0",
+        files={
+            "share/jupyter/lab/static/index.html": b"<html>fixture</html>",
+            "etc/jupyter/jupyter_server_config.json": b"{}",
+        },
+        requires=("shared-dep>=1.0",),
+    )
+    index.add(wheels["stable-dep"])
+    _write_project(context, index.url, wheels)
+    options = dict(dependency_layer_strategy=strategy)
+    if strategy == "explicit":
+        options["stable_dependencies"] = ["stable-dep"]
+    cold = _builder(tmp_path, monkeypatch, context, "notebook-cold", **options)
+    cold.build()
+    monkeypatch.setattr(
+        builder_module, "install_locked_requirements",
+        lambda *_args, **_kwargs: pytest.fail("warm notebook build staged again"),
+    )
+    warm = _builder(tmp_path, monkeypatch, context, "notebook-warm", **options)
+    warm.build()
+    assert warm._staged_jupyter_data and warm._staged_jupyter_config and warm._staged_jupyter_lab
+    assert [layer.digest for layer in warm.layers] == [layer.digest for layer in cold.layers]

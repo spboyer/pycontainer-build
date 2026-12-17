@@ -4,7 +4,7 @@ from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from types import MemberDescriptorType
-from typing import Any, Optional, List, Dict, Tuple
+from typing import Any, Optional, List, Dict, Tuple, Literal, overload
 from .config import (
     BuildConfig, MULTI_PLATFORM_SCAN_ERROR, canonical_registry, _is_generated_label,
     validate_exposed_ports,
@@ -343,7 +343,6 @@ from .dependencies import (
 )
 from .locked_artifacts import install_locked_artifacts
 from .lockfiles import (
-    LockSelection,
     _locked_verification_backend,
     _locked_verification_roots,
     LockfileError,
@@ -2342,9 +2341,14 @@ class ImageBuilder:
                 if kind == "lock" and self.config.dependency_layer_strategy == "history":
                     from .dependency_history import read_dependency_history
 
+                    assert isinstance(value, Path)
                     snapshot, commits, _ = read_dependency_history(
                         Path(self.config.context_dir), value,
                         self.config.dependency_history_ref,
+                        lock_kind={
+                            "uv.lock": "uv", "poetry.lock": "poetry",
+                            "Pipfile.lock": "pipenv", "pdm.lock": "pdm",
+                        }[value.name],
                     )
                     self._print(
                         f"  Dependency history snapshot: {snapshot}; "
@@ -2520,17 +2524,26 @@ class ImageBuilder:
 
     def _grouped_dependency_source(self):
         source_kind, source_value = self._dependency_source()
-        if (
-            source_kind != "lock"
-            or not isinstance(source_value, Path)
-            or source_value.name not in ("uv.lock", "pdm.lock")
-        ):
+        if self.config.dependency_layer_strategy == "history" and source_kind != "lock":
             raise ValueError(
-                "Grouped dependency layers currently require uv.lock or a PDM static_urls "
-                "lock; requirements, other lock formats, and virtualenv grouping are "
-                "not supported."
+                "Dependency history requires a supported lockfile and its tracked manifest; "
+                "requirements and virtualenvs support only explicit grouping."
             )
         return source_kind, source_value
+
+    @overload
+    def _create_deps_layer(
+        self, layers_dir: Path, *, base_config: Optional[Dict] = None,
+        os_name: Optional[str] = None, arch: Optional[str] = None,
+        variant: Optional[str] = None, grouped: Literal[False] = False,
+    ) -> Optional[OCILayer]: ...
+
+    @overload
+    def _create_deps_layer(
+        self, layers_dir: Path, *, base_config: Optional[Dict] = None,
+        os_name: Optional[str] = None, arch: Optional[str] = None,
+        variant: Optional[str] = None, grouped: Literal[True],
+    ) -> List[OCILayer]: ...
 
     def _create_deps_layer(
         self,
@@ -2540,7 +2553,8 @@ class ImageBuilder:
         os_name: Optional[str] = None,
         arch: Optional[str] = None,
         variant: Optional[str] = None,
-    ) -> Optional[OCILayer]:
+        grouped: bool = False,
+    ) -> Optional[OCILayer] | List[OCILayer]:
         """Create a target-compatible dependency layer from a lock, requirements, or venv."""
         ctx=Path(self.config.context_dir)
         self._check_conda_dependencies()
@@ -2589,10 +2603,6 @@ class ImageBuilder:
         layers_dir=Path(layers_dir)
         cache_key = None
         verification_roots = None
-        static_lock = source_kind == "lock" and self._lock_selection(
-            base_config, os_name, arch, variant=variant,
-            base_image_tag_verified=base_image_tag_verified,
-        ).static_urls
         wheel_evidence = (
             [] if self.config.provenance and source_kind == "requirements" else None
         )
@@ -2603,13 +2613,7 @@ class ImageBuilder:
                 f"dependencies:{self._evidence_platform}",
                 "virtualenv staging copies installed files without wheel artifacts",
             )
-        if self.cache and static_lock:
-            # The cache key does not yet cover recorded artifact URLs, so never read or store.
-            self._print(
-                "Dependency layer cache bypassed: the lockfile records artifact URLs, "
-                "which the dependency cache does not key yet."
-            )
-        elif self.cache and wheel_evidence is not None:
+        if self.cache and wheel_evidence is not None:
             # A cached layer carries no observation of the wheels installed for this build.
             self._print(
                 "Dependency layer cache bypassed: provenance records the wheels "
@@ -2624,7 +2628,9 @@ class ImageBuilder:
             except DependencyCacheMiss as miss:
                 self._print(f"Dependency layer cache miss: {miss}.")
             else:
-                cached_layer = self._cached_dependency_layer(layers_dir, cache_key)
+                cached_layer = (
+                    self._cached_dependency_layer(layers_dir, cache_key) if not grouped else None
+                )
                 if cached_layer:
                     if source_kind == "lock":
                         selection = self._lock_selection(
@@ -2670,6 +2676,7 @@ class ImageBuilder:
                         base_config,
                         variant=variant,
                         base_image_tag_verified=base_image_tag_verified,
+                        environment_snapshot=cache_key.environment if cache_key else None,
                     )
                 else:
                     install_locked_requirements(
@@ -2790,6 +2797,26 @@ class ImageBuilder:
                 )
                 reject_credentialed_direct_urls(site_packages)
 
+            if grouped:
+                from .dependencies import staged_selection
+
+                selection_path = Path(".")
+                if source_kind == "requirements":
+                    assert isinstance(source_value, Path)
+                    selection_path = source_value
+                selection = staged_selection(
+                    site_packages, source_kind, selection_path,
+                )
+                plan = plan_groups(
+                    selection, self.config.dependency_layer_strategy,
+                    self.config.stable_dependencies, self.config.frequent_dependencies,
+                    ctx, self.config.dependency_history_ref, self._requested_platform(),
+                    report=self._print,
+                )
+                return self._partition_dependency_layers(
+                    layers_dir, stage_root, selection, plan, cache_key,
+                    {group: cache_key.layer for group in GROUPS} if cache_key else {},
+                )
             if self.config.strip_type_stubs:
                 removed = self._strip_type_stubs(site_packages)
                 if removed:
@@ -2863,6 +2890,17 @@ class ImageBuilder:
 
     def _create_grouped_deps_layers(self, layers_dir, *, base_config, os_name, arch, variant=None):
         source_kind, source_value = self._grouped_dependency_source()
+        for _, relative in self.context_files:
+            if relative.parts and relative.parts[0].casefold() == ".python":
+                raise ValueError(
+                    "Grouped dependencies reserve the .python directory; "
+                    "application files cannot overwrite it."
+                )
+        if source_kind != "lock":
+            return self._create_deps_layer(
+                layers_dir, base_config=base_config, os_name=os_name, arch=arch,
+                variant=variant, grouped=True,
+            )
         self._mark_locked_evidence_incomplete()
         validate_target_platform(os_name, arch, variant)
         if base_config and (
@@ -2875,12 +2913,6 @@ class ImageBuilder:
                 f"target {os_name}/{arch}" + (f"/{variant}" if variant else "") + "."
             )
         ctx = Path(self.config.context_dir)
-        for _, relative in self.context_files:
-            if relative.parts and relative.parts[0].casefold() == ".python":
-                raise ValueError(
-                    "Grouped dependencies reserve the .python directory; "
-                    "application files cannot overwrite it."
-                )
         base_image_name = getattr(self, "_base_image_name", self.config.base_image)
         base_image_tag_verified = self._has_verified_base_image_tag()
         version = target_python_version(
@@ -2910,12 +2942,7 @@ class ImageBuilder:
         cache_key = None
         verification_roots = None
         scoped_keys = {}
-        if self.cache and selection.static_urls:
-            self._print(
-                "Dependency layer cache bypassed: the lockfile records artifact URLs, "
-                "which the dependency cache does not key yet."
-            )
-        elif self.cache:
+        if self.cache:
             try:
                 cache_key, verification_roots = self._dependency_cache_key(
                     source_kind, source_value, base_config, os_name, arch, version,
@@ -2929,9 +2956,7 @@ class ImageBuilder:
                     )
                     if not packages:
                         continue
-                    subset = LockSelection(
-                        selection.kind, selection.path, packages, selection.verification_roots
-                    )
+                    subset = selection.subset(package.name for package in packages)
                     scoped, _ = self._dependency_cache_key(
                         source_kind, source_value, base_config, os_name, arch, version,
                         base_image_name, base_image_tag_verified,
@@ -2952,10 +2977,6 @@ class ImageBuilder:
                     return cached
                 self._print("Dependency group cache miss: no complete verified bundle for these inputs.")
 
-        source_files = (
-            list(cache_key.source_files)
-            if cache_key and self._records_cache_sources() else []
-        )
         with tempfile.TemporaryDirectory(prefix="pycontainer-deps-") as stage:
             stage_root = Path(stage)
             site_packages = stage_root / "site-packages"
@@ -2972,6 +2993,7 @@ class ImageBuilder:
                     base_config,
                     variant=variant,
                     base_image_tag_verified=base_image_tag_verified,
+                    environment_snapshot=cache_key.environment if cache_key else None,
                 )
             else:
                 install_locked_requirements(
@@ -2984,70 +3006,85 @@ class ImageBuilder:
                 selection, ctx, site_packages, environment,
                 verification_roots=verification_roots,
             )
-            partition_selection = selection
-            if self.config.strip_type_stubs:
-                partition_staged_files(stage_root, selection, plan, {})
-                removed = self._strip_type_stubs(site_packages)
-                if removed:
-                    self._print(f"Removed type stub distributions: {', '.join(removed)}")
-                    partition_selection = LockSelection(
-                        selection.kind, selection.path,
-                        tuple(package for package in selection.packages if package.name not in removed),
-                        selection.verification_roots,
-                    )
-            script_owners = {}
-            create_console_entrypoints(site_packages, stage_root / "bin", owners=script_owners)
-            self._staged_packages = staged_packages(site_packages, strict=True)
-            groups = partition_staged_files(stage_root, partition_selection, plan, script_owners)
-            self._dependency_site_packages = any(groups.values())
-            layers, bundle_layers = [], []
-            for group in GROUPS:
-                files = groups[group]
-                if not files:
-                    continue
-                key = None
-                if cache_key:
-                    files_key = self.cache._compute_files_digest(
-                        [(path, path.relative_to(stage_root)) for path in files],
-                        workdir=f"{self.config.workdir.rstrip('/')}/.python",
-                        reproducible=True,
-                    )
-                    key = group_layer_key(scoped_keys[group], plan, group, files_key)
-                    cached = self.cache.get_entry(
-                        key, record_source_files=self._records_cache_sources()
-                    )
-                else:
-                    cached = None
-                if cached:
-                    try:
-                        layer = self._publish_cached_layer(layers_dir, *cached, "deps-group-cache")
-                    except (FileNotFoundError, LayerIntegrityError):
-                        self._print(
-                            f"Dependency group cache miss: {group} blob was evicted "
-                            "or changed during reuse."
-                        )
-                        cached = None
-                if cached:
-                    self._print(f"✓ Dependency group cache hit ({group}, {layer.digest[:19]}...)")
-                else:
-                    self._print(f"Creating {group} dependency layer ({len(files)} staged files)...")
-                    layer = self._write_dependency_layer(layers_dir, stage_root, files)
-                    if key:
-                        self.cache.store_entry(
-                            key, layer.digest, Path(layer.tar_path), source_files
-                        )
-                layers.append(layer)
-                if key:
-                    bundle_layers.append(
-                        {"group": group, "key": key, "digest": layer.digest, "files": files_key}
-                    )
-            if cache_key and layers:
-                self.cache.store_bytes(
-                    group_bundle_key(cache_key.layer, plan),
-                    encode_group_bundle(cache_key.layer, plan, bundle_layers, self._staged_packages),
-                    source_files,
+            return self._partition_dependency_layers(
+                layers_dir, stage_root, selection, plan, cache_key, scoped_keys
+            )
+
+    def _partition_dependency_layers(
+        self, layers_dir, stage_root, selection, plan, cache_key, scoped_keys
+    ):
+        site_packages = stage_root / "site-packages"
+        source_files = (
+            list(cache_key.source_files)
+            if cache_key and self._records_cache_sources() else []
+        )
+        partition_selection = selection
+        if self.config.strip_type_stubs:
+            partition_staged_files(stage_root, selection, plan, {})
+            removed = self._strip_type_stubs(site_packages)
+            if removed:
+                self._print(f"Removed type stub distributions: {', '.join(removed)}")
+                partition_selection = selection.subset(
+                    package.name for package in selection.packages if package.name not in removed
                 )
-            return layers
+        script_owners = {}
+        create_console_entrypoints(site_packages, stage_root / "bin", owners=script_owners)
+        self._staged_packages = staged_packages(site_packages, strict=True)
+        groups = partition_staged_files(stage_root, partition_selection, plan, script_owners)
+        self._dependency_site_packages = any(groups.values())
+        self._staged_jupyter_data = (site_packages / "share" / "jupyter").is_dir()
+        self._staged_jupyter_config = (site_packages / "etc" / "jupyter").is_dir()
+        self._staged_jupyter_lab = (
+            site_packages / "share" / "jupyter" / "lab" / "static" / "index.html"
+        ).is_file()
+        layers, bundle_layers = [], []
+        for group in GROUPS:
+            files = groups[group]
+            if not files:
+                continue
+            key = None
+            if cache_key:
+                files_key = self.cache._compute_files_digest(
+                    [(path, path.relative_to(stage_root)) for path in files],
+                    workdir=f"{self.config.workdir.rstrip('/')}/.python",
+                    reproducible=True,
+                )
+                key = group_layer_key(scoped_keys[group], plan, group, files_key)
+                cached = self.cache.get_entry(
+                    key, record_source_files=self._records_cache_sources()
+                )
+            else:
+                cached = None
+            if cached:
+                try:
+                    layer = self._publish_cached_layer(layers_dir, *cached, "deps-group-cache")
+                except (FileNotFoundError, LayerIntegrityError):
+                    self._print(
+                        f"Dependency group cache miss: {group} blob was evicted "
+                        "or changed during reuse."
+                    )
+                    cached = None
+            if cached:
+                self._print(f"✓ Dependency group cache hit ({group}, {layer.digest[:19]}...)")
+            else:
+                self._print(f"Creating {group} dependency layer ({len(files)} staged files)...")
+                layer = self._write_dependency_layer(layers_dir, stage_root, files)
+                if key:
+                    self.cache.store_entry(
+                        key, layer.digest, Path(layer.tar_path), source_files
+                    )
+            layers.append(layer)
+            if key:
+                bundle_layers.append(
+                    {"group": group, "key": key, "digest": layer.digest, "files": files_key}
+                )
+        if cache_key and layers and selection.kind not in ("requirements", "venv"):
+            self.cache.store_bytes(
+                group_bundle_key(cache_key.layer, plan),
+                encode_group_bundle(cache_key.layer, plan, bundle_layers, self._staged_packages),
+                source_files,
+            )
+        return layers
 
     def _cached_group_bundle(self, layers_dir, cache_key, plan, selection, scoped_keys):
         content = self.cache.get_bytes(
@@ -3078,7 +3115,8 @@ class ImageBuilder:
                 self._publish_cached_layer(layers_dir, *cached, "deps-group-cache")
                 for _, cached in cached_layers
             ]
-        except (FileNotFoundError, LayerIntegrityError):
+            self._restore_cached_dependency_layout(layers)
+        except (FileNotFoundError, LayerIntegrityError, tarfile.TarError):
             self._print("Dependency group cache miss: a blob was evicted or changed during reuse.")
             return None
         self._staged_packages = packages
@@ -3094,7 +3132,7 @@ class ImageBuilder:
     ):
         """Return the cache key and the manifest roots it must verify."""
         ctx = Path(self.config.context_dir)
-        common = dict(
+        common: Dict[str, Any] = dict(
             source_kind=source_kind,
             context_dir=ctx,
             os_name=os_name,
@@ -3124,7 +3162,18 @@ class ImageBuilder:
                 ),
             )
             return dependency_cache_key(
-                requirement_sets=selection.requirement_sets(),
+                requirement_sets=selection.requirement_sets() if not selection.static_urls else (),
+                lock_artifacts=[
+                    {
+                        "name": package.name, "version": package.version,
+                        "hashes": package.hashes, "index": package.index,
+                        "files": [
+                            {"filename": item.filename, "url": item.url, "hash": item.hash}
+                            for item in package.files
+                        ],
+                    }
+                    for package in selection.packages
+                ] if selection.static_urls else None,
                 lock_name=selection.path.as_posix(),
                 lock_kind=selection.kind,
                 lock_roots=tuple(str(root) for root in verification_roots[0]),
@@ -3150,10 +3199,30 @@ class ImageBuilder:
         if packages is None:
             return None
         layer = self._publish_cached_layer(layers_dir, *cached, "deps-cache")
+        try:
+            self._restore_cached_dependency_layout([layer])
+        except tarfile.TarError:
+            return None
         self._staged_packages = packages
         self._dependency_site_packages = True
         self._print(f"✓ Dependency layer cache hit ({layer.digest[:19]}...)")
         return layer
+
+    def _restore_cached_dependency_layout(self, layers):
+        prefix = f"{self.config.workdir.rstrip('/')}/.python/site-packages/".lstrip("/")
+        data = configuration = lab = False
+        for layer in layers:
+            with tarfile.open(layer.tar_path, "r:*") as archive:
+                for member in archive:
+                    if not member.isfile() or not member.name.startswith(prefix):
+                        continue
+                    relative = member.name[len(prefix):]
+                    data = data or relative.startswith("share/jupyter/")
+                    configuration = configuration or relative.startswith("etc/jupyter/")
+                    lab = lab or relative == "share/jupyter/lab/static/index.html"
+        self._staged_jupyter_data = data
+        self._staged_jupyter_config = configuration
+        self._staged_jupyter_lab = lab
 
     def _store_dependency_layer(self, cache_key, digest, layer_path, site_packages):
         try:

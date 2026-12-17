@@ -88,10 +88,22 @@ Use `--cache-dir` to choose a location or `--no-cache` to disable it.
 Keys include content and layer-affecting configuration, not just modification
 times. Blobs are verified before reuse.
 
+Opt into [stable/frequent dependency layers](local-development.md#grouping-dependencies)
+with `--dependency-layer-strategy explicit` and repeatable
+`--stable-dependency NAME` / `--frequent-dependency NAME` assignments. All
+supported dependency sources use the same verified installation, partitioned
+without another resolution. Stable layers precede frequent layers, then app
+code; empty groups produce no layer. History-based grouping requires a
+supported lockfile and complete, validated Git evidence. See the
+[uv example](../examples/uv-app/README.md#grouped-dependency-layers) for commands.
+
 Dependency layers are reused only when a hash-pinned closure and safe inputs can
 be established. Unprovable settings produce an explicit cache miss and an
 uncached install, not speculative reuse. Caches are portable between checkouts
 on the same OS; Windows and Linux caches are not interchangeable.
+Recorded PDM static artifact URLs and hashes are part of dependency cache
+identity. Unchanged locked selections can reuse the complete verified bundle;
+requirements and virtualenv grouping still stage once on every build.
 
 ## Inspect before publishing
 

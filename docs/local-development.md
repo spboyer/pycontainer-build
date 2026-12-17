@@ -115,10 +115,11 @@ pycontainer build \
 # 4. Combine everything into a complete image
 ```
 
-### Grouping Locked Dependencies
+### Grouping Dependencies
 
-The single dependency layer is the default. To opt in for a target-selected
-`uv.lock`, assign distribution names explicitly:
+The single dependency layer is the default. To opt in, assign distribution
+names explicitly. uv, Poetry, Pipenv, PDM static-URL locks, requirements and
+compatible pure-Python virtualenvs use the same stable/frequent ordering:
 
 ```bash
 pycontainer build --tag myapp:latest --include-deps \
@@ -136,11 +137,22 @@ target graph fails explicitly. History requires Git, a tracked clean lock, a
 complete non-shallow/non-partial repository, and at least two distinct lock
 snapshots. Ungrouped or shared transitives are frequent in explicit mode.
 
-Only `uv.lock` is supported for grouping. Requirements, virtualenvs and other
-lock formats fail explicitly; they remain available with the default single
-layer. A complete group-cache hit avoids pip and package-index requests. A
+History supports all four lock formats, not requirements or virtualenvs.
+Poetry, Pipenv and PDM snapshots also require their tracked clean manifests;
+each historical lock/manifest pair must pass the normal target-selection
+checks. A missing ref, object, manifest, malformed snapshot or shallow history
+is an error, never a fallback to explicit grouping. Use an immutable commit in
+`--dependency-history-ref` to keep the evidence window fixed across builds.
+
+A complete lock group-cache hit avoids pip and artifact/index requests. A
 changed lock stages and verifies the full selection again; an unchanged group
 can reuse its cached layer when the full manifest roots are unchanged.
+PDM keys include recorded artifact URLs, filenames and hashes. Requirements
+are installed once per build before partitioning; only hash-pinned inputs
+qualify for subsequent verified layer reuse, with conservative full-input
+invalidation. Virtualenvs are always restaged and require complete wheel
+RECORD metadata. Reused OCI digests allow registry blob reuse but are not a
+measurement of transferred bytes or runtime startup.
 `--strip-type-stubs` removes typing-only files before grouping, and `--squash`
 can flatten the resulting layers. See the [README](../README.md) for TOML
 settings and ownership limitations.

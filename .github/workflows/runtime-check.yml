@@ -9,6 +9,10 @@ on:
         description: Check a multi-platform OCI index on each native target
         type: boolean
         default: false
+      check-dependency-groups:
+        description: Run focused exact-head native dependency grouping acceptance for issue 33
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       dependency_fixture:
@@ -30,11 +34,74 @@ on:
         description: Run only paired Grype acceptance with a pinned historical database
         type: boolean
         default: false
+      check-dependency-groups:
+        description: Run focused exact-head native dependency grouping acceptance for issue 33
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  dependency-groups:
+    name: "#33 grouped dependency acceptance (${{ matrix.platform }})"
+    if: ${{ inputs['check-dependency-groups'] }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            slug: linux-amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            slug: linux-arm64
+    steps:
+      - name: Check out the exact tested head, never the PR merge ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Install existing runtime tools
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q skopeo openssl
+      - name: Build, push to loopback, import and start all grouped fixtures
+        env:
+          PYTHONPATH: src
+          PYTHONIOENCODING: utf-8
+        run: >-
+          timeout 1440 python scripts/check_dependency_groups_runtime.py
+          --commit "${{ github.event.pull_request.head.sha || github.sha }}"
+          --platform ${{ matrix.platform }}
+          --work-dir .group-runtime-${{ matrix.slug }}
+          --evidence dependency-groups-evidence/${{ matrix.slug }}.json
+      - name: Fail closed on missing, incomplete or wrong-head evidence
+        if: always()
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: >-
+          python scripts/verify_dependency_groups_evidence.py
+          --evidence dependency-groups-evidence/${{ matrix.slug }}.json
+          --commit "$EXPECTED_HEAD"
+          --run-id "${{ github.run_id }}"
+          --run-attempt "${{ github.run_attempt }}"
+          --platform ${{ matrix.platform }}
+      - name: Upload exact-head issue 33 evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependency-groups-${{ github.event.pull_request.head.sha || github.sha }}-${{ matrix.slug }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dependency-groups-evidence/${{ matrix.slug }}.json
+          if-no-files-found: error
+          retention-days: 90
+
   startup:
     name: OCI import and startup (${{ matrix.platform }})
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs['scanner-acceptance']) }}

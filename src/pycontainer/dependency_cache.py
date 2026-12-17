@@ -193,6 +193,7 @@ def dependency_cache_key(
     lock_roots: Optional[Sequence[str]] = None,
     lock_verifier: Optional[str] = None,
     lock_extras: Sequence[str] = (),
+    lock_artifacts: Optional[Sequence[dict]] = None,
     ambient_reader: Optional[AmbientReader] = None,
     environment_snapshot: Optional[Mapping[str, str]] = None,
 ) -> DependencyCacheKey:
@@ -233,10 +234,13 @@ def dependency_cache_key(
             raise DependencyCacheMiss("a locked manifest requirement cannot be keyed safely")
         inputs = {
             "kind": lock_kind,
-            "requirements": _lock_inputs(requirement_sets),
+            "requirements": _lock_inputs(requirement_sets) if lock_artifacts is None else [],
             "roots": sorted(lock_roots),
             "verifier": lock_verifier,
         }
+        if lock_artifacts is not None:
+            inputs["artifacts"] = lock_artifacts
+            inputs["artifact_installer"] = "static-urls-v1"
         if lock_extras:
             inputs["extras"] = sorted(lock_extras)
         source_files: Tuple[str, ...] = (

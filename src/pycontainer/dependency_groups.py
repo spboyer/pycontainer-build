@@ -14,7 +14,7 @@ from .lockfiles import LockSelection, SpecifierSet, canonical_name
 
 GROUPS = ("stable", "frequent")
 GROUP_POLICY_VERSION = 1
-GROUP_CACHE_VERSION = 3
+GROUP_CACHE_VERSION = 4
 MAX_METADATA_BYTES = 1024 * 1024
 MAX_RECORD_BYTES = 16 * 1024 * 1024
 HASH_CHUNK_SIZE = 1024 * 1024
@@ -180,16 +180,10 @@ def plan_groups(
     environment: Optional[Dict[str, Optional[str]]] = None,
     report: Callable[[str], None] = print,
 ) -> GroupPlan:
-    if not (
-        selection.kind == "uv"
-        or selection.kind == "pdm" and selection.static_urls
-    ):
-        raise ValueError(
-            "Grouped dependency layers require a target-selected uv.lock or PDM "
-            "static_urls lock; other lock formats are not yet supported."
-        )
-    if strategy == "history" and selection.kind != "uv":
-        raise ValueError("PDM grouped dependency layers support only the explicit strategy.")
+    if strategy not in ("explicit", "history"):
+        raise ValueError("Grouped dependencies require an explicit or history strategy.")
+    if strategy == "history" and selection.kind in ("requirements", "venv"):
+        raise ValueError("Dependency history requires a supported lockfile and its tracked manifest.")
     stable_names = tuple(sorted(canonical_name(name) for name in stable))
     frequent_names = tuple(sorted(canonical_name(name) for name in frequent))
     names = {package.name for package in selection.packages}
@@ -278,6 +272,13 @@ def partition_staged_files(
     owners = {}
     claimed = {}
     grouped: Dict[str, List[Path]] = {group: [] for group in GROUPS}
+
+    egg_info = sorted(path.name for path in site_packages.glob("*.egg-info"))
+    if egg_info:
+        raise ValueError(
+            "Grouped dependencies require wheel .dist-info metadata with RECORD; "
+            f"egg-info installations are unsupported: {', '.join(egg_info)}"
+        )
 
     for dist_info in sorted(site_packages.glob("*.dist-info")):
         metadata = dist_info / "METADATA"

@@ -45,6 +45,7 @@ jobs:
     outputs:
       core: ${{ steps.select.outputs.core }}
       benchmark: ${{ steps.select.outputs.benchmark }}
+      dependency-groups: ${{ steps.select.outputs.dependency-groups }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -298,6 +299,7 @@ jobs:
     uses: ./.github/workflows/runtime-check.yml
     with:
       check-index: true
+      check-dependency-groups: ${{ needs.changes.outputs.dependency-groups == 'true' }}
     permissions:
       contents: read
 
