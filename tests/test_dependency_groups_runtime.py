@@ -423,7 +423,7 @@ def test_orchestration_imports_every_rebuild_and_checks_imported_config(scripts,
 def test_missing_docker_persists_failed_evidence_and_cleans_owned_workdir(scripts, monkeypatch, tmp_path):
     harness, _ = scripts
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("GITHUB_SHA", COMMIT)
+    monkeypatch.setenv("GITHUB_SHA", "b" * 40)
     monkeypatch.setenv("GITHUB_RUN_ID", "123")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     monkeypatch.setattr(harness, "command_output", lambda *_args: COMMIT)
@@ -440,11 +440,26 @@ def test_missing_docker_persists_failed_evidence_and_cleans_owned_workdir(script
     work = tmp_path / "work"
     with pytest.raises(subprocess.CalledProcessError):
         harness.main([
-            "--platform", "linux/amd64", "--evidence", str(evidence), "--work-dir", str(work),
+            "--commit", COMMIT, "--platform", "linux/amd64",
+            "--evidence", str(evidence), "--work-dir", str(work),
         ])
     record = json.loads(evidence.read_text())
+    assert record["commit"] == COMMIT
     assert record["status"] == "failed" and record["errors"] and record["cases"] == []
     assert not work.exists()
+
+
+def test_runtime_rejects_a_commit_other_than_the_checked_out_head(scripts, monkeypatch, tmp_path):
+    harness, _ = scripts
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(harness, "command_output", lambda *_args: COMMIT)
+    evidence = tmp_path / "failed.json"
+    with pytest.raises(RuntimeError, match="exact checkout HEAD"):
+        harness.main([
+            "--commit", "b" * 40, "--platform", "linux/amd64",
+            "--evidence", str(evidence), "--work-dir", str(tmp_path / "work"),
+        ])
+    assert json.loads(evidence.read_text())["status"] == "failed"
 
 
 def test_ci_selects_exact_head_acceptance_without_changing_release_gate():
@@ -453,7 +468,7 @@ def test_ci_selects_exact_head_acceptance_without_changing_release_gate():
     assert "check-dependency-groups: ${{ needs.changes.outputs.dependency-groups == 'true' }}" in tests
     assert "inputs['check-dependency-groups']" in job
     assert "ref: ${{ github.event.pull_request.head.sha || github.sha }}" in job
-    assert "GITHUB_SHA: ${{ github.event.pull_request.head.sha || github.sha }}" in job
+    assert "--commit \"${{ github.event.pull_request.head.sha || github.sha }}\"" in job
     assert "--commit \"$EXPECTED_HEAD\"" in job
     assert "--run-id" in job and "--run-attempt" in job
     assert "verify_dependency_groups_evidence.py" in job

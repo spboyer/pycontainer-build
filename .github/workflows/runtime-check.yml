@@ -74,11 +74,11 @@ jobs:
           sudo apt-get install -y -q skopeo openssl
       - name: Build, push to loopback, import and start all grouped fixtures
         env:
-          GITHUB_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PYTHONPATH: src
           PYTHONIOENCODING: utf-8
         run: >-
           timeout 1440 python scripts/check_dependency_groups_runtime.py
+          --commit "${{ github.event.pull_request.head.sha || github.sha }}"
           --platform ${{ matrix.platform }}
           --work-dir .group-runtime-${{ matrix.slug }}
           --evidence dependency-groups-evidence/${{ matrix.slug }}.json

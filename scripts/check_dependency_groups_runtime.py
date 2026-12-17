@@ -367,6 +367,7 @@ def exercise(args, evidence, docker, skopeo, root, server, wheels, bundle):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", required=True, choices=PLATFORMS)
+    parser.add_argument("--commit", required=True, help="Full SHA of the checked-out PR head")
     parser.add_argument("--base-image", default="python:3.11-slim")
     parser.add_argument("--evidence", required=True, type=Path)
     parser.add_argument("--work-dir", required=True, type=Path)
@@ -374,7 +375,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     evidence = {
         "schema": 1, "issue": 33, "status": "failed", "errors": [], "cases": [],
-        "commit": os.environ.get("GITHUB_SHA"), "run_id": os.environ.get("GITHUB_RUN_ID"),
+        "commit": args.commit, "run_id": os.environ.get("GITHUB_RUN_ID"),
         "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"), "sources": source_hashes(),
         "target_platform": args.platform, "runner_machine": platform.machine(),
         "scope": SCOPE, "external_network_performance_verified": False,
@@ -386,8 +387,10 @@ def main(argv=None):
         parser.error("--work-dir must be a new directory inside the checkout")
     root.mkdir(exist_ok=False)
     try:
-        if command_output(["git", "rev-parse", "HEAD"]) != evidence["commit"]:
-            raise RuntimeError("GITHUB_SHA must identify this exact checkout HEAD")
+        if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
+            raise RuntimeError("--commit must be a full Git SHA")
+        if command_output(["git", "rev-parse", "HEAD"]) != args.commit:
+            raise RuntimeError("--commit must identify this exact checkout HEAD")
         subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], check=True, timeout=30)
         docker, skopeo = require_executable("docker"), require_executable("skopeo")
         subprocess.run([docker, "info"], check=True, timeout=30, stdout=subprocess.DEVNULL)

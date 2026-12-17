@@ -107,16 +107,19 @@ An interrupted run stays failed/partial; old-head CI cannot validate this harnes
 **No live result for this new acceptance path has been recorded locally.**
 
 To reproduce on a native Linux runner with Python 3.11, Docker, Skopeo and
-OpenSSL already available, set `GITHUB_SHA` to the clean checkout's full SHA,
-`GITHUB_RUN_ID` / `GITHUB_RUN_ATTEMPT` to the evidence run identity, and run:
+OpenSSL already available, set `GITHUB_RUN_ID` / `GITHUB_RUN_ATTEMPT` to the
+evidence run identity and pass the clean checkout's full SHA explicitly.
+On pull requests, Actions' built-in `GITHUB_SHA` identifies the merge ref,
+not the checked-out PR head:
 
 ```shell
 PYTHONPATH=src python scripts/check_dependency_groups_runtime.py \
+  --commit "$(git rev-parse HEAD)" \
   --platform linux/amd64 --work-dir .group-runtime-local \
   --evidence dependency-groups-evidence/linux-amd64.json
 python scripts/verify_dependency_groups_evidence.py \
   --evidence dependency-groups-evidence/linux-amd64.json \
-  --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
+  --commit "$(git rev-parse HEAD)" --run-id "$GITHUB_RUN_ID" \
   --run-attempt "$GITHUB_RUN_ATTEMPT" --platform linux/amd64
 ```
 
