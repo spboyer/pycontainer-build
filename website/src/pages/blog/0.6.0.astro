@@ -1,0 +1,49 @@
+---
+import ReleaseShell from '../../components/ReleaseShell.astro';
+import { base, repository } from '../../../site.config.mjs';
+---
+
+<ReleaseShell title="Group dependency layers by how often they change" description="A practical walkthrough of deterministic dependency layer grouping, the versioned safe workflow and the PDM migration in pycontainer-build 0.6.0." pathname="blog/0.6.0/">
+  <article class="release-prose">
+    <header class="release-hero">
+      <p class="eyebrow">RELEASE WALKTHROUGH / 2026-12-16</p>
+      <h1>Split dependencies by change rate.<br /><em>Keep the install single-pass.</em></h1>
+      <p class="release-deck">Version 0.6.0 extends stable/frequent dependency layer grouping beyond uv and PDM, and moves the documented GitHub Actions default to a versioned safe workflow.</p>
+    </header>
+
+    <section>
+      <h2>Opt in to grouped dependency layers</h2>
+      <p>Grouping is explicit. The default <code>single</code> strategy is unchanged; select the grouped strategy when you want stable and frequently changing dependencies in separate layers:</p>
+      <pre><code>pycontainer build --dependency-layer-strategy explicit</code></pre>
+      <p>Grouping now covers Poetry and Pipenv locks, requirements files and compatible pure-Python virtualenvs, in addition to uv and PDM <code>static_urls</code> locks. The builder partitions the one verified installation rather than running a second resolution.</p>
+    </section>
+
+    <section>
+      <h2>What the evidence covers</h2>
+      <p>The release is tested with hosted grouped-image runtime checks and layer reuse against a loopback registry. It does not include external-network or real-world timing measurements, so this post makes no speed claim.</p>
+      <p>Some limits are deliberate. History-based grouping supports all four lock formats, but Poetry, Pipenv and PDM need clean, tracked manifests, and requirements and virtualenv history fail explicitly. Requirements and virtualenv grouping still stage on every build, and virtualenvs are not dependency-cache eligible. See the <a href={`${repository}/blob/main/docs/local-development.md#grouping-dependencies`}>grouping guide</a>.</p>
+    </section>
+
+    <section>
+      <h2>Breaking: PDM filename-only opt-out is gone</h2>
+      <p>The <code>--allow-pdm-filename-only</code> option and <code>allow_pdm_filename_only</code> setting, deprecated in 0.5.0, are removed. Passing the option, or setting the key in <code>[tool.pycontainer]</code> or <code>pycontainer.toml</code>, now fails with an actionable error, even when set to <code>false</code>. Remove it and relock:</p>
+      <pre><code>pdm lock -S static_urls</code></pre>
+      <p>Filename-only PDM locks now fail closed for both single and grouped dependency layers.</p>
+    </section>
+
+    <section>
+      <h2>Use the versioned safe workflow</h2>
+      <p>The documented GitHub Actions default is now <code>pycontainer-build-safe-v0.6.0.yml</code>, referenced at <code>@v0.6.0</code>. The older <code>pycontainer-build.yml</code> is legacy and unprotected; migrate callers using the <a href={`${repository}/blob/main/docs/github-actions.md`}>GitHub Actions guide</a>.</p>
+    </section>
+
+    <section>
+      <h2>Smaller fixes</h2>
+      <p>Jupyter <code>--LabApp.port</code> values are now validated, with invalid or conflicting values reported (#325). Advisory listener records, written with <code>--write-listener-record</code> and compared by <code>validate image --listener-record</code>, are unauthenticated and do not prove a bind (#324). Redirected diagnostics on legacy Windows code pages such as cp1252 now use backslash escapes instead of <code>?</code>, fixing a 0.5.0 bug (#322).</p>
+    </section>
+
+    <div class="release-links">
+      <a class="button primary" href={`${base}releases/0.6.0/`}>Open release notes <span aria-hidden="true">↗</span></a>
+      <a class="button dark" href={`${repository}/releases/tag/v0.6.0`}>GitHub release <span aria-hidden="true">↗</span></a>
+    </div>
+  </article>
+</ReleaseShell>

@@ -110,7 +110,7 @@ jobs:
 ```
 
 The fixed config keeps free-form build values out of the reusable-workflow
-input preamble. The legacy `pycontainer-build.yml@main` entry point remains
+input preamble. The legacy and unprotected `pycontainer-build.yml@main` entry point remains
 available but does not provide the safe-log contract.
 
 ## Run Locally (Testing)

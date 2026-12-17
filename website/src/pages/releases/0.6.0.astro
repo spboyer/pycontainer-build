@@ -1,0 +1,64 @@
+---
+import ReleaseShell from '../../components/ReleaseShell.astro';
+import { base, repository } from '../../../site.config.mjs';
+---
+
+<ReleaseShell title="v0.6.0 release notes" description="pycontainer-build 0.6.0 groups dependency layers deterministically, ships a versioned safe GitHub Actions workflow and removes the PDM filename-only opt-out." pathname="releases/0.6.0/">
+  <header class="release-hero">
+    <p class="eyebrow">FEATURE RELEASE / 2026-12-16</p>
+    <h1>v0.6.0<br /><em>Cache and layer efficiency.</em></h1>
+    <p class="release-deck">Deterministic dependency layers, a versioned safe Actions workflow and a breaking PDM change that closes an unverified-install path.</p>
+    <div class="release-meta">
+      <span>Core 0.6.0</span>
+      <span>Plugin metadata 0.6.0</span>
+      <span>Python 3.11+</span>
+    </div>
+  </header>
+
+  <div class="release-grid">
+    <article class="release-card">
+      <p class="eyebrow">BREAKING / #323</p>
+      <h2>PDM filename-only opt-out removed</h2>
+      <p><code>--allow-pdm-filename-only</code> and <code>allow_pdm_filename_only</code> were removed as scheduled in 0.5.0. Filename-only PDM locks fail closed for single and grouped dependency layers, and passing the option or setting (even <code>false</code>) now fails with an actionable error (PR #326).</p>
+      <p><strong>Migrate:</strong> remove the option or setting, relock with <code>pdm lock -S static_urls</code>, and rebuild. Existing <code>static_urls</code> locks keep working unchanged.</p>
+      <a class="text-link" href={`${base}docs/start/images-and-dependencies/`}>Images and dependencies</a>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">GITHUB ACTIONS / #167</p>
+      <h2>Use the versioned safe workflow</h2>
+      <p>The documented default is now <code>.github/workflows/pycontainer-build-safe-v0.6.0.yml</code>. Pin your reference to the <code>v0.6.0</code> tag following the pattern in the guide (PR #327).</p>
+      <p><strong>Migrate:</strong> <code>pycontainer-build.yml</code> is legacy and unprotected. Switch callers to the safe workflow and pin the <code>v0.6.0</code> tag.</p>
+      <a class="text-link" href={`${base}docs/integrations/github-actions/`}>GitHub Actions guide</a>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">DEPENDENCY LAYERS / #33</p>
+      <h2>Deterministic dependency grouping</h2>
+      <p>With <code>--dependency-layer-strategy explicit</code>, stable and frequent grouping now covers Poetry and Pipenv locks, requirements files and compatible pure-Python virtualenvs, in addition to uv and PDM <code>static_urls</code> locks. The default <code>single</code> strategy is unchanged (PR #328). Evidence is a hosted grouped-image runtime check and loopback-registry layer reuse; no external-network speedup is claimed.</p>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">JUPYTER / #122</p>
+      <h2>Jupyter <code>--LabApp.port</code> recognized</h2>
+      <p>Image validation recognizes Jupyter <code>--LabApp.port</code> as a listener port (PR #325).</p>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">LISTENERS / #232</p>
+      <h2>Opt-in advisory listener records</h2>
+      <p><code>build --write-listener-record PATH</code> writes deterministic JSON bound to the built digests, and <code>validate image --listener-record PATH</code> compares its claim with exposed ports as advisory PCB014. Records are never discovered implicitly, are not authenticated and do not prove a bind (PR #324).</p>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">WINDOWS / #313</p>
+      <h2>Lossless redirected diagnostics</h2>
+      <p>On legacy code pages such as cp1252, unencodable characters in redirected output are written as backslash escapes instead of <code>?</code>, so diagnostics stay lossless. This fixes a v0.5.0 bug (PR #322).</p>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">MAINTENANCE</p>
+      <h2>Development dependencies</h2>
+      <p>Dependabot updates #314 and #321 affect development tooling only.</p>
+    </article>
+  </div>
+
+  <div class="release-links">
+    <a class="button primary" href={`${base}docs/integrations/github-actions/`}>Read the Actions guide</a>
+    <a class="button dark" href={`${repository}/blob/main/CHANGELOG.md#060---2026-12-16`}>Read the changelog</a>
+  </div>
+</ReleaseShell>

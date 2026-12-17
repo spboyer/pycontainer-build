@@ -199,9 +199,9 @@ workflow sends a best-effort `pycontainer-released` repository dispatch to
 
 ```json
 {
-  "tag": "v0.5.0",
+  "tag": "v0.6.0",
   "sha": "40-hex release commit",
-  "version": "0.5.0"
+  "version": "0.6.0"
 }
 ```
 

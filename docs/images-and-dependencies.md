@@ -65,7 +65,7 @@ therefore unsupported in this mode. Signed URLs are also unsupported because
 query-bearing lock entries are rejected; use a stable public artifact URL.
 
 Legacy PDM filename-only locks fail closed because they record filenames but not
-where each artifact comes from. Remove the former `--allow-pdm-filename-only`
+where each artifact comes from. The opt-out was removed in v0.6.0. Remove the former `--allow-pdm-filename-only`
 option or `allow_pdm_filename_only` setting, including when set to false, and
 relock with `pdm lock -S static_urls`. The fail-closed check runs before any
 dependency-cache lookup.
@@ -118,5 +118,5 @@ System-package declarations currently report requirements and base-image
 verification; they do not execute a package manager.
 
 For digest-pinned, copy-only source images, see
-[multi-stage configuration](multi-stage.md). Build support lands with the
-remaining v0.5.0 stack.
+[multi-stage configuration](multi-stage.md). Builds resolve the declared stages
+and copy their files, directories and symlinks; stages do not execute `RUN` steps.

@@ -50,7 +50,7 @@ python -m pip install --no-deps -e .
 uv pip install --no-deps -e .
 
 # Or run a pinned release with uvx (see docs/uv.md for all uv workflows)
-uvx --from git+https://github.com/spboyer/pycontainer-build@v0.5.0 pycontainer build --tag myapp:latest
+uvx --from git+https://github.com/spboyer/pycontainer-build@v0.6.0 pycontainer build --tag myapp:latest
 ```
 
 See [Run pycontainer-build with uv](docs/uv.md) for tool installs, project
@@ -368,16 +368,37 @@ hatch build  # Builds both wheel and container
 
 ### GitHub Actions
 
+The safe workflow reads build settings from a numbered profile in
+`.github/pycontainer-build.toml`:
+
+```toml
+schema = 1
+
+[profiles.0]
+python-version = "3.11"
+tag = "ghcr.io/{caller_repository}:{caller_sha}"
+base-image = "python:3.11-slim"
+context = "."
+push = true
+dry-run = false
+include-deps = true
+sbom = "spdx"
+```
+
 ```yaml
 jobs:
   build:
-    uses: spboyer/pycontainer-build/.github/workflows/pycontainer-build.yml@main
+    uses: spboyer/pycontainer-build/.github/workflows/pycontainer-build-safe-v0.6.0.yml@v0.6.0
     with:
-      tag: ghcr.io/${{ github.repository }}:latest
-      push: true
+      profile: 0
+    permissions:
+      contents: read
+      packages: write
 ```
 
-[See full documentation →](docs/github-actions.md)
+The safe workflow is the default. The older `pycontainer-build.yml` entry point
+is legacy and unprotected: it does not provide the safe-log contract. See the
+[workflow guide](docs/github-actions.md) for profiles and migration.
 
 ### Azure Developer CLI
 
@@ -675,7 +696,7 @@ rather than resolving the filename through one index. Credential-bearing URLs,
 queries, fragments, placeholders and redirects are rejected. Private artifact
 hosts that require injected credentials, headers or cookies are unsupported in
 static-URL mode. Signed or expiring query URLs are also rejected; use a stable
-public artifact URL. Filename-only PDM locks fail closed. Remove the former
+public artifact URL. Filename-only PDM locks fail closed; the opt-out was removed in v0.6.0. Remove the former
 `--allow-pdm-filename-only` option or `allow_pdm_filename_only` setting (even
 when false), then relock with `pdm lock -S static_urls`.
 
