@@ -715,7 +715,8 @@ authenticated or signed URLs, redirects, packages that record only sdists
 (source builds), package-level `url` (direct references), `url` entries without
 the `static_urls` strategy, and mixed locks that combine `url` and `file`
 entries. These checks also apply to inactive groups. Diagnostics never echo a
-URL. Static locks bypass the dependency-layer cache (see below). Only synthetic
+URL. Static locks are dependency-layer cache eligible; their recorded artifact
+URLs and hashes are part of the cache key (see below). Only synthetic
 static locks have been tested; no real PDM-generated static fixture or
 container runtime evidence exists for this path yet.
 
@@ -1170,8 +1171,8 @@ The cache automatically:
 
 **Dependency layer reuse.** A whole staged dependency layer is reused only when
 its complete target closure is provably hash-pinned: a lockfile selection
-(except PDM `static_urls` locks, which bypass cache reads and writes because
-the key does not yet record their artifact URLs), or
+(including PDM `static_urls` locks, whose recorded artifact URLs and hashes are
+part of the key), or
 requirements (including nested `-r`/`-c` files) where every requirement is
 `==`-pinned with `--hash`. A hit runs no pip install and makes no index requests,
 and yields the same layer digest, DiffID and SBOM inventory as a fresh build.

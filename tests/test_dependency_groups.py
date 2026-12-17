@@ -2026,6 +2026,27 @@ def test_group_partition_rejects_malformed_or_damaged_owned_files(tmp_path, dama
         partition_staged_files(stage, selection, plan, {})
 
 
+def test_group_partition_rejects_selected_egg_info_distribution(tmp_path):
+    from pycontainer.dependency_groups import partition_staged_files
+
+    wheel = _wheel(tmp_path / "wheels", "example", "1.0")
+    stage = tmp_path / "stage"
+    site = stage / "site-packages"
+    with zipfile.ZipFile(wheel) as archive:
+        archive.extractall(site)
+    (site / "legacy-1.0.egg-info").mkdir()
+    (site / "legacy-1.0.egg-info" / "PKG-INFO").write_text(
+        "Name: legacy\nVersion: 1.0\n", encoding="utf-8"
+    )
+    selection = LockSelection("venv", Path(".venv"), (
+        LockedPackage("example", "1.0", ()),
+        LockedPackage("legacy", "1.0", ()),
+    ))
+    plan = plan_groups(selection, "explicit", [], [], tmp_path, None, "linux/amd64")
+    with pytest.raises(ValueError, match="egg-info installations are unsupported: legacy-1.0.egg-info"):
+        partition_staged_files(stage, selection, plan, {})
+
+
 @pytest.mark.parametrize("strategy", ["single", "explicit"])
 def test_dependency_cache_restores_notebook_layout_without_staging(
     tmp_path, monkeypatch, indexes, strategy

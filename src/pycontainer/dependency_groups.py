@@ -273,6 +273,13 @@ def partition_staged_files(
     claimed = {}
     grouped: Dict[str, List[Path]] = {group: [] for group in GROUPS}
 
+    egg_info = sorted(path.name for path in site_packages.glob("*.egg-info"))
+    if egg_info:
+        raise ValueError(
+            "Grouped dependencies require wheel .dist-info metadata with RECORD; "
+            f"egg-info installations are unsupported: {', '.join(egg_info)}"
+        )
+
     for dist_info in sorted(site_packages.glob("*.dist-info")):
         metadata = dist_info / "METADATA"
         record = dist_info / "RECORD"
