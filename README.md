@@ -368,6 +368,23 @@ hatch build  # Builds both wheel and container
 
 ### GitHub Actions
 
+The safe workflow reads build settings from a numbered profile in
+`.github/pycontainer-build.toml`:
+
+```toml
+schema = 1
+
+[profiles.0]
+python-version = "3.11"
+tag = "ghcr.io/{caller_repository}:{caller_sha}"
+base-image = "python:3.11-slim"
+context = "."
+push = true
+dry-run = false
+include-deps = true
+sbom = "spdx"
+```
+
 ```yaml
 jobs:
   build:
