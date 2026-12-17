@@ -19,6 +19,18 @@ All notable changes to this project are documented here.
   Records are never discovered implicitly, are not authenticated and do not
   prove a bind; PCB009 and PCB010 are unchanged, and nothing changes without
   these flags.
+- Extend stable/frequent dependency layer grouping (#33). With
+  `--dependency-layer-strategy explicit`, grouping now supports Poetry and
+  Pipenv locks, requirements files and compatible pure-Python virtualenvs in
+  addition to uv and PDM `static_urls` locks, partitioning the one verified
+  installation without a second resolution. History-based grouping supports
+  all four lock formats; Poetry, Pipenv and PDM require clean, tracked
+  manifests and validate each historical lock against its historical manifest,
+  while requirements and virtualenv history, and missing or shallow Git
+  evidence, fail explicitly. Recorded PDM artifact URLs and hashes are now part
+  of dependency cache identity. Requirements and virtualenv grouping still
+  stage on every build, and virtualenvs are not dependency-cache eligible. The
+  default `single` strategy is unchanged.
 
 ### Removed
 
