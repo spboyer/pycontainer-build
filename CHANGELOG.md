@@ -2,7 +2,20 @@
 
 All notable changes to this project are documented here.
 
-## Unreleased
+## 0.6.0 - 2026-12-16
+
+### Removed
+
+- **Breaking:** Remove the deprecated `--allow-pdm-filename-only` option and
+  `allow_pdm_filename_only` setting (#323), as scheduled in 0.5.0. PDM locks
+  must now use the `static_urls` strategy, and filename-only locks fail closed
+  for both single and grouped dependency layers. Passing the option, or setting
+  `allow_pdm_filename_only` in `[tool.pycontainer]` or `pycontainer.toml`'s
+  `[build]` table (even to `false`), now fails with an actionable error. To
+  migrate, remove the option or setting and relock with
+  `pdm lock -S static_urls`. `static_urls` PDM locks remain supported unchanged.
+  The Hatch plugin likewise rejects `allow-pdm-filename-only`, and the Poetry
+  plugin rejects it in `[tool.pycontainer]`.
 
 ### Added
 
@@ -30,27 +43,20 @@ All notable changes to this project are documented here.
   evidence, fail explicitly. Recorded PDM artifact URLs and hashes are now part
   of dependency cache identity. Requirements and virtualenv grouping still
   stage on every build, and virtualenvs are not dependency-cache eligible. The
-  default `single` strategy is unchanged.
-
-### Removed
-
-- **Breaking:** Remove the deprecated `--allow-pdm-filename-only` option and
-  `allow_pdm_filename_only` setting (#323), as scheduled in 0.5.0. PDM locks
-  must now use the `static_urls` strategy, and filename-only locks fail closed
-  for both single and grouped dependency layers. Passing the option, or setting
-  `allow_pdm_filename_only` in `[tool.pycontainer]` or `pycontainer.toml`'s
-  `[build]` table (even to `false`), now fails with an actionable error. To
-  migrate, remove the option or setting and relock with
-  `pdm lock -S static_urls`. `static_urls` PDM locks remain supported unchanged.
-  The Hatch plugin likewise rejects `allow-pdm-filename-only`, and the Poetry
-  plugin rejects it in `[tool.pycontainer]`.
+  default `single` strategy is unchanged. Evidence is a hosted grouped-image runtime check and loopback-registry layer reuse; no external-network speedup is claimed.
+- Add the versioned safe Actions workflow `.github/workflows/pycontainer-build-safe-v0.6.0.yml` (#167). It is now the documented default; `pycontainer-build.yml` is explicitly legacy and unprotected and should not be used for new setups.
 
 ### Fixed
 
+- Recognize Jupyter `--LabApp.port` as a listener port during image validation (#122).
 - When redirected output uses a legacy code page such as cp1252 on Windows,
   characters it cannot encode are now written as backslash escapes (for example
   `\u03a9`) instead of `?`, so `validate config` diagnostics name the source
-  file losslessly (#313).
+  file losslessly (#313). This fixes a v0.5.0 bug.
+
+### Changed
+
+- Roll up Dependabot development and CI tooling updates (#314, #321).
 
 ## 0.5.0 - 2026-12-09
 
