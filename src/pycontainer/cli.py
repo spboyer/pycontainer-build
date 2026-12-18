@@ -224,6 +224,26 @@ def _validate_image_command(parser, args):
 
 INIT_TEMPLATE_OPTIONS = ("tag", "base_image", "context_dir", "app", "port", "platform", "include_deps")
 
+def _structure_test_command(parser, args):
+    from .blob_store import BlobIntegrityError
+    from .layer_inspect import LayerInspectionError
+    from .structure_tests import exit_code, load_config, load_image, render_text, run_tests
+    for option in ("output", "tag", "platform"):
+        if getattr(args, option) == "":
+            parser.error(f"--{option} must not be empty.")
+    if any(path == "" for path in args.configs):
+        parser.error("--config must not be empty.")
+    try:
+        tests=[test for path in args.configs for test in load_config(Path(path))]
+        report=run_tests(tests, load_image(Path(args.output), args.tag, args.platform))
+    except (OSError, ValueError, LayerInspectionError, BlobIntegrityError) as exc:
+        print(f"error: {_terminal_text(str(exc))}", file=sys.stderr)
+        raise SystemExit(2)
+    print(json.dumps(report, sort_keys=True) if args.format=="json" else render_text(report))
+    code=exit_code(report)
+    if code:
+        raise SystemExit(code)
+
 def _init_command(parser, args):
     from .init_config import DEFAULT_OUTPUT, TEMPLATES, run_template, run_wizard
     given=[name for name in (*INIT_TEMPLATE_OPTIONS, "output") if getattr(args, name) is not None]
@@ -461,6 +481,18 @@ def main():
     )
     _add_size_threshold_arguments(vi, " (overrides the config value)")
     # --- end validate subcommand ---
+    tst=sub.add_parser(
+        "test",
+        help="Run offline container structure tests against an OCI image layout",
+        description="Verify reachable OCI blobs, then run container-structure-test schemaVersion 2.0.0 "
+        "metadata, file existence and file content tests offline. Exit 0 when all tests pass, 1 when "
+        "any test fails, and 2 for usage, config, layout or integrity errors.",
+    )
+    tst.add_argument("--config",dest="configs",action="append",required=True,metavar="PATH",help="Structure-test config (.json, .yaml or .yml; repeatable)")
+    tst.add_argument("--output",default="dist/image",help="OCI layout directory (default: dist/image)")
+    tst.add_argument("--tag",help="Select the OCI reference name")
+    tst.add_argument("--platform",help="Select the image platform (os/arch[/variant])")
+    tst.add_argument("--format",choices=("text","json"),default="text",help="Output format (default: text)")
     sk=sub.add_parser("skaffold-build",help="Build and push for a Skaffold custom buildCommand (reads IMAGE, BUILD_CONTEXT, PUSH_IMAGE, PLATFORMS)")
     _add_build_options(sk,tagging=False,context=False,push=False,platform=False)
     ti=sub.add_parser("tilt-build",help="Build and push for a Tilt custom_build with skips_local_docker=True (reads EXPECTED_REF)")
@@ -676,6 +708,10 @@ def main():
 
     if args.cmd=="validate" and args.validate_cmd=="image":
         _validate_image_command(vi, args)
+        return
+
+    if args.cmd=="test":
+        _structure_test_command(tst, args)
         return
 
     if args.cmd=="build" and args.ignore and not args.validate:

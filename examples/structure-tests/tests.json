@@ -1,0 +1,34 @@
+{
+  "schemaVersion": "2.0.0",
+  "metadataTest": {
+    "workdir": "/app",
+    "exposedPorts": ["8000"],
+    "unexposedPorts": ["22"],
+    "labels": [
+      {"key": "org.opencontainers.image.version", "value": "^[0-9]+\\.[0-9]+\\.[0-9]+$", "isRegex": true}
+    ]
+  },
+  "fileExistenceTests": [
+    {
+      "name": "application module",
+      "path": "/app/app/main.py",
+      "shouldExist": true,
+      "permissions": "-rw-r--r--",
+      "uid": 0,
+      "gid": 0
+    },
+    {
+      "name": "no pip cache",
+      "path": "/root/.cache/pip",
+      "shouldExist": false
+    }
+  ],
+  "fileContentTests": [
+    {
+      "name": "FastAPI application",
+      "path": "/app/app/main.py",
+      "expectedContents": ["app = FastAPI\\("],
+      "excludedContents": ["debug\\s*=\\s*True"]
+    }
+  ]
+}

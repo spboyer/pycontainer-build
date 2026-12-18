@@ -275,6 +275,7 @@ offline preparation, error behavior and the opt-in acceptance test.
 - ✅ **Dry-run mode** — Preview builds with `--dry-run`
 - ✅ **Opt-in local history** — Inspect private build outcomes and phase timings
 - ✅ **Layer inspection** — `pycontainer inspect` reports local image layer sizes, contents, and diffs without a daemon
+- ✅ **Structure tests** — `pycontainer test` runs container-structure-test metadata, file existence and file content checks offline
 - ✅ **Build preview** — `pycontainer preview` compares a planned build with a local or registry image before building
 - ✅ **Deployment artifacts** — Generate Kubernetes, Helm, and Compose
   configuration for an existing image without applying it
@@ -1557,6 +1558,11 @@ authenticated and is not proof that anything binds the port. With the flag, a
 record path inside the build context is excluded from build inputs as that
 one literal file, so the next build does not package it; see
 [listener records](docs/validation.md#listener-records).
+
+`pycontainer test --config tests.json` runs container-structure-test style
+metadata, file existence and file content tests against the same OCI layout
+offline; command tests are not supported. See
+[structure tests](docs/structure-tests.md).
 
 ### Generating a configuration file
 

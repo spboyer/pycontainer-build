@@ -25,6 +25,9 @@ descriptors require a unique `--platform`. No platform is chosen implicitly.
 When selecting from an image index, nested indexes are not selectable, though
 their reachable contents are still verified.
 
+To assert specific files, contents or metadata rather than best-practice
+rules, run [structure tests](structure-tests.md) with `pycontainer test`.
+
 ## Rules
 
 | ID | Severity | Check, rationale and remediation |
