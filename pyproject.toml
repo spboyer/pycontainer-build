@@ -11,6 +11,9 @@ authors = [
 ]
 dependencies = []
 
+[project.optional-dependencies]
+yaml = ["PyYAML>=6.0"]
+
 [project.urls]
 Homepage = "https://github.com/spboyer/pycontainer-build"
 Repository = "https://github.com/spboyer/pycontainer-build"
