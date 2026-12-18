@@ -14,8 +14,8 @@ import tarfile
 import tempfile
 import zlib
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
-from typing import Dict, Iterator, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, cast
 
 from .blob_store import BlobIntegrityError, HASH_CHUNK_SIZE, digest_filename
 from .builder import (
@@ -55,6 +55,7 @@ MAX_IMAGE_NODES = 1_000_000
 MAX_IMAGE_PATH_BYTES = 64 * 1024 * 1024
 MAX_EXTENDED_HEADERS = 100
 MAX_LAYER_EXTENDED_HEADER_BYTES = 16 * 1024 * 1024
+MAX_SYMLINK_HOPS = 40
 TOP_ITEMS = 10
 
 WHITEOUT_PREFIX = ".wh."
@@ -109,6 +110,7 @@ class _Inode:
     size: int
     digest: str
     layer: int
+    member_offset: int
     links: int = 0
 
 
@@ -336,7 +338,9 @@ def _member_entry(tar: tarfile.TarFile, member: tarfile.TarInfo, layer: int) -> 
             remaining -= len(chunk)
         digest = f"sha256:{hasher.hexdigest()}"
         return Entry("file", size=member.size, digest=digest,
-                     inode=_Inode(member.size, digest, layer), **common)
+                     inode=_Inode(
+                         member.size, digest, layer, member.offset,
+                     ), **common)
     raise LayerInspectionError(
         f"Layer {layer} contains unsupported tar entry type {member.type!r} at {display(member.name)!r}."
     )
@@ -392,7 +396,9 @@ def read_layer(path: Path, report: LayerReport, budget: List[int]):
         raise LayerInspectionError(f"Layer {index} ({report.digest}) is truncated before the end of its tar archive.")
     report.uncompressed_size = reader.count
     actual = f"sha256:{reader.hasher.hexdigest()}"
-    if actual != report.diff_id:
+    if report.diff_id is None:
+        report.diff_id = actual
+    elif actual != report.diff_id:
         raise BlobIntegrityError(
             f"Layer {index} has DiffID {actual}, but the image config declares {report.diff_id}."
         )
@@ -671,6 +677,188 @@ class Filesystem:
         return result
 
 
+def merge_layers(
+    layers: Sequence[tuple[Path, str]],
+    *,
+    reports: Optional[Sequence[LayerReport]] = None,
+    filesystem: Optional[Filesystem] = None,
+    budget: Optional[List[int]] = None,
+    keep_changes: bool | Callable[[int], bool] = False,
+    before_layer: Optional[Callable[[int, Filesystem, LayerReport, Path], None]] = None,
+    after_layer: Optional[Callable[[int, Filesystem, LayerReport, Path], None]] = None,
+) -> Filesystem:
+    """Apply layer blobs in order and return their merged filesystem."""
+    fs = filesystem if filesystem is not None else Filesystem()
+    layer_budget = budget if budget is not None else [0]
+    count = 0
+    for index, (path, media_type) in enumerate(layers, 1):
+        count = index
+        if reports is None:
+            try:
+                size = path.stat().st_size
+            except OSError as error:
+                raise LayerInspectionError(f"Layer {index} ({path}) could not be read: {error}") from error
+            report = LayerReport(index, path.name, media_type, size)
+        elif index > len(reports):
+            raise LayerInspectionError(
+                f"Layer report list contains {len(reports)} reports for more than {len(reports)} layers."
+            )
+        else:
+            report = reports[index - 1]
+            if report.index != index:
+                raise LayerInspectionError(
+                    f"Layer report {index} has index {report.index}, expected {index}."
+                )
+            if report.media_type != media_type:
+                raise LayerInspectionError(
+                    f"Layer report {index} media type {report.media_type!r} does not match {media_type!r}."
+                )
+        if before_layer is not None:
+            before_layer(index, fs, report, path)
+        changes = keep_changes(index) if callable(keep_changes) else keep_changes
+        fs.apply(report, read_layer(path, report, layer_budget), changes)
+        if after_layer is not None:
+            after_layer(index, fs, report, path)
+    if reports is not None and count != len(reports):
+        raise LayerInspectionError(
+            f"Layer report list contains {len(reports)} reports for {count} layers."
+        )
+    return fs
+
+
+def _requested_path_parts(path: str) -> List[str]:
+    if not isinstance(path, str):
+        raise LayerInspectionError(f"Image path must be a string, got {type(path).__name__}.")
+    if "\x00" in path:
+        raise LayerInspectionError("Image path contains a NUL byte.")
+    return _resolve_path_parts(path, "image path")
+
+
+def _resolve_path_parts(value: str, description: str, base: Sequence[str] = ()) -> List[str]:
+    parts = list(base)
+    for part in value.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                raise LayerInspectionError(f"{description} escapes the image root.")
+            parts.pop()
+        else:
+            parts.append(part)
+    return parts
+
+
+def _resolve_merged_path(fs: Filesystem, path: str) -> _Node:
+    pending = _requested_path_parts(path)
+    resolved: List[str] = []
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        candidate_parts = [*resolved, part]
+        candidate = "/".join(candidate_parts)
+        node = fs.lookup(candidate)
+        if node is None:
+            raise LayerInspectionError(f"Image path {display(path)!r} is missing.")
+        if node.entry.kind == "symlink":
+            hops += 1
+            if hops > MAX_SYMLINK_HOPS:
+                raise LayerInspectionError(
+                    f"Image path {display(path)!r} exceeds {MAX_SYMLINK_HOPS} symlink hops."
+                )
+            target = node.entry.link or ""
+            base = () if target.startswith("/") else resolved
+            pending = [*_resolve_path_parts(target, f"Symlink {display(candidate)!r}", base), *pending]
+            resolved = []
+            continue
+        if pending and node.children is None:
+            raise LayerInspectionError(
+                f"Image path {display(path)!r} cannot traverse non-directory {display(candidate)!r}."
+            )
+        resolved.append(part)
+    node = fs.lookup("/".join(resolved))
+    if node is None:
+        raise LayerInspectionError(f"Image path {display(path)!r} is missing.")
+    return node
+
+
+def read_merged_file(
+    layers: Sequence[tuple[Path, str]],
+    fs: Filesystem,
+    path: str,
+    max_bytes: int,
+) -> bytes:
+    """Read one regular file from a merged filesystem without extracting layers."""
+    if max_bytes < 0:
+        raise LayerInspectionError(f"max_bytes must be non-negative, got {max_bytes}.")
+    node = _resolve_merged_path(fs, path)
+    entry = node.entry
+    if entry.kind == "dir":
+        raise LayerInspectionError(f"Image path {display(path)!r} is a directory.")
+    if entry.kind not in ("file", "hardlink") or entry.inode is None:
+        raise LayerInspectionError(f"Image path {display(path)!r} is not a regular file.")
+    inode = entry.inode
+    if inode.size > max_bytes:
+        raise LayerInspectionError(
+            f"Image path {display(path)!r} is {inode.size} bytes, exceeding max_bytes={max_bytes}."
+        )
+    if not 1 <= inode.layer <= len(layers):
+        raise LayerInspectionError(
+            f"Image path {display(path)!r} refers to unavailable layer {inode.layer}."
+        )
+    layer_path, media_type = layers[inode.layer - 1]
+    try:
+        with _open_decompressed(layer_path, media_type, inode.layer) as raw:
+            with tarfile.open(
+                fileobj=raw, mode="r|", tarinfo=_InspectionTarInfo,
+                encoding="utf-8", errors="surrogateescape",
+            ) as tar:
+                while (member := tar.next()) is not None:
+                    cast(Any, tar).members.clear()
+                    if member.offset != inode.member_offset:
+                        continue
+                    if not member.isreg():
+                        raise LayerInspectionError(
+                            f"Owning layer member for image path {display(path)!r} is not the expected regular file."
+                        )
+                    if member.size > max_bytes:
+                        raise LayerInspectionError(
+                            f"Image path {display(path)!r} is {member.size} bytes, exceeding max_bytes={max_bytes}."
+                        )
+                    stream = tar.extractfile(member)
+                    if stream is None:
+                        raise LayerInspectionError(
+                            f"Owning layer member for image path {display(path)!r} has no file content."
+                        )
+                    data = stream.read(max_bytes + 1)
+                    if len(data) != member.size:
+                        raise LayerInspectionError(
+                            f"Owning layer member for image path {display(path)!r} is truncated."
+                        )
+                    actual = f"sha256:{hashlib.sha256(data).hexdigest()}"
+                    if actual != inode.digest:
+                        raise LayerInspectionError(
+                            f"Owning layer member for image path {display(path)!r} changed after merging."
+                        )
+                    return data
+    except LayerInspectionError:
+        raise
+    except cast(Any, _corruption_errors()) as error:
+        raise LayerInspectionError(
+            f"Layer {inode.layer} ({layer_path}) is corrupt while reading {display(path)!r}: {error}"
+        ) from error
+    except RecursionError as error:
+        raise LayerInspectionError(
+            f"Layer {inode.layer} ({layer_path}) has too many chained extended headers."
+        ) from error
+    except OSError as error:
+        raise LayerInspectionError(
+            f"Layer {inode.layer} ({layer_path}) could not be read: {error}"
+        ) from error
+    raise LayerInspectionError(
+        f"Owning layer member for image path {display(path)!r} is missing from layer {inode.layer}."
+    )
+
+
 def _observations(fs: Filesystem) -> Tuple[Dict, List[Dict]]:
     totals = {"files": 0, "directories": 0, "symlinks": 0, "other": 0, "bytes": 0}
     largest: List[Tuple[int, str]] = []
@@ -917,21 +1105,44 @@ def inspect_image(
                 raise LayerInspectionError(
                     f"--diff {diff[0]} {diff[1]} is invalid; use 0 <= FROM < TO <= {count}."
                 )
-            fs, reports, budget, diff_result = Filesystem(), [], [0], None
+            fs, reports, budget = Filesystem(), [], [0]
+            diff_result = []
             listed = set(layers or (range(1, count + 1) if files else ()))
-            for index, (digest, size, media_type) in enumerate(descriptors, 1):
-                report = LayerReport(index, digest, media_type, size, diff_ids[index - 1], created_by[index - 1])
-                layer_path = blobs / digest_filename(digest)
-                source.pull_blob(digest, layer_path, size)
+            configured_reports = [
+                LayerReport(
+                    index, digest, media_type, size,
+                    diff_ids[index - 1], created_by[index - 1],
+                )
+                for index, (digest, size, media_type) in enumerate(descriptors, 1)
+            ]
+
+            def layer_sources():
+                for digest, size, media_type in descriptors:
+                    layer_path = blobs / digest_filename(digest)
+                    source.pull_blob(digest, layer_path, size)
+                    yield layer_path, media_type
+
+            def before_layer(index, filesystem, report, layer_path):
                 if diff and index == diff[0] + 1:
-                    fs.before = {}
-                fs.apply(report, read_layer(layer_path, report, budget), index in listed)
+                    filesystem.before = {}
+
+            def after_layer(index, filesystem, report, layer_path):
                 if reference.transport == OCI_TRANSPORT:
                     layer_path.unlink(missing_ok=True)
                 if diff and index == diff[1]:
-                    diff_result = fs.diff()
-                    fs.before = None
+                    diff_result[:] = filesystem.diff()
+                    filesystem.before = None
                 reports.append(report)
+
+            merge_layers(
+                cast(Sequence[tuple[Path, str]], layer_sources()),
+                reports=configured_reports,
+                filesystem=fs,
+                budget=budget,
+                keep_changes=lambda index: index in listed,
+                before_layer=before_layer,
+                after_layer=after_layer,
+            )
             source_name = getattr(source, "source_name", str(reference.path))
     totals, observations = _observations(fs)
     result = {
