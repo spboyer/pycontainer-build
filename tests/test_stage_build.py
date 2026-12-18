@@ -791,7 +791,9 @@ def _exit_scenario(name, tmp_path, monkeypatch):
     from pycontainer import builder as builder_module
 
     uv = archive(("bin/uv", tarfile.REGTYPE, b"uv", 0o755, (0, 0)))
-    resolver = lambda *args, **kwargs: stage_image(tmp_path, uv)  # noqa: E731
+    def resolver(*args, **kwargs):
+        return stage_image(tmp_path, uv)
+
     base_members = None
     overrides = {}
     if name == "stage-resolution":
@@ -806,7 +808,9 @@ def _exit_scenario(name, tmp_path, monkeypatch):
         }
     elif name == "no-match":
         other = archive(("bin/other", tarfile.REGTYPE, b"o", 0o755, (0, 0)))
-        resolver = lambda *args, **kwargs: stage_image(tmp_path, other)  # noqa: E731
+
+        def resolver(*args, **kwargs):
+            return stage_image(tmp_path, other)
     elif name == "conflict":
         base_members = (("usr/local/bin", tarfile.REGTYPE, b"x", 0o644, (0, 0)),)
     elif name == "layout-write":
