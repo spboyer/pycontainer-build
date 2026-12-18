@@ -341,6 +341,34 @@ def test_read_merged_file_rejects_symlink_loop_and_root_escape(tmp_path):
         read_merged_file(sources, filesystem, "dir/escape", 8)
 
 
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("/link/../target", b"nested"),
+        ("hop", b"nested"),
+        ("deep/q/x/v/../../../target", b"deep"),
+    ],
+)
+def test_read_merged_file_applies_dotdot_after_symlink_expansion(tmp_path, path, expected):
+    sources = layer_sources(
+        tmp_path,
+        tar(
+            ("target", b"root"),
+            ("a/target", b"nested"),
+            ("a/b", None),
+            ("link", {"type": tarfile.SYMTYPE, "linkname": "a/b"}),
+            ("hop", {"type": tarfile.SYMTYPE, "linkname": "link/../target"}),
+            ("r/s/target", b"deep"),
+            ("r/s/t/u/v", None),
+            ("p/q", {"type": tarfile.SYMTYPE, "linkname": "../r/s/t"}),
+            ("deep", {"type": tarfile.SYMTYPE, "linkname": "p"}),
+            ("r/s/t/x", {"type": tarfile.SYMTYPE, "linkname": "u"}),
+        ),
+    )
+
+    assert read_merged_file(sources, merge_layers(sources), path, 8) == expected
+
+
 def test_read_merged_file_accepts_chained_symlinks_within_hop_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(layer_inspect, "MAX_SYMLINK_HOPS", 2)
     sources = layer_sources(

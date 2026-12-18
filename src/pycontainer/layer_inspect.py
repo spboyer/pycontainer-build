@@ -726,36 +726,39 @@ def merge_layers(
     return fs
 
 
-def _requested_path_parts(path: str) -> List[str]:
+def _requested_path_parts(path: str) -> List[tuple[str, str]]:
     if not isinstance(path, str):
         raise LayerInspectionError(f"Image path must be a string, got {type(path).__name__}.")
     if "\x00" in path:
         raise LayerInspectionError("Image path contains a NUL byte.")
-    return _resolve_path_parts(path, "image path")
+    return _path_components(path, "Image path")
 
 
-def _resolve_path_parts(value: str, description: str, base: Sequence[str] = ()) -> List[str]:
-    parts = list(base)
-    for part in value.split("/"):
-        if part in ("", "."):
-            continue
-        if part == "..":
-            if not parts:
-                raise LayerInspectionError(f"{description} escapes the image root.")
-            parts.pop()
-        else:
-            parts.append(part)
-    return parts
+def _path_components(value: str, origin: str) -> List[tuple[str, str]]:
+    return [(part, origin) for part in value.split("/") if part not in ("", ".")]
 
 
 def _resolve_merged_path(fs: Filesystem, path: str) -> _Node:
+    """Resolve ``path`` in the merged filesystem the way POSIX path lookup does.
+
+    Components are consumed left to right. A symlink is expanded in place, so a
+    following ``..`` applies to the directory the link resolved to, not to the
+    link's parent. A ``..`` at the image root raises LayerInspectionError rather
+    than staying at ``/``: callers reject root-escaping requested paths, and a
+    symlink target that climbs above the root is treated as unsafe. At most
+    MAX_SYMLINK_HOPS symlink expansions are performed.
+    """
     pending = _requested_path_parts(path)
     resolved: List[str] = []
     hops = 0
     while pending:
-        part = pending.pop(0)
-        candidate_parts = [*resolved, part]
-        candidate = "/".join(candidate_parts)
+        part, origin = pending.pop(0)
+        if part == "..":
+            if not resolved:
+                raise LayerInspectionError(f"{origin} escapes the image root.")
+            resolved.pop()
+            continue
+        candidate = "/".join([*resolved, part])
         node = fs.lookup(candidate)
         if node is None:
             raise LayerInspectionError(f"Image path {display(path)!r} is missing.")
@@ -766,9 +769,9 @@ def _resolve_merged_path(fs: Filesystem, path: str) -> _Node:
                     f"Image path {display(path)!r} exceeds {MAX_SYMLINK_HOPS} symlink hops."
                 )
             target = node.entry.link or ""
-            base = () if target.startswith("/") else resolved
-            pending = [*_resolve_path_parts(target, f"Symlink {display(candidate)!r}", base), *pending]
-            resolved = []
+            if target.startswith("/"):
+                resolved = []
+            pending = [*_path_components(target, f"Symlink {display(candidate)!r}"), *pending]
             continue
         if pending and node.children is None:
             raise LayerInspectionError(
@@ -779,7 +782,6 @@ def _resolve_merged_path(fs: Filesystem, path: str) -> _Node:
     if node is None:
         raise LayerInspectionError(f"Image path {display(path)!r} is missing.")
     return node
-
 
 def read_merged_file(
     layers: Sequence[tuple[Path, str]],
