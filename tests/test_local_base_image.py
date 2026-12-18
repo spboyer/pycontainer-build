@@ -22,7 +22,7 @@ from pycontainer.local_image import (
     parse_local_image_reference,
 )
 from test_dependency_staging import _write_wheel
-from test_lockfiles import _write_uv_project, indexes
+from test_lockfiles import _write_uv_project
 
 
 def sha(data: bytes) -> str:

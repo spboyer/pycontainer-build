@@ -54,7 +54,6 @@ from pycontainer.remote_cache import (
     cache_tag,
     parse_cache_spec,
 )
-from test_lockfiles import indexes
 
 
 CACHE_HOST = "cache.example"

@@ -30,7 +30,6 @@ from pycontainer.dependency_groups import plan_groups
 from pycontainer.lockfiles import LockedPackage, LockfileError, LockSelection
 from pycontainer.provenance import IncompleteProvenanceError
 from test_dependency_staging import BASE_CONFIG
-from test_lockfiles import indexes  # noqa: F401 -- pytest fixture discovery; https://github.com/spboyer/pycontainer-build/issues/275
 from test_provenance import _observed_base
 
 LOCKED_EVIDENCE_REASON = "locked installation does not report installed wheel hashes"
