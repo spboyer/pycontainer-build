@@ -2,6 +2,8 @@
 
 ## Current executable checks
 
+Pytest fixtures shared across test modules live in `tests/conftest.py`.
+
 ### Dependency grouping evidence (#33, 2026-12-16)
 
 On Windows, CPython 3.14.4, uv 0.13.9 and pip 26.3, the grouped dependency

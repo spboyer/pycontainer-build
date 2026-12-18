@@ -1163,7 +1163,7 @@ def _write_matrix_lock_project(context, registry, *, include_stubs=False):
 
 
 def _locked_index(request):
-    from test_lockfiles import _SimpleIndex
+    from lockfile_helpers import _SimpleIndex
 
     index = _SimpleIndex()
     request.addfinalizer(index.close)

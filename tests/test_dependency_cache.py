@@ -39,12 +39,7 @@ from pycontainer.dependency_cache import (
 from pycontainer.lockfiles import LockfileError, pipfile_hash
 
 from test_dependency_staging import BASE_CONFIG, _write_wheel
-from test_lockfiles import (  # noqa: F401 -- pytest fixture discovery; https://github.com/spboyer/pycontainer-build/issues/275
-    _named_wheel,
-    _write_pipenv_project,
-    _write_uv_project,
-    indexes,
-)
+from test_lockfiles import _named_wheel, _write_pipenv_project, _write_uv_project
 
 SECRET = "hunter2-secret"
 

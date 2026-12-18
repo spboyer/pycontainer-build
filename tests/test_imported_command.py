@@ -179,7 +179,8 @@ def test_locked_build_preserves_cmd_inheritance_and_explicit_clears(
     tmp_path, monkeypatch, entrypoint, cmd, expected_entrypoint, expected_cmd
 ):
     from test_dependency_staging import _write_wheel
-    from test_lockfiles import _SimpleIndex, _write_uv_project
+    from lockfile_helpers import _SimpleIndex
+    from test_lockfiles import _write_uv_project
 
     context = tmp_path / "context"
     wheel = _write_wheel(context / "wheelhouse")

@@ -7,7 +7,6 @@ import subprocess
 import sys
 import threading
 import tomllib
-from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -29,7 +28,7 @@ from pycontainer.lockfiles import (
 )
 
 from test_dependency_staging import BASE_CONFIG, _builder, _write_named_wheel
-from test_lockfiles import _ambient_pip, _layer_names, _named_wheel, indexes
+from test_lockfiles import _ambient_pip, _layer_names, _named_wheel
 
 trustme = pytest.importorskip("trustme")
 

@@ -377,7 +377,8 @@ def test_platform_libc_uses_selected_layers_only_with_verified_provenance(
 @pytest.mark.parametrize("source", ["verified-tag", "unresolved-tag", "digest"])
 @pytest.mark.parametrize("squash", [False, True])
 def test_locked_index_uses_target_markers_and_verified_base_provenance(tmp_path, monkeypatch, request, source, squash):
-    from test_lockfiles import _SimpleIndex, _write_target_marker_uv_project
+    from lockfile_helpers import _SimpleIndex
+    from test_lockfiles import _write_target_marker_uv_project
 
     ctx = tmp_path / "ctx"
     index = _SimpleIndex()
@@ -463,7 +464,8 @@ def test_locked_index_uses_target_markers_and_verified_base_provenance(tmp_path,
 def test_locked_cache_reuses_only_matching_multi_platform_closures(
     tmp_path, monkeypatch, request, capsys
 ):
-    from test_lockfiles import _SimpleIndex, _write_target_marker_uv_project
+    from lockfile_helpers import _SimpleIndex
+    from test_lockfiles import _write_target_marker_uv_project
 
     for name in list(os.environ):
         if name.upper().startswith(("PIP_", "PYTHON")):
@@ -518,7 +520,8 @@ def test_locked_cache_reuses_only_matching_multi_platform_closures(
 
 def test_locked_arm_v7_rejects_incompatible_platform_wheel(tmp_path, monkeypatch, request):
     from test_dependency_staging import _write_named_wheel
-    from test_lockfiles import _SimpleIndex, _write_target_marker_uv_project
+    from lockfile_helpers import _SimpleIndex
+    from test_lockfiles import _write_target_marker_uv_project
 
     ctx = tmp_path / "ctx"
     index = _SimpleIndex()
@@ -1406,7 +1409,8 @@ def test_moving_tag_with_non_sha256_digest_binds_every_platform_to_first_snapsho
 def test_locked_build_keeps_recorded_index_and_target_markers_with_moving_sha512_tag(
     tmp_path, monkeypatch, request
 ):
-    from test_lockfiles import _SimpleIndex, _ambient_pip, _write_target_marker_uv_project
+    from lockfile_helpers import _SimpleIndex
+    from test_lockfiles import _ambient_pip, _write_target_marker_uv_project
 
     index = _SimpleIndex()
     rogue = _SimpleIndex()
