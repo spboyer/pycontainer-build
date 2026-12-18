@@ -24,6 +24,10 @@ def load_script(name):
 smoke = load_script("smoke_distributions")
 release = load_script("check_release_version")
 VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+PROVIDES_EXTRAS = "".join(
+    f"Provides-Extra: {extra}\n"
+    for extra in tomllib.loads((ROOT / "pyproject.toml").read_text())["project"].get("optional-dependencies", {})
+)
 
 
 @pytest.mark.parametrize("plugin", ["poetry-pycontainer", "hatch-pycontainer"])
@@ -102,7 +106,7 @@ def test_release_rejects_vscode_lock_version_mismatch(release_tree, nested):
 def make_artifact(tmp_path, kind, *, replace=None, license_text=None, include_license=True):
     metadata = (
         f"Metadata-Version: 2.4\nName: pycontainer-build\nVersion: {VERSION}\n"
-        "License-Expression: MIT\nLicense-File: LICENSE\n"
+        "License-Expression: MIT\nLicense-File: LICENSE\n" + PROVIDES_EXTRAS
     )
     if replace:
         metadata = metadata.replace(*replace)
@@ -146,6 +150,32 @@ def test_distribution_license_and_version(tmp_path, kind):
 def test_distribution_rejects_wrong_metadata(tmp_path, kind, replace):
     with pytest.raises(RuntimeError):
         smoke._check_metadata(make_artifact(tmp_path, kind, replace=replace))
+
+
+YAML_EXTRA = "Provides-Extra: yaml\n"
+
+
+@pytest.mark.parametrize("kind", ["wheel", "sdist"])
+@pytest.mark.parametrize("marker", ['extra == "yaml"', "extra=='YAML'"])
+def test_distribution_allows_declared_extra_requirements(tmp_path, kind, marker):
+    replace = (YAML_EXTRA, f"{YAML_EXTRA}Requires-Dist: PyYAML>=6.0; {marker}\n")
+    smoke._check_metadata(make_artifact(tmp_path, kind, replace=replace))
+
+
+@pytest.mark.parametrize(
+    ("requirements", "message"),
+    [
+        ('Requires-Dist: tomli; extra == "toml"\n', "outside a declared extra"),
+        ('Requires-Dist: PyYAML>=6.0; extra == "yaml"\nRequires-Dist: requests\n', "outside a declared extra"),
+        ('Requires-Dist: PyYAML; extra == "yaml" or python_version < "4"\n', "outside a declared extra"),
+        ('Provides-Extra: toml\nRequires-Dist: PyYAML>=6.0; extra == "yaml"\n', "Provides-Extra"),
+    ],
+    ids=["undeclared-extra", "unconditional-with-extra", "or-marker", "provides-extra-mismatch"],
+)
+def test_distribution_rejects_ungated_or_undeclared_requirements(tmp_path, requirements, message):
+    replace = (YAML_EXTRA, YAML_EXTRA + requirements)
+    with pytest.raises(RuntimeError, match=message):
+        smoke._check_metadata(make_artifact(tmp_path, "wheel", replace=replace))
 
 
 @pytest.mark.parametrize("kind", ["wheel", "sdist"])

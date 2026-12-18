@@ -3,6 +3,7 @@ import argparse
 from email.parser import Parser
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -57,6 +58,30 @@ def _check_lockfile_fixtures(sdist: Path) -> None:
         raise RuntimeError(f"Source distribution is missing lockfile test fixtures: {', '.join(missing)}")
 
 
+EXTRA_MARKER = re.compile(r"""extra\s*==\s*(['"])([^'"]+)\1""")
+
+
+def _normalize_extra(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _check_requirements(artifact: Path, metadata, optional_dependencies: dict) -> None:
+    """Allow only requirements gated solely on an extra declared in pyproject."""
+    declared = {_normalize_extra(name) for name in optional_dependencies}
+    provided = {_normalize_extra(name) for name in metadata.get_all("Provides-Extra", [])}
+    if provided != declared:
+        raise RuntimeError(
+            f"{artifact.name}: expected Provides-Extra {sorted(declared)}, found {sorted(provided)}"
+        )
+    for requirement in metadata.get_all("Requires-Dist", []):
+        _, separator, marker = requirement.partition(";")
+        match = EXTRA_MARKER.fullmatch(marker.strip())
+        if not separator or match is None or _normalize_extra(match[2]) not in declared:
+            raise RuntimeError(
+                f"{artifact.name} declares a runtime dependency outside a declared extra: {requirement}"
+            )
+
+
 def _check_metadata(artifact: Path) -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     metadata = Parser().parsestr(_metadata(artifact))
@@ -68,8 +93,7 @@ def _check_metadata(artifact: Path) -> None:
     ):
         if metadata.get_all(field) != [expected]:
             raise RuntimeError(f"{artifact.name}: expected {field}: {expected}")
-    if metadata.get_all("Requires-Dist"):
-        raise RuntimeError(f"{artifact.name} declares runtime dependencies")
+    _check_requirements(artifact, metadata, project.get("optional-dependencies", {}))
 
     if artifact.suffix == ".whl":
         with zipfile.ZipFile(artifact) as wheel:
