@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 316" role="img" aria-labelledby="title desc">
+  <title id="title">pycontainer test run</title>
+  <desc id="desc">Terminal output of pycontainer test against a local OCI layout: four structure tests pass, one file existence test fails because /app/entrypoint.sh does not exist, and the command exits with status 1.</desc>
+  <rect width="760" height="316" rx="10" fill="#111722"/>
+  <rect width="760" height="34" rx="10" fill="#1d2533"/>
+  <rect y="24" width="760" height="10" fill="#1d2533"/>
+  <circle cx="22" cy="17" r="6" fill="#ff5f57"/>
+  <circle cx="42" cy="17" r="6" fill="#febc2e"/>
+  <circle cx="62" cy="17" r="6" fill="#28c840"/>
+  <text x="380" y="22" fill="#8b93a1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" text-anchor="middle">pycontainer test (offline, no container runtime)</text>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" fill="#f4efe6">
+    <text x="20" y="66"><tspan fill="#8b93a1">$</tspan> pycontainer test --config tests.json --config missing.json --output image</text>
+    <text x="20" y="96" fill="#8b93a1">Image sha256:ef121ebd1610… (linux/amd64)</text>
+    <text x="20" y="122"><tspan fill="#4ade80">PASS</tspan> Metadata Test: image metadata matches</text>
+    <text x="20" y="146"><tspan fill="#4ade80">PASS</tspan> app module: file existence and attributes match</text>
+    <text x="20" y="170"><tspan fill="#4ade80">PASS</tspan> no pip cache: file existence and attributes match</text>
+    <text x="20" y="194"><tspan fill="#4ade80">PASS</tspan> FastAPI app, no debug: file contents match</text>
+    <text x="20" y="218"><tspan fill="#ff6b5f">FAIL</tspan> entrypoint script: /app/entrypoint.sh does not exist</text>
+    <text x="20" y="242">5 tests: 4 passed, 1 failed.</text>
+    <text x="20" y="272"><tspan fill="#8b93a1">$</tspan> echo $?</text>
+    <text x="20" y="296" fill="#ff6b5f">1</text>
+  </g>
+</svg>

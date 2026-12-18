@@ -1,0 +1,95 @@
+---
+import ReleaseShell from '../../components/ReleaseShell.astro';
+import { base, repository } from '../../../site.config.mjs';
+
+const testsJson = `{
+  "schemaVersion": "2.0.0",
+  "metadataTest": {
+    "workdir": "/app",
+    "exposedPorts": ["8000"],
+    "unexposedPorts": ["22"]
+  },
+  "fileExistenceTests": [
+    {"name": "app module", "path": "/app/app/main.py", "shouldExist": true, "uid": 0, "gid": 0},
+    {"name": "no pip cache", "path": "/root/.cache/pip", "shouldExist": false}
+  ],
+  "fileContentTests": [
+    {"name": "FastAPI app, no debug", "path": "/app/app/main.py",
+     "expectedContents": ["app = FastAPI\\\\("], "excludedContents": ["debug\\\\s*=\\\\s*True"]}
+  ]
+}`;
+
+const testRun = `$ pycontainer test --config tests.json --output image
+Image sha256:ef121ebd1610f5cfcd63f766ba6eb4696d9efcec5a0bb186ae72bb45b8900693 (linux/amd64)
+PASS Metadata Test: image metadata matches
+PASS app module: file existence and attributes match
+PASS no pip cache: file existence and attributes match
+PASS FastAPI app, no debug: file contents match
+4 tests: 4 passed, 0 failed.`;
+
+const commandTest = `$ pycontainer test --config cmd.json --output image
+error: Config 'cmd.json': commandTests ('python version') requires a container runtime; not supported offline.
+$ echo $?
+2`;
+
+const debugReport = `$ pycontainer build --tag demo:local --debug-stages --debug-dir debug
+Stage diagnostics: build failed
+  failure: StageError: Stage 'tools' (ghcr.io/acme/tools@sha256:aaaa…) copy_from[0] src '/bin/uv' matched nothing: /bin is not a directory.
+  stage tools (resolved, linux/amd64)
+    base: ghcr.io/acme/tools@sha256:aaaa…
+    resolved digest: sha256:aaaa…
+    copy_from[0]: no-match /bin/uv -> /usr/local/bin/
+      nearest existing paths:
+        /uv
+        /uvx
+  final image: not reached
+  JSON report: debug/stage-report.json`;
+---
+
+<ReleaseShell title="Test the image you built, without running it" description="A practical walkthrough of offline structure tests with pycontainer test and inspect-only stage diagnostics with --debug-stages in pycontainer-build 0.7.0." pathname="blog/0.7.0/">
+  <article class="release-prose">
+    <header class="release-hero">
+      <p class="eyebrow">RELEASE WALKTHROUGH / 2026-12-18</p>
+      <h1>Check the image you built.<br /><em>Without starting it.</em></h1>
+      <p class="release-deck">Version 0.7.0 adds <code>pycontainer test</code> for offline structure tests and <code>--debug-stages</code> for explaining copy-only stage failures. Neither one runs your image.</p>
+    </header>
+
+    <section>
+      <h2>Structure tests against the OCI layout</h2>
+      <p>If you already write <a href="https://github.com/GoogleContainerTools/container-structure-test">container-structure-test</a> configs, most of the file and metadata checks now run straight against <code>dist/image</code>. No Docker, no daemon, no registry. Here is a small config for the FastAPI example:</p>
+      <pre><code>{testsJson}</code></pre>
+      <p>Run it against the layout the build wrote:</p>
+      <pre><code>{testRun}</code></pre>
+      <p>Before any test runs, every blob the selected image can reach is verified. The layers are then merged once, with whiteouts, opaque directories and hardlinks applied, and every test reads that merged view. Nothing is extracted to your disk. Add <code>--format json</code> for a machine-readable report, and repeat <code>--config</code> to run several files in order.</p>
+      <figure>
+        <img src={`${base}media/blog-0.7.0-pycontainer-test.svg`} alt="Terminal output of pycontainer test: four tests pass, a missing /app/entrypoint.sh fails, and the exit status is 1." width="760" height="316" style="max-width: 100%; height: auto;" />
+      </figure>
+      <p>Exit codes are meant for CI: 0 when everything passes, 1 when a test fails, and 2 when the config, the layout or a blob is wrong. YAML configs work too once you install the optional extra: <code>pip install "pycontainer-build[yaml]"</code>. The core package still has no runtime dependencies.</p>
+    </section>
+
+    <section>
+      <h2>What it will not do</h2>
+      <p>Anything that needs a running container is out of scope, and it fails loudly rather than being skipped:</p>
+      <pre><code>{commandTest}</code></pre>
+      <p><code>licenseTests</code>, <code>globalEnvVars</code> and <code>setup</code>/<code>teardown</code> are rejected the same way. Regular expressions use Python's <code>re</code> rather than Go's RE2, so <code>^</code> and <code>$</code> anchor to the whole file unless you add <code>(?m)</code>. Results reflect the stored layers only; runtime mounts and entrypoint side effects are invisible. Configs are capped at 1 MiB and 1,000 tests, patterns at 1,024 characters, and content reads at 16 MiB per test. See the <a href={`${base}docs/reference/structure-tests/`}>structure tests guide</a>.</p>
+    </section>
+
+    <section>
+      <h2>Why did my stage copy match nothing?</h2>
+      <p>Copy-only stages fail closed when a <code>copy_from</code> source is missing. Until now the error told you what failed but not what the stage actually contained. Add <code>--debug-stages</code> and the failure comes with a report on stderr:</p>
+      <pre><code>{debugReport}</code></pre>
+      <p>(Digests and the report path are shortened; this run used a test fixture stage.) The binaries are at <code>/uv</code> and <code>/uvx</code>, not under <code>/bin</code>, so the fix is <code>src = "/uv"</code>. The same data lands in <code>stage-report.json</code>. Use <code>--debug-stages=always</code> to get the report after a successful build, and Python version matrix builds report each child separately.</p>
+      <p>On an interactive terminal, the report also offers a small read-only browser with <code>stages</code>, <code>use</code>, <code>ls</code>, <code>stat</code> and <code>find</code>. It is deliberately limited: metadata only, no file contents, extended-attribute names without their values, no shell, no command execution and no resume. Leaving it keeps the build's exit status. The details are in <a href={`${base}docs/build/multi-stage/#debugging-stages`}>Debugging stages</a>.</p>
+    </section>
+
+    <section>
+      <h2>Under the hood</h2>
+      <p><code>pycontainer inspect</code>, the builder's lower-image view, structure tests and the final-image diagnostics now share one layer-merge path, so they agree on what a merged image contains. Stage source views still have their own reader; unifying them is tracked in #339.</p>
+    </section>
+
+    <div class="release-links">
+      <a class="button primary" href={`${base}releases/0.7.0/`}>Open release notes <span aria-hidden="true">↗</span></a>
+      <a class="button dark" href={`${repository}/releases/tag/v0.7.0`}>GitHub release <span aria-hidden="true">↗</span></a>
+    </div>
+  </article>
+</ReleaseShell>
