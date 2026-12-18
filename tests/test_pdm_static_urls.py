@@ -7,7 +7,6 @@ import subprocess
 import sys
 import threading
 import tomllib
-from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 

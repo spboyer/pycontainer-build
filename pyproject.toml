@@ -107,8 +107,6 @@ ignore = ["E501", "PT006", "PT009", "PT012", "PT018", "FIX001", "FIX002"]
 "tests/test_build_args.py" = ["PT011"]
 "tests/test_build_push.py" = ["E401", "F401", "F541"]
 "tests/test_cache.py" = ["E702", "F401"]
-# Shared fixture debt: https://github.com/spboyer/pycontainer-build/issues/275.
-"tests/test_pdm_static_urls.py" = ["F401"]
 "tests/test_dependency_staging.py" = ["PT011"]
 "tests/test_dockerfile_import.py" = ["PT011"]
 "tests/test_framework_detection.py" = ["PT011"]
