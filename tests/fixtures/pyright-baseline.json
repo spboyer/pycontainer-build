@@ -164,7 +164,6 @@
     "src/pycontainer/layer_inspect.py|reportCallIssue|ae95bf7e58568d5290751869c41664f93af30f623e97165dff41e1b3b2764aad": 1,
     "src/pycontainer/layer_inspect.py|reportGeneralTypeIssues|8a81f5758c7e2ca8042778083bec9188077f302c8306dc0ca7c094aebec20f62": 1,
     "src/pycontainer/layer_inspect.py|reportMissingImports|a3011b55a377bae56e2ae2314ec8ae31cb6167c76d10c9dcbdf6dffe3a8e3f39": 2,
-    "src/pycontainer/layer_inspect.py|reportOptionalIterable|b98298a88b9808a00ffbcc62279df082765e0907875bae2ed5d6984ed21bba59": 1,
     "src/pycontainer/layer_inspect.py|reportOptionalMemberAccess|11c6822f5221b59e7259c0aeeae8e7315fd2dedcb15eb97745e59672723e663c": 1,
     "src/pycontainer/layer_inspect.py|reportOptionalMemberAccess|4e740accae02b5a7b52dda0086c2f505d038150ebe5232c8a0af525083d3e4d5": 2,
     "src/pycontainer/layer_inspect.py|reportOptionalMemberAccess|d2191d5996feea838bf35da13811827d602a9cdb501bac1f1e5de19a353779d8": 1,
