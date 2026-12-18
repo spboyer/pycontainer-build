@@ -120,3 +120,7 @@ opt-in runtime check on Linux/WSL with Skopeo and Docker:
 ```bash
 PYTHONPATH=src timeout 600 python scripts/check_runtime_image.py --base-image python:3.11-slim
 ```
+
+For copy-only multi-stage build failures and in-build stage state, use
+[`pycontainer build --debug-stages`](multi-stage.md#debugging-stages). It
+provides a deliberately smaller metadata-only browser without file contents.

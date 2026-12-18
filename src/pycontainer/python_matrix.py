@@ -140,7 +140,10 @@ class MatrixPublicationError(RuntimeError):
 
 
 class PythonMatrixBuilder:
-    def __init__(self, config: BuildConfig, history_timer=None, release_notes_snapshot=None):
+    def __init__(
+        self, config: BuildConfig, history_timer=None, release_notes_snapshot=None,
+        stage_diagnostics=None,
+    ):
         self.config = config
         self.targets = matrix_targets(config)
         try:
@@ -181,7 +184,7 @@ class PythonMatrixBuilder:
             child_config._resolved_build_args = config._resolved_build_args.copy()
             child_config.file_rules = config.file_rules
             child_config._conditional_includes, child_config._conditional_excludes = file_selection
-            child = ImageBuilder(child_config)
+            child = ImageBuilder(child_config, stage_diagnostics=stage_diagnostics)
             child.release_notes_labels = notes.copy()
             if "framework" in notes and "framework" not in (config.labels or {}) and child.config.labels:
                 child.config.labels.pop("framework", None)

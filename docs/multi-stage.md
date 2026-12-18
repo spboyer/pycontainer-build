@@ -155,3 +155,52 @@ copy specifications, owner, mode, reproducibility and compression type.
 registry. Their plans list stages and copy declarations in order. Preview marks
 stage-copy provenance as not previewed while still comparing the final planned
 application layer.
+
+## Debugging stages
+
+Copy-only builds can opt in to metadata diagnostics with:
+
+```text
+pycontainer build --debug-stages[=on-failure|always] [--debug-dir PATH]
+```
+
+The bare `--debug-stages` flag means `on-failure`: a report is emitted when
+stage resolution, stage trust, copy selection, destination conflict handling,
+or final layout writing fails. `always` emits the same report after a
+successful build. Without the option, builds perform no additional inspection,
+produce no report, and preserve their existing output. `--debug-dir` writes
+`stage-report.json` to that directory.
+
+The text and JSON reports contain each reachable stage's name, base reference,
+resolved digest and platform, every copy declaration's status, and the final
+layout milestone. A no-match copy includes at most ten nearby existing paths.
+Milestones that were not reached are labeled `not reached`. Failure messages
+pass through the build's redaction; reports contain metadata only, never file
+contents.
+
+When both standard input and standard output are TTYs, a report also offers a
+read-only browser:
+
+```text
+stages
+use NAME|final
+ls [PATH]
+stat PATH
+find GLOB
+help
+exit
+```
+
+The browser reads the stage views already used by `copy_from` and the merged
+final-layer view. It does not provide file contents, a shell, command
+execution, resume, or writes. CI and redirected use never prompt; leaving by
+`exit` or EOF preserves the build's exit status, while Ctrl-C exits 130.
+
+Diagnostics do not make extra layer copies. Stage metadata remains in memory
+and selected regular-file content uses the existing private spool, which is
+removed on every exit path. `--debug-dir` is used only for the JSON report.
+
+Stage diagnostics cover the copy-only build phase. Push, post-build image
+validation, and listener-record failures retain their existing output and are
+not included. There are no `RUN` stages, shell execution, resume points, or
+file-content commands to diagnose.

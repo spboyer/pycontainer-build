@@ -176,6 +176,218 @@ def _listener_record_destination(parser, cfg, value):
         parser.error(f"{option}: {cfg.redact(str(exc))}")
     return path
 
+
+def _render_stage_diagnostics(builder, debug_dir):
+    diagnostics = getattr(builder, "stage_diagnostics", None)
+    if diagnostics is None or not diagnostics.should_report():
+        return
+    report = diagnostics.to_dict()
+    print(
+        "Stage diagnostics: "
+        + ("build failed" if report["status"] == "failed" else "build succeeded"),
+        file=sys.stderr,
+    )
+    failure = report["failure"]
+    if failure:
+        print(
+            f"  failure: {_terminal_text(failure['type'])}: "
+            f"{_terminal_text(failure['message'])}",
+            file=sys.stderr,
+        )
+    for stage in report["stages"]:
+        print(
+            f"  stage {_terminal_text(stage['name'])} "
+            f"({stage['status']}, {_terminal_text(stage['platform'])})",
+            file=sys.stderr,
+        )
+        print(
+            f"    base: {_terminal_text(stage['base'])}",
+            file=sys.stderr,
+        )
+        print(
+            "    resolved digest: "
+            + (stage["resolvedDigest"] or "not reached"),
+            file=sys.stderr,
+        )
+        for item in stage["copyFrom"]:
+            print(
+                f"    copy_from[{item['index']}]: {item['status']} "
+                f"{_terminal_text(item['src'])} -> {_terminal_text(item['dest'])}",
+                file=sys.stderr,
+            )
+            if item["nearestPaths"]:
+                print("      nearest existing paths:", file=sys.stderr)
+                for path in item["nearestPaths"]:
+                    print(f"        {_terminal_text(path)}", file=sys.stderr)
+    final = report["finalImage"]
+    print(f"  final image: {final['status']}", file=sys.stderr)
+    for platform in final["platforms"]:
+        digest = platform["digest"] or "not reached"
+        print(
+            f"    {platform['platform']}: {platform['status']} ({digest})",
+            file=sys.stderr,
+        )
+
+    if debug_dir is not None:
+        directory = Path(debug_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        destination = directory / "stage-report.json"
+        destination.write_text(
+            json.dumps(report, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        print(
+            f"  JSON report: {_terminal_text(str(destination))}",
+            file=sys.stderr,
+        )
+
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        _browse_stage_diagnostics(diagnostics)
+
+
+def _diagnostic_metadata(entry, path=None):
+    if hasattr(entry, "to_dict"):
+        return entry.to_dict()
+    return {
+        "path": path or "",
+        "type": entry.kind,
+        "mode": f"{entry.mode:04o}" if entry.mode is not None else None,
+        "uid": entry.uid,
+        "gid": entry.gid,
+        "mtime": entry.mtime,
+        "size": entry.size,
+        **({"linkTarget": entry.link} if entry.link is not None else {}),
+    }
+
+
+def _list_diagnostic_view(view, path):
+    if hasattr(view, "list"):
+        return [(_diagnostic_metadata(entry)["path"], entry) for entry in view.list(path)]
+    normalized = path.strip("/")
+    node = view.lookup(normalized)
+    if node is None:
+        raise ValueError(f"path /{normalized} is missing")
+    if node.entry.kind != "dir":
+        raise ValueError(f"path /{normalized} is not a directory")
+    return [
+        ("/" + child_path, entry)
+        for child_path, entry in view.walk(node, normalized)
+        if child_path.count("/") == normalized.count("/") + bool(normalized)
+    ]
+
+
+def _stat_diagnostic_view(view, path):
+    if hasattr(view, "stat"):
+        entry = view.stat(path)
+        if entry is None:
+            raise ValueError(f"path {path} is missing")
+        return entry
+    normalized = path.strip("/")
+    node = view.root if not normalized else view.lookup(normalized)
+    if node is None:
+        raise ValueError(f"path {path} is missing")
+    return node.entry
+
+
+def _find_diagnostic_view(view, pattern):
+    if hasattr(view, "glob"):
+        return [(entry.path, entry) for entry in view.glob(pattern)]
+    import fnmatch
+
+    normalized = pattern.strip("/")
+    return [
+        ("/" + path, entry)
+        for path, entry in view.walk()
+        if fnmatch.fnmatchcase(path, normalized)
+    ]
+
+
+def _browse_stage_diagnostics(diagnostics):
+    stages = diagnostics.stage_views()
+    final_views = diagnostics.final_views()
+    current = None
+    print(
+        "Stage browser (metadata only). Commands: stages, use NAME|final, "
+        "ls [PATH], stat PATH, find GLOB, help, exit."
+    )
+    while True:
+        try:
+            print("stage> ", end="", flush=True)
+            line = sys.stdin.readline()
+            if line == "":
+                return
+            words = line.strip().split(maxsplit=1)
+            if not words:
+                continue
+            command, argument = words[0], words[1].strip() if len(words) == 2 else ""
+            if command == "exit":
+                return
+            if command == "help":
+                print(
+                    "stages; use NAME|final; ls [PATH]; stat PATH; "
+                    "find GLOB; help; exit. File contents are unavailable."
+                )
+            elif command == "stages":
+                for stage in diagnostics.state["stages"]:
+                    digest = stage["resolvedDigest"] or "not reached"
+                    print(
+                        f"{_terminal_text(stage['name'])} "
+                        f"{_terminal_text(stage['platform'])} {digest}"
+                    )
+                print("final" if final_views else "final (not reached)")
+            elif command == "use":
+                if argument == "final":
+                    if not final_views:
+                        print("final image is not reached")
+                    else:
+                        current = next(reversed(final_views.values()))
+                        print("selected final")
+                    continue
+                matches = [
+                    (key, view)
+                    for key, view in stages.items()
+                    if key[1] == argument
+                ]
+                if not matches:
+                    print(f"unknown stage {argument!r}")
+                else:
+                    current = matches[-1][1]
+                    print(f"selected stage {argument}")
+            elif command in ("ls", "stat", "find"):
+                if current is None:
+                    print("select a stage with 'use NAME' or 'use final' first")
+                    continue
+                try:
+                    if command == "ls":
+                        for path, entry in _list_diagnostic_view(
+                            current, argument or "/"
+                        ):
+                            metadata = _diagnostic_metadata(entry, path)
+                            marker = "/" if metadata["type"] == "dir" else ""
+                            print(f"{_terminal_text(path)}{marker}")
+                    elif command == "stat":
+                        if not argument:
+                            print("usage: stat PATH")
+                            continue
+                        print(json.dumps(
+                            _diagnostic_metadata(
+                                _stat_diagnostic_view(current, argument), argument
+                            ),
+                            sort_keys=True,
+                        ))
+                    else:
+                        if not argument:
+                            print("usage: find GLOB")
+                            continue
+                        for path, _entry in _find_diagnostic_view(current, argument):
+                            print(_terminal_text(path))
+                except (TypeError, ValueError) as exc:
+                    print(f"error: {_terminal_text(str(exc))}")
+            else:
+                print("unknown command; use 'help'")
+        except KeyboardInterrupt:
+            raise SystemExit(130) from None
+
 def _declared_argument_redactor(declarations):
     """Redact declared build-argument values, even when the declarations are invalid."""
     values=_declared_default_values({"build_args": declarations})
@@ -449,6 +661,18 @@ def main():
         "--write-listener-record",metavar="PATH",
         help="Write a digest-bound advisory listener claim record to PATH (outside the output directory)",
     )
+    b.add_argument(
+        "--debug-stages",
+        nargs="?",
+        const="on-failure",
+        choices=("on-failure", "always"),
+        help="Inspect copy-only stages after a failure (default when bare) or every build",
+    )
+    b.add_argument(
+        "--debug-dir",
+        metavar="PATH",
+        help="Write stage diagnostics JSON to PATH/stage-report.json (requires --debug-stages)",
+    )
     # --- validate subcommand ---
     val=sub.add_parser("validate",help="Validate configuration or an OCI image offline")
     val_sub=val.add_subparsers(dest="validate_cmd",metavar="{config,image}",required=True)
@@ -716,6 +940,8 @@ def main():
 
     if args.cmd=="build" and args.ignore and not args.validate:
         b.error("--ignore requires --validate.")
+    if args.cmd == "build" and args.debug_dir and not args.debug_stages:
+        b.error("--debug-dir requires --debug-stages.")
     if args.cmd=="build":
         for name in SIZE_THRESHOLDS:
             if getattr(args, name) is not None and not args.validate:
@@ -950,12 +1176,39 @@ def main():
         handler.addFilter(log_filter)
     try:
         try:
-            builder=(
-                ImageBuilder(cfg)
-                if record_path is None
-                else ImageBuilder(cfg, output_files=(record_path,))
-            )
-            out=builder.build()
+            builder_options = {}
+            if record_path is not None:
+                builder_options["output_files"] = (record_path,)
+            if getattr(args, "debug_stages", None):
+                builder_options["stage_diagnostics_mode"] = args.debug_stages
+            builder = ImageBuilder(cfg, **builder_options)
+            try:
+                out=builder.build()
+            except BaseException as exc:
+                diagnostics = getattr(builder, "stage_diagnostics", None)
+                if diagnostics:
+                    diagnostics.fail(exc)
+                raise
+            else:
+                diagnostics = getattr(builder, "stage_diagnostics", None)
+                if diagnostics:
+                    diagnostics.succeed()
+            finally:
+                if getattr(builder, "stage_diagnostics", None):
+                    try:
+                        _render_stage_diagnostics(
+                            builder, getattr(args, "debug_dir", None)
+                        )
+                    except KeyboardInterrupt:
+                        raise SystemExit(130) from None
+                    except SystemExit:
+                        raise
+                    except (OSError, TypeError, ValueError, RuntimeError) as exc:
+                        print(
+                            f"warning: could not render stage diagnostics: "
+                            f"{cfg.redact(str(exc))}",
+                            file=sys.stderr,
+                        )
         except (GitTagError, ReleaseNotesError) as exc:
             _exit_with_message(
                 parser, cfg.redact(str(exc)),
