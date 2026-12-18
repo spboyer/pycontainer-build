@@ -3316,21 +3316,18 @@ class ImageBuilder:
     def _merged_lower_filesystem(
         self, layers: List[OCILayer], diff_ids: List[str]
     ):
-        from .layer_inspect import Filesystem, LayerReport, read_layer
+        from .layer_inspect import LayerReport, merge_layers
 
-        filesystem = Filesystem()
-        budget = [0]
         if len(layers) != len(diff_ids):
             raise LayerIntegrityError(
                 "Lower image layer count does not match its DiffID count."
             )
-        for index, (layer, diff_id) in enumerate(zip(layers, diff_ids), 1):
-            report = LayerReport(
-                index, layer.digest, layer.media_type, layer.size, diff_id
-            )
-            records = read_layer(Path(layer.tar_path), report, budget)
-            filesystem.apply(report, records, keep_changes=False)
-        return filesystem
+        reports = [
+            LayerReport(index, layer.digest, layer.media_type, layer.size, diff_id)
+            for index, (layer, diff_id) in enumerate(zip(layers, diff_ids), 1)
+        ]
+        sources = [(Path(layer.tar_path), layer.media_type) for layer in layers]
+        return merge_layers(sources, reports=reports)
 
     @staticmethod
     def _existing_copy_parents(filesystem, entries) -> List[str]:

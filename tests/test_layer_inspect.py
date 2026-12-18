@@ -11,7 +11,14 @@ from pathlib import Path
 import pytest
 
 from pycontainer import layer_inspect, local_image
-from pycontainer.layer_inspect import inspect_image, render_text, run_inspect
+from pycontainer.layer_inspect import (
+    LayerInspectionError,
+    inspect_image,
+    merge_layers,
+    read_merged_file,
+    render_text,
+    run_inspect,
+)
 from pycontainer.local_image import OCI_GZIP_LAYER, OCI_TAR_LAYER
 
 CONFIG_TYPE = "application/vnd.oci.image.config.v1+json"
@@ -150,6 +157,17 @@ def changes(layer):
     return {item["path"]: item["change"] for item in layer["files"]}
 
 
+def layer_sources(tmp_path: Path, *layers: bytes, compressed: bool = False):
+    sources = []
+    for index, layer in enumerate(layers, 1):
+        path = tmp_path / f"layer-{index}.tar"
+        data = gzip.compress(layer, mtime=0) if compressed else layer
+        path.write_bytes(data)
+        media_type = OCI_GZIP_LAYER if compressed else OCI_TAR_LAYER
+        sources.append((path, media_type))
+    return sources
+
+
 # --- layer sizes, contents and union semantics ----------------------------
 
 
@@ -237,6 +255,158 @@ def test_hardlink_retains_content_after_original_path_is_removed(tmp_path):
     assert result["filesystem"]["files"] == 1
     assert result["filesystem"]["bytes"] == 64
     assert result["layers"][1]["shadowedBytes"] == 0
+
+
+def test_merge_layers_applies_whiteouts_and_opaque_directories(tmp_path):
+    sources = layer_sources(
+        tmp_path,
+        tar(("gone", b"old"), ("data/old", b"old"), ("data/keep", b"keep")),
+        tar((".wh.gone", b""), ("data/.wh..wh..opq", b""), ("data/new", b"new")),
+    )
+    filesystem = merge_layers(sources)
+
+    assert filesystem.lookup("gone") is None
+    assert filesystem.lookup("data/old") is None
+    assert filesystem.lookup("data/keep") is None
+    assert read_merged_file(sources, filesystem, "data/new", 32) == b"new"
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_merge_layers_and_read_file_support_tar_media_types(tmp_path, compressed):
+    sources = layer_sources(
+        tmp_path,
+        tar(("app/main.py", b"print('hi')\n")),
+        compressed=compressed,
+    )
+
+    filesystem = merge_layers(sources)
+
+    assert read_merged_file(sources, filesystem, "app/main.py", 64) == b"print('hi')\n"
+    assert filesystem.lookup("app/main.py").entry.layer == 1
+
+
+@pytest.mark.parametrize("later", ["overwrite", "whiteout"])
+def test_read_hardlink_uses_original_member_bytes_after_target_changes(tmp_path, later):
+    update = (("target", b"new"),) if later == "overwrite" else ((".wh.target", b""),)
+    sources = layer_sources(
+        tmp_path,
+        tar(
+            ("target", b"original"),
+            ("alias", {"type": tarfile.LNKTYPE, "linkname": "target"}),
+        ),
+        tar(*update),
+    )
+
+    filesystem = merge_layers(sources)
+
+    assert read_merged_file(sources, filesystem, "alias", 64) == b"original"
+    if later == "overwrite":
+        assert read_merged_file(sources, filesystem, "target", 64) == b"new"
+    else:
+        with pytest.raises(LayerInspectionError, match="missing"):
+            read_merged_file(sources, filesystem, "target", 64)
+
+
+def test_read_merged_file_resolves_relative_absolute_and_chained_symlinks(tmp_path):
+    sources = layer_sources(
+        tmp_path,
+        tar(
+            ("etc/value", b"safe"),
+            ("bin/relative", {"type": tarfile.SYMTYPE, "linkname": "../etc/value"}),
+            ("absolute", {"type": tarfile.SYMTYPE, "linkname": "/etc/value"}),
+            ("chain", {"type": tarfile.SYMTYPE, "linkname": "bin/relative"}),
+        ),
+    )
+    filesystem = merge_layers(sources)
+
+    assert read_merged_file(sources, filesystem, "bin/relative", 8) == b"safe"
+    assert read_merged_file(sources, filesystem, "absolute", 8) == b"safe"
+    assert read_merged_file(sources, filesystem, "chain", 8) == b"safe"
+
+
+def test_read_merged_file_rejects_symlink_loop_and_root_escape(tmp_path):
+    sources = layer_sources(
+        tmp_path,
+        tar(
+            ("loop-a", {"type": tarfile.SYMTYPE, "linkname": "loop-b"}),
+            ("loop-b", {"type": tarfile.SYMTYPE, "linkname": "loop-a"}),
+            ("dir/escape", {"type": tarfile.SYMTYPE, "linkname": "../../outside"}),
+        ),
+    )
+    filesystem = merge_layers(sources)
+
+    with pytest.raises(LayerInspectionError, match="symlink hops"):
+        read_merged_file(sources, filesystem, "loop-a", 8)
+    with pytest.raises(LayerInspectionError, match="escapes the image root"):
+        read_merged_file(sources, filesystem, "dir/escape", 8)
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("/link/../target", b"nested"),
+        ("hop", b"nested"),
+        ("deep/q/x/v/../../../target", b"deep"),
+    ],
+)
+def test_read_merged_file_applies_dotdot_after_symlink_expansion(tmp_path, path, expected):
+    sources = layer_sources(
+        tmp_path,
+        tar(
+            ("target", b"root"),
+            ("a/target", b"nested"),
+            ("a/b", None),
+            ("link", {"type": tarfile.SYMTYPE, "linkname": "a/b"}),
+            ("hop", {"type": tarfile.SYMTYPE, "linkname": "link/../target"}),
+            ("r/s/target", b"deep"),
+            ("r/s/t/u/v", None),
+            ("p/q", {"type": tarfile.SYMTYPE, "linkname": "../r/s/t"}),
+            ("deep", {"type": tarfile.SYMTYPE, "linkname": "p"}),
+            ("r/s/t/x", {"type": tarfile.SYMTYPE, "linkname": "u"}),
+        ),
+    )
+
+    assert read_merged_file(sources, merge_layers(sources), path, 8) == expected
+
+
+def test_read_merged_file_accepts_chained_symlinks_within_hop_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(layer_inspect, "MAX_SYMLINK_HOPS", 2)
+    sources = layer_sources(
+        tmp_path,
+        tar(
+            ("target", b"value"),
+            ("second", {"type": tarfile.SYMTYPE, "linkname": "target"}),
+            ("first", {"type": tarfile.SYMTYPE, "linkname": "second"}),
+        ),
+    )
+
+    assert read_merged_file(sources, merge_layers(sources), "first", 8) == b"value"
+
+
+@pytest.mark.parametrize(
+    "path, message",
+    [
+        ("dir", "directory"),
+        ("missing", "missing"),
+        ("fifo", "not a regular file"),
+    ],
+)
+def test_read_merged_file_rejects_non_file_paths(tmp_path, path, message):
+    sources = layer_sources(
+        tmp_path,
+        tar(("dir", None), ("fifo", {"type": tarfile.FIFOTYPE})),
+    )
+
+    with pytest.raises(LayerInspectionError, match=message):
+        read_merged_file(sources, merge_layers(sources), path, 8)
+
+
+def test_read_merged_file_rejects_size_cap_instead_of_truncating(tmp_path):
+    sources = layer_sources(tmp_path, tar(("file", b"too large")))
+    filesystem = merge_layers(sources)
+
+    with pytest.raises(LayerInspectionError, match="exceeding max_bytes=8"):
+        read_merged_file(sources, filesystem, "file", 8)
 
 
 def test_rejects_hardlink_to_symlink(tmp_path):
