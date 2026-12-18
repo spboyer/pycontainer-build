@@ -28,13 +28,15 @@ def sha(data):
 def archive(*members):
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as output:
-        for name, kind, content, mode, owner in members:
+        for name, kind, content, mode, owner, *pax in members:
             info = tarfile.TarInfo(name)
             info.type = kind
             info.mode = mode
             info.uid, info.gid = owner
             info.uname, info.gname = "source", "source"
             info.mtime = 17
+            if pax:
+                info.pax_headers = pax[0]
             if kind == tarfile.REGTYPE:
                 info.size = len(content)
                 output.addfile(info, io.BytesIO(content))
@@ -669,3 +671,191 @@ def test_stage_diagnostics_marks_layout_write_failure(tmp_path, monkeypatch):
             raise
 
     assert builder.stage_diagnostics.to_dict()["finalImage"]["status"] == "failed"
+
+
+class _ScriptedTTY(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def _browse(monkeypatch, builder, script, debug_dir=None):
+    from pycontainer import cli
+
+    monkeypatch.setattr(sys, "stdin", _ScriptedTTY(script))
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    cli._render_stage_diagnostics(builder, debug_dir)
+
+
+def test_stage_diagnostics_scope_each_matrix_child(tmp_path, monkeypatch, capsys):
+    from pycontainer import python_matrix
+
+    images = iter([
+        archive(("bin/uv", tarfile.REGTYPE, b"uv", 0o755, (0, 0))),
+        archive(("bin/other", tarfile.REGTYPE, b"other", 0o755, (0, 0))),
+    ])
+    install_images(
+        monkeypatch,
+        tmp_path,
+        lambda *args, **kwargs: stage_image(tmp_path, next(images)),
+    )
+    monkeypatch.setattr(python_matrix, "verify_python_version", lambda *args: None)
+    builder = ImageBuilder(
+        config(tmp_path, python_versions=["3.11", "3.12"]),
+        stage_diagnostics_mode="on-failure",
+    )
+
+    with pytest.raises(StageError, match="matched nothing"):
+        try:
+            builder.build()
+        except BaseException as error:
+            builder.stage_diagnostics.fail(error)
+            raise
+
+    report = builder.stage_diagnostics.to_dict()
+    assert report["status"] == "failed"
+    assert "stages" not in report and "finalImage" not in report
+    first, second = report["variants"]
+    assert (first["python"], first["status"], first["failure"]) == (
+        "3.11", "succeeded", None
+    )
+    assert first["stages"][0]["copyFrom"][0]["status"] == "copied"
+    assert first["finalImage"]["status"] == "written"
+    assert (second["python"], second["status"]) == ("3.12", "failed")
+    assert "matched nothing" in second["failure"]["message"]
+    assert second["stages"][0]["copyFrom"][0]["status"] == "no-match"
+    assert second["finalImage"]["status"] == "not reached"
+
+    commands = [
+        "stages", "use tools", "use py3.11/tools", "ls /bin", "use py3.12/tools",
+        "ls /bin", "use py3.12/final", "use py3.11/final", "stat /usr/local/bin/uv",
+    ]
+    _browse(monkeypatch, builder, "\n".join([*commands, "exit"]) + "\n")
+    captured = capsys.readouterr()
+    assert "  python 3.11: succeeded" in captured.err
+    assert "  python 3.12: failed" in captured.err
+    responses = captured.out.split("stage> ")[1:]
+    stages_listing, unknown, _, first_ls, _, second_ls, unreached, final, stat = responses[:9]
+    assert "py3.11/tools linux/amd64" in stages_listing
+    assert "py3.11/final\n" in stages_listing
+    assert "py3.12/final (not reached)" in stages_listing
+    assert unknown == "unknown stage 'tools'\n"
+    assert first_ls == "/bin/uv\n"
+    assert second_ls == "/bin/other\n"
+    assert unreached == "py3.12/final is not reached\n"
+    assert final == "selected py3.11/final\n"
+    assert json.loads(stat)["path"] == "/usr/local/bin/uv"
+
+
+def test_stage_diagnostics_never_expose_xattr_values(tmp_path, monkeypatch, capsys):
+    secret = "xattr-secret-value"
+    install_images(
+        monkeypatch,
+        tmp_path,
+        lambda *args, **kwargs: stage_image(
+            tmp_path, archive(("bin/uv", tarfile.REGTYPE, b"uv", 0o755, (0, 0)))
+        ),
+        base_members=(
+            ("usr", tarfile.DIRTYPE, "", 0o755, (0, 0)),
+            ("usr/local", tarfile.DIRTYPE, "", 0o755, (0, 0)),
+            ("etc", tarfile.DIRTYPE, "", 0o755, (0, 0)),
+            ("etc/creds", tarfile.REGTYPE, b"c", 0o600, (0, 0),
+             {"SCHILY.xattr.user.token": secret}),
+        ),
+    )
+    builder = ImageBuilder(config(tmp_path), stage_diagnostics_mode="always")
+    builder.build()
+    builder.stage_diagnostics.succeed()
+
+    _browse(
+        monkeypatch, builder,
+        "use final\nstat /etc/creds\nuse tools\nstat /bin/uv\nexit\n",
+        debug_dir=tmp_path / "debug",
+    )
+
+    captured = capsys.readouterr()
+    report = (tmp_path / "debug" / "stage-report.json").read_text(encoding="utf-8")
+    assert secret not in captured.out + captured.err + report
+    final_stat, stage_stat = [
+        json.loads(line.removeprefix("stage> "))
+        for line in captured.out.splitlines()
+        if line.removeprefix("stage> ").startswith("{")
+    ]
+    assert final_stat == {
+        "path": "/etc/creds", "type": "file", "mode": "0600", "uid": 0, "gid": 0,
+        "size": 1, "layer": 1, "xattrNames": ["user.token"],
+    }
+    assert set(stage_stat) == {"path", "type", "mode", "uid", "gid", "size"}
+
+
+def _exit_scenario(name, tmp_path, monkeypatch):
+    from pycontainer import builder as builder_module
+
+    uv = archive(("bin/uv", tarfile.REGTYPE, b"uv", 0o755, (0, 0)))
+    resolver = lambda *args, **kwargs: stage_image(tmp_path, uv)  # noqa: E731
+    base_members = None
+    overrides = {}
+    if name == "stage-resolution":
+        def resolver(*args, **kwargs):
+            raise StageError("stage resolution failed")
+    elif name == "trust-mismatch":
+        overrides["base_image_trust"] = {
+            "provider": "cosign",
+            "repository": "docker.io/library/python",
+            "identity": "builder@example.com",
+            "issuer": "https://issuer.example",
+        }
+    elif name == "no-match":
+        other = archive(("bin/other", tarfile.REGTYPE, b"o", 0o755, (0, 0)))
+        resolver = lambda *args, **kwargs: stage_image(tmp_path, other)  # noqa: E731
+    elif name == "conflict":
+        base_members = (("usr/local/bin", tarfile.REGTYPE, b"x", 0o644, (0, 0)),)
+    elif name == "layout-write":
+        original = builder_module._atomic_write_bytes
+
+        def fail_layout(path, data):
+            if Path(path).name == "index.json":
+                raise OSError("layout write failed")
+            return original(path, data)
+
+        monkeypatch.setattr(builder_module, "_atomic_write_bytes", fail_layout)
+    install_images(monkeypatch, tmp_path, resolver, base_members=base_members)
+    return overrides
+
+
+@pytest.mark.parametrize("scenario", [
+    "success", "stage-resolution", "trust-mismatch", "no-match", "conflict",
+    "layout-write",
+])
+def test_debug_stages_preserve_build_exit_status(
+    scenario, tmp_path, monkeypatch, capsys
+):
+    from pycontainer import cli
+
+    overrides = _exit_scenario(scenario, tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        cli, "ImageBuilder",
+        lambda _cfg, **options: ImageBuilder(
+            config(tmp_path, **overrides),
+            stage_diagnostics_mode=options.get("stage_diagnostics_mode"),
+        ),
+    )
+
+    def exit_status(*extra):
+        monkeypatch.setattr(sys, "argv", ["pycontainer", "build", "--tag", "demo:local", *extra])
+        try:
+            cli.main()
+        except SystemExit as exit:
+            return exit.code
+        except (OSError, RuntimeError, ValueError) as error:
+            return type(error), str(error)
+        return 0
+
+    plain = exit_status()
+    assert "Stage diagnostics" not in capsys.readouterr().err
+    debug = exit_status("--debug-stages")
+    debug_err = capsys.readouterr().err
+
+    assert plain == debug
+    assert (plain == 0) == (scenario == "success")
+    assert ("Stage diagnostics: build failed" in debug_err) == (scenario != "success")

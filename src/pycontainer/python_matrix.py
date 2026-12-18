@@ -145,6 +145,7 @@ class PythonMatrixBuilder:
         stage_diagnostics=None,
     ):
         self.config = config
+        self.stage_diagnostics = stage_diagnostics
         self.targets = matrix_targets(config)
         try:
             file_selection = evaluate_file_rules(
@@ -184,7 +185,13 @@ class PythonMatrixBuilder:
             child_config._resolved_build_args = config._resolved_build_args.copy()
             child_config.file_rules = config.file_rules
             child_config._conditional_includes, child_config._conditional_excludes = file_selection
-            child = ImageBuilder(child_config, stage_diagnostics=stage_diagnostics)
+            child = ImageBuilder(
+                child_config,
+                stage_diagnostics=(
+                    stage_diagnostics.for_python(version, child_config)
+                    if stage_diagnostics is not None else None
+                ),
+            )
             child.release_notes_labels = notes.copy()
             if "framework" in notes and "framework" not in (config.labels or {}) and child.config.labels:
                 child.config.labels.pop("framework", None)
@@ -207,8 +214,12 @@ class PythonMatrixBuilder:
             security_fragments = render_security_fragments(
                 self.config.security, self.config.context_dir
             )
-            for child in self.children.values():
+            for version, child in self.children.items():
+                if self.stage_diagnostics is not None:
+                    self.stage_diagnostics.variant_started(version)
                 child._build_image()
+                if self.stage_diagnostics is not None:
+                    self.stage_diagnostics.variant_finished(version)
             self._verify()
             for child in self.children.values():
                 for path in write_security_fragments(

@@ -273,6 +273,56 @@ def test_debug_stages_always_reports_success_without_failure(
     assert "Stage diagnostics: build succeeded" in capsys.readouterr().err
 
 
+def test_debug_report_replaces_symlink_without_following(tmp_path, monkeypatch):
+    _debug_builder(monkeypatch)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    debug = tmp_path / "debug"
+    debug.mkdir()
+    target = tmp_path / "victim.txt"
+    target.write_text("untouched", encoding="utf-8")
+    report_path = debug / "stage-report.json"
+    try:
+        report_path.symlink_to(target)
+    except OSError:
+        pytest.skip("symlink creation is not permitted")
+
+    _run_cli(monkeypatch, [
+        "build", "--tag", "demo:local", "--debug-stages=always",
+        "--debug-dir", str(debug),
+    ])
+
+    assert target.read_text(encoding="utf-8") == "untouched"
+    assert not report_path.is_symlink()
+    assert json.loads(report_path.read_text(encoding="utf-8"))["status"] == "succeeded"
+    assert list(debug.iterdir()) == [report_path]
+
+
+@pytest.mark.parametrize("error, code", [(None, None), (SystemExit(7), 7)])
+def test_debug_report_write_failure_keeps_build_exit_status(
+    error, code, tmp_path, monkeypatch, capsys
+):
+    _debug_builder(monkeypatch, error=error)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    debug = tmp_path / "debug"
+    (debug / "stage-report.json").mkdir(parents=True)
+    argv = [
+        "build", "--tag", "demo:local", "--debug-stages=always",
+        "--debug-dir", str(debug),
+    ]
+
+    if code is None:
+        _run_cli(monkeypatch, argv)
+    else:
+        with pytest.raises(SystemExit) as raised:
+            _run_cli(monkeypatch, argv)
+        assert raised.value.code == code
+
+    err = capsys.readouterr().err
+    assert "warning: could not write stage diagnostics report" in err
+    assert "is not a regular file or symlink" in err
+    assert list(debug.iterdir()) == [debug / "stage-report.json"]
+
+
 def test_debug_stages_bare_flag_means_on_failure(tmp_path, monkeypatch, capsys):
     _debug_builder(monkeypatch)
 

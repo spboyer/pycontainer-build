@@ -617,26 +617,45 @@ class StageDiagnostics:
     """Metadata-only state collected during an opted-in stage build."""
 
     SCHEMA_VERSION = 1
+    FINAL = "final"
 
-    def __init__(self, config: BuildConfig, mode: Literal["on-failure", "always"]):
+    def __init__(
+        self, config: BuildConfig, mode: Literal["on-failure", "always"],
+        *, python: Optional[str] = None,
+    ):
         self.config = config
-        self.mode = mode
+        self.mode: Literal["on-failure", "always"] = mode
+        self.python = python
         self._build_phase_finished = False
         self._post_build_failure = False
-        self.state = {
-            "schemaVersion": self.SCHEMA_VERSION,
-            "mode": mode,
-            "status": "in-progress",
-            "failure": None,
-            "stages": [],
-            "finalImage": {
+        # A matrix parent only aggregates per-Python children; it owns no stage records.
+        self.matrix = python is None and bool(config.python_versions)
+        self._variants: Dict[str, "StageDiagnostics"] = {}
+        self._active_variant: Optional[str] = None
+        if python is not None:
+            self.state: Dict[str, Any] = {
+                "python": python,
+                "status": "not reached",
+                "failure": None,
+            }
+        else:
+            self.state = {
+                "schemaVersion": self.SCHEMA_VERSION,
+                "mode": mode,
+                "status": "in-progress",
+                "failure": None,
+            }
+        if not self.matrix:
+            self.state["stages"] = []
+            self.state["finalImage"] = {
                 "status": "not reached",
                 "platforms": [],
-            },
-        }
+            }
         self._stage_records = {}
         self._stage_views = {}
         self._final_views = {}
+        if self.matrix:
+            return
         copies = {
             stage.name: [
                 (index, spec)
@@ -768,6 +787,22 @@ class StageDiagnostics:
                 self._final_views[platform] = filesystem
         self.state["status"] = "succeeded"
 
+    def for_python(self, version: str, config: BuildConfig) -> "StageDiagnostics":
+        """Return the diagnostics scope for one Python matrix child."""
+        child = StageDiagnostics(config, self.mode, python=version)
+        self._variants[version] = child
+        return child
+
+    def variant_started(self, version: str) -> None:
+        self._active_variant = version
+        self._variants[version].state["status"] = "in-progress"
+
+    def variant_finished(self, version: str) -> None:
+        child = self._variants[version]
+        if child.state["status"] == "in-progress":
+            child.state["status"] = "succeeded"
+        self._active_variant = None
+
     def fail(self, error: BaseException) -> None:
         if self._build_phase_finished:
             self._post_build_failure = True
@@ -777,6 +812,11 @@ class StageDiagnostics:
             "type": type(error).__name__,
             "message": self._redact(str(error)),
         }
+        if self.matrix:
+            if self._active_variant is not None:
+                self._variants[self._active_variant].fail(error)
+                self._active_variant = None
+            return
         for stage in self.state["stages"]:
             if stage["status"] == "resolving":
                 stage["status"] = "failed"
@@ -794,13 +834,42 @@ class StageDiagnostics:
             self.state["status"] = "succeeded"
 
     def to_dict(self) -> Dict[str, Any]:
-        return copy.deepcopy(self.state)
+        report = copy.deepcopy(self.state)
+        if self.matrix:
+            report["variants"] = [child.to_dict() for child in self._variants.values()]
+        return report
 
     def stage_views(self):
         return self._stage_views
 
     def final_views(self):
         return self._final_views
+
+    def browser_targets(self) -> List[Tuple[str, str, Optional[str], Any]]:
+        """``(name, platform, digest, view)`` per browsable view; ``view`` is None when not reached.
+
+        Matrix children qualify names as ``py<version>/<stage>`` and ``py<version>/final``.
+        """
+        if self.matrix:
+            return [
+                (f"py{version}/{name}", platform, digest, view)
+                for version, child in self._variants.items()
+                for name, platform, digest, view in child.browser_targets()
+            ]
+        targets: List[Tuple[str, str, Optional[str], Any]] = [
+            (record["name"], record["platform"], record["resolvedDigest"],
+             self._stage_views.get(key))
+            for key, record in self._stage_records.items()
+        ]
+        platforms = self.state["finalImage"]["platforms"]
+        targets.extend(
+            (self.FINAL, item["platform"], item["digest"],
+             self._final_views.get(item["platform"]))
+            for item in platforms
+        )
+        if not platforms:
+            targets.append((self.FINAL, "", None, None))
+        return targets
 
 
 class ImageBuilder:

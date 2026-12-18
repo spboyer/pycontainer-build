@@ -169,7 +169,10 @@ stage resolution, stage trust, copy selection, destination conflict handling,
 or final layout writing fails. `always` emits the same report after a
 successful build. Without the option, builds perform no additional inspection,
 produce no report, and preserve their existing output. `--debug-dir` writes
-`stage-report.json` to that directory.
+`stage-report.json` to that directory. Each report replaces the previous one
+atomically; an existing symlink at that name is replaced, never followed. If the
+report cannot be written, a warning is printed and the build's exit status is
+unchanged.
 
 The text and JSON reports contain each reachable stage's name, base reference,
 resolved digest and platform, every copy declaration's status, and the final
@@ -177,6 +180,13 @@ layout milestone. A no-match copy includes at most ten nearby existing paths.
 Milestones that were not reached are labeled `not reached`. Failure messages
 pass through the build's redaction; reports contain metadata only, never file
 contents.
+
+Python version matrix builds report each child separately. The JSON report keeps
+the top-level `schemaVersion`, `mode`, `status` and `failure`, and lists one
+`variants` entry per Python version with its own `python`, `status`, `failure`,
+`stages` and `finalImage`. The failing child carries the failure; children that
+finished keep their written final images, and later children stay `not reached`.
+Single builds keep the unqualified shape without `variants`.
 
 When both standard input and standard output are TTYs, a report also offers a
 read-only browser:
@@ -190,6 +200,16 @@ find GLOB
 help
 exit
 ```
+
+In a Python version matrix, browser names are qualified by child:
+`use py3.11/tools` selects stage `tools` for Python 3.11 and `use py3.12/final`
+selects the Python 3.12 final image. Unqualified names apply only to single
+builds.
+
+`stat` prints only path, type, mode, uid, gid, size, link target, owning layer
+(final view) and extended-attribute names. Extended-attribute values, digests and
+timestamps are never shown, so values such as tokens stored in xattrs stay out
+of diagnostics; `pycontainer inspect` output is unchanged.
 
 The browser reads the stage views already used by `copy_from` and the merged
 final-layer view. It does not provide file contents, a shell, command

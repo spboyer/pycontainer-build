@@ -177,6 +177,76 @@ def _listener_record_destination(parser, cfg, value):
     return path
 
 
+STAGE_REPORT_NAME = "stage-report.json"
+_XATTR_PREFIXES = ("SCHILY.xattr.", "LIBARCHIVE.xattr.")
+
+
+def _render_stage_section(section, indent):
+    for stage in section["stages"]:
+        print(
+            f"{indent}stage {_terminal_text(stage['name'])} "
+            f"({stage['status']}, {_terminal_text(stage['platform'])})",
+            file=sys.stderr,
+        )
+        print(
+            f"{indent}  base: {_terminal_text(stage['base'])}",
+            file=sys.stderr,
+        )
+        print(
+            f"{indent}  resolved digest: "
+            + (stage["resolvedDigest"] or "not reached"),
+            file=sys.stderr,
+        )
+        for item in stage["copyFrom"]:
+            print(
+                f"{indent}  copy_from[{item['index']}]: {item['status']} "
+                f"{_terminal_text(item['src'])} -> {_terminal_text(item['dest'])}",
+                file=sys.stderr,
+            )
+            if item["nearestPaths"]:
+                print(f"{indent}    nearest existing paths:", file=sys.stderr)
+                for path in item["nearestPaths"]:
+                    print(f"{indent}      {_terminal_text(path)}", file=sys.stderr)
+    final = section["finalImage"]
+    print(f"{indent}final image: {final['status']}", file=sys.stderr)
+    for platform in final["platforms"]:
+        digest = platform["digest"] or "not reached"
+        print(
+            f"{indent}  {platform['platform']}: {platform['status']} ({digest})",
+            file=sys.stderr,
+        )
+
+
+def _write_stage_report(debug_dir, report):
+    """Atomically replace ``stage-report.json``; an existing symlink is replaced, never followed."""
+    import stat
+    import tempfile
+
+    directory = Path(debug_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    destination = directory / STAGE_REPORT_NAME
+    try:
+        existing = os.lstat(destination)
+    except FileNotFoundError:
+        pass
+    else:
+        if not (stat.S_ISREG(existing.st_mode) or stat.S_ISLNK(existing.st_mode)):
+            raise OSError(
+                f"{destination} exists and is not a regular file or symlink"
+            )
+    fd, temporary = tempfile.mkstemp(
+        dir=directory, prefix=f".{STAGE_REPORT_NAME}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        os.replace(temporary, destination)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+    return destination
+
+
 def _render_stage_diagnostics(builder, debug_dir):
     diagnostics = getattr(builder, "stage_diagnostics", None)
     if diagnostics is None or not diagnostics.should_report():
@@ -194,70 +264,65 @@ def _render_stage_diagnostics(builder, debug_dir):
             f"{_terminal_text(failure['message'])}",
             file=sys.stderr,
         )
-    for stage in report["stages"]:
-        print(
-            f"  stage {_terminal_text(stage['name'])} "
-            f"({stage['status']}, {_terminal_text(stage['platform'])})",
-            file=sys.stderr,
-        )
-        print(
-            f"    base: {_terminal_text(stage['base'])}",
-            file=sys.stderr,
-        )
-        print(
-            "    resolved digest: "
-            + (stage["resolvedDigest"] or "not reached"),
-            file=sys.stderr,
-        )
-        for item in stage["copyFrom"]:
+    if "variants" in report:
+        for variant in report["variants"]:
             print(
-                f"    copy_from[{item['index']}]: {item['status']} "
-                f"{_terminal_text(item['src'])} -> {_terminal_text(item['dest'])}",
+                f"  python {_terminal_text(variant['python'])}: {variant['status']}",
                 file=sys.stderr,
             )
-            if item["nearestPaths"]:
-                print("      nearest existing paths:", file=sys.stderr)
-                for path in item["nearestPaths"]:
-                    print(f"        {_terminal_text(path)}", file=sys.stderr)
-    final = report["finalImage"]
-    print(f"  final image: {final['status']}", file=sys.stderr)
-    for platform in final["platforms"]:
-        digest = platform["digest"] or "not reached"
-        print(
-            f"    {platform['platform']}: {platform['status']} ({digest})",
-            file=sys.stderr,
-        )
+            if variant["failure"]:
+                print(
+                    f"    failure: {_terminal_text(variant['failure']['type'])}: "
+                    f"{_terminal_text(variant['failure']['message'])}",
+                    file=sys.stderr,
+                )
+            _render_stage_section(variant, "    ")
+    else:
+        _render_stage_section(report, "  ")
 
     if debug_dir is not None:
-        directory = Path(debug_dir)
-        directory.mkdir(parents=True, exist_ok=True)
-        destination = directory / "stage-report.json"
-        destination.write_text(
-            json.dumps(report, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        print(
-            f"  JSON report: {_terminal_text(str(destination))}",
-            file=sys.stderr,
-        )
+        try:
+            destination = _write_stage_report(debug_dir, report)
+        except OSError as exc:
+            print(
+                "warning: could not write stage diagnostics report: "
+                f"{_terminal_text(str(exc))}",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"  JSON report: {_terminal_text(str(destination))}",
+                file=sys.stderr,
+            )
 
     if sys.stdin.isatty() and sys.stdout.isatty():
         _browse_stage_diagnostics(diagnostics)
 
 
 def _diagnostic_metadata(entry, path=None):
-    if hasattr(entry, "to_dict"):
-        return entry.to_dict()
-    return {
-        "path": path or "",
+    """Allowlisted entry metadata; xattr values and digests are never exposed."""
+    data = {
+        "path": getattr(entry, "path", None) or path or "",
         "type": entry.kind,
-        "mode": f"{entry.mode:04o}" if entry.mode is not None else None,
-        "uid": entry.uid,
-        "gid": entry.gid,
-        "mtime": entry.mtime,
-        "size": entry.size,
-        **({"linkTarget": entry.link} if entry.link is not None else {}),
     }
+    if entry.mode is not None:
+        data.update(mode=f"{entry.mode:04o}", uid=entry.uid, gid=entry.gid)
+    data["size"] = entry.size
+    if entry.link:
+        data["linkTarget"] = entry.link
+    layer = getattr(entry, "layer", None)
+    if layer is not None:
+        data["layer"] = layer
+    xattr_names = sorted(
+        next(
+            (key[len(prefix):] for prefix in _XATTR_PREFIXES if key.startswith(prefix)),
+            key,
+        )
+        for key, _value in getattr(entry, "xattrs", ())
+    )
+    if xattr_names:
+        data["xattrNames"] = xattr_names
+    return data
 
 
 def _list_diagnostic_view(view, path):
@@ -303,8 +368,7 @@ def _find_diagnostic_view(view, pattern):
 
 
 def _browse_stage_diagnostics(diagnostics):
-    stages = diagnostics.stage_views()
-    final_views = diagnostics.final_views()
+    targets = diagnostics.browser_targets()
     current = None
     print(
         "Stage browser (metadata only). Commands: stages, use NAME|final, "
@@ -325,34 +389,34 @@ def _browse_stage_diagnostics(diagnostics):
             if command == "help":
                 print(
                     "stages; use NAME|final; ls [PATH]; stat PATH; "
-                    "find GLOB; help; exit. File contents are unavailable."
+                    "find GLOB; help; exit. Python matrix views are named "
+                    "pyVERSION/NAME and pyVERSION/final. File contents are unavailable."
                 )
             elif command == "stages":
-                for stage in diagnostics.state["stages"]:
-                    digest = stage["resolvedDigest"] or "not reached"
+                finals = {}
+                for name, platform, digest, view in targets:
+                    if name.rpartition("/")[2] == diagnostics.FINAL:
+                        finals[name] = finals.get(name, False) or view is not None
+                        continue
                     print(
-                        f"{_terminal_text(stage['name'])} "
-                        f"{_terminal_text(stage['platform'])} {digest}"
+                        f"{_terminal_text(name)} {_terminal_text(platform)} "
+                        f"{digest or 'not reached'}"
                     )
-                print("final" if final_views else "final (not reached)")
+                for name, reached in finals.items():
+                    print(_terminal_text(name) + ("" if reached else " (not reached)"))
             elif command == "use":
-                if argument == "final":
-                    if not final_views:
-                        print("final image is not reached")
+                matches = [view for name, _p, _d, view in targets if name == argument]
+                available = [view for view in matches if view is not None]
+                if available:
+                    current = available[-1]
+                    if argument.rpartition("/")[2] == diagnostics.FINAL:
+                        print(f"selected {_terminal_text(argument)}")
                     else:
-                        current = next(reversed(final_views.values()))
-                        print("selected final")
-                    continue
-                matches = [
-                    (key, view)
-                    for key, view in stages.items()
-                    if key[1] == argument
-                ]
-                if not matches:
-                    print(f"unknown stage {argument!r}")
+                        print(f"selected stage {_terminal_text(argument)}")
+                elif matches:
+                    print(f"{_terminal_text(argument)} is not reached")
                 else:
-                    current = matches[-1][1]
-                    print(f"selected stage {argument}")
+                    print(f"unknown stage {_terminal_text(argument)!r}")
             elif command in ("ls", "stat", "find"):
                 if current is None:
                     print("select a stage with 'use NAME' or 'use final' first")
