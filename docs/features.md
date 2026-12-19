@@ -1,8 +1,8 @@
 # Feature map
 
 What pycontainer-build does, in the words users search for. Each row links the
-guide that explains the feature and the tests that exercise it. Saga keeps this
-map current; `tests/test_feature_map.py` fails when a link stops resolving.
+guide that explains the feature and the tests that exercise it. Keep this map
+current; `tests/test_feature_map.py` fails when a link stops resolving.
 A feature is listed only once it has both a guide and a test.
 
 Tests listed here are hermetic unless the guide says otherwise; they do not

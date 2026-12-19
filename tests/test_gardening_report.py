@@ -1,4 +1,4 @@
-"""Deterministic gardening counts used by Ralph's weekly report."""
+"""Deterministic gardening counts used by the weekly gardening report."""
 import importlib.util
 from pathlib import Path
 import subprocess

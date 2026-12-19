@@ -12,7 +12,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = Path("tests") / "fixtures" / "pyright-baseline.json"
-EXCLUDED_PREFIXES = (".squad/", "website/")
+EXCLUDED_PREFIXES = ("website/",)
 NOQA = re.compile(r"\bnoqa\b", re.I)
 TYPE_IGNORE = re.compile(r"\b(?:type|pyright):\s*ignore\b", re.I)
 SKIP_MARKER = re.compile(
