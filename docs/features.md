@@ -28,6 +28,7 @@ prove a container starts. Runtime evidence lives in `docs/TESTING.md`.
 | Add labels, health checks and image metadata | [Image metadata](metadata.md), [health checks](health-checks.md) | [Metadata](../tests/test_metadata.py), [health check](../tests/test_healthcheck.py) |
 | Harden the runtime user and filesystem | [Runtime security fragments](security-fragments.md) | [Security fragments](../tests/test_security_fragments.py), [process identity](../tests/test_process_identity.py) |
 | Inspect, analyze or squash image layers | [Image inspection](inspection.md), [layer squashing](layer-squashing.md) | [Layer inspection](../tests/test_layer_inspect.py), [squash](../tests/test_squash.py) |
+| Debug a failing copy-only stage build | [Debugging stages](multi-stage.md#debugging-stages) | [Stage build](../tests/test_stage_build.py) |
 | Validate an image offline | [Offline image validation](validation.md) | [Validate image](../tests/test_validate_image.py) |
 | Run container structure tests offline | [Structure tests](structure-tests.md) | [Structure tests](../tests/test_structure_tests.py) |
 | Record and check advisory listener port claims | [Listener records](validation.md#listener-records) | [Listener record](../tests/test_listener_record.py) |

@@ -2,6 +2,52 @@
 
 All notable changes to this project are documented here.
 
+## 0.7.0 - 2026-12-18
+
+### Added
+
+- Add `pycontainer test` (#123), which runs container-structure-test (CST
+  schema `2.0.0`) checks offline against an OCI layout, with no container
+  runtime, daemon or registry. Every reachable blob is verified, the layers are
+  merged once (whiteouts, opaque directories and hardlinks applied), and
+  nothing is extracted to the host. Supported sections are `metadataTest`,
+  `fileExistenceTests` and `fileContentTests`; `commandTests` and
+  `licenseTests` are rejected with a config error, as are unknown keys.
+  Configs are JSON, or YAML through the optional `pycontainer-build[yaml]`
+  extra. Limits: 1 MiB per config file, 1,000 tests per config, 1,024-character
+  regular expressions (Python `re`, not RE2) and 16 MiB of file content per
+  test. Exit codes are 0 (all passed), 1 (a test failed) and 2 (usage, config,
+  layout or integrity error). Output is text or `--format json`. See
+  `docs/structure-tests.md`.
+- Add `pycontainer build --debug-stages[=on-failure|always] [--debug-dir PATH]`
+  (#168), inspect-only diagnostics for copy-only stage builds. The report on
+  stderr covers each stage's base, resolved digest and platform, every
+  `copy_from` status (a no-match lists up to ten nearby existing paths) and the
+  final-layout milestone; `--debug-dir` also writes `stage-report.json`. When
+  stdin and stdout are TTYs, a read-only browser (`stages`, `use`, `ls`,
+  `stat`, `find`) shows metadata only: no file contents and extended-attribute
+  names without values. There is no shell, command execution, resume or write.
+  Python version matrix builds report each child separately. The build's exit
+  status is unchanged, and builds without the flag do no extra work. See
+  "Debugging stages" in `docs/multi-stage.md`.
+- Add the optional `yaml` extra (`PyYAML>=6.0`) for YAML structure-test
+  configs. The core package still has no runtime dependencies, and the
+  distribution smoke check now allows only requirements gated on a declared
+  extra.
+
+### Changed
+
+- Expose a shared `merge_layers`/`read_merged_file` seam in `layer_inspect`
+  (#336), so `pycontainer inspect`, the builder's merged lower-image view and
+  the new structure tests and final-image stage diagnostics share one
+  layer-merge path. Merged file reads apply `..` after symlink expansion rather
+  than lexically. Stage source views still use their own reader (#339).
+- Move shared lockfile test fixtures into `tests/conftest.py` (#275).
+
+### Known follow-ups
+
+- Unify `stages._View` with `layer_inspect.Filesystem` (#339).
+
 ## 0.6.0 - 2026-12-16
 
 ### Removed

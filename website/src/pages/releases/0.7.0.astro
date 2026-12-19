@@ -1,0 +1,54 @@
+---
+import ReleaseShell from '../../components/ReleaseShell.astro';
+import { base, repository } from '../../../site.config.mjs';
+---
+
+<ReleaseShell title="v0.7.0 release notes" description="pycontainer-build 0.7.0 adds offline container-structure-test checks with pycontainer test and inspect-only copy-only stage diagnostics with --debug-stages." pathname="releases/0.7.0/">
+  <header class="release-hero">
+    <p class="eyebrow">FEATURE RELEASE / 2026-12-18</p>
+    <h1>v0.7.0<br /><em>Image verification and diagnostics.</em></h1>
+    <p class="release-deck">Check a built image against structure tests without a container runtime, and see why a copy-only stage build failed without running anything.</p>
+    <div class="release-meta">
+      <span>Core 0.7.0</span>
+      <span>Plugin metadata 0.7.0</span>
+      <span>Python 3.11+</span>
+    </div>
+  </header>
+
+  <div class="release-grid">
+    <article class="release-card">
+      <p class="eyebrow">STRUCTURE TESTS / #123</p>
+      <h2>Offline <code>pycontainer test</code></h2>
+      <p>Runs container-structure-test configs (schema <code>2.0.0</code>) against an OCI layout: <code>metadataTest</code>, <code>fileExistenceTests</code> and <code>fileContentTests</code>. Blobs are verified and layers merged once; nothing is extracted to the host. Exit codes are 0 (pass), 1 (a test failed) and 2 (config, layout or integrity error), with text or JSON output (PR #337).</p>
+      <p><strong>Not supported:</strong> <code>commandTests</code> and <code>licenseTests</code> are rejected, because they need a running container. Regular expressions use Python <code>re</code>, not RE2.</p>
+      <a class="text-link" href={`${base}docs/reference/structure-tests/`}>Structure tests guide</a>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">STAGE DIAGNOSTICS / #168</p>
+      <h2><code>build --debug-stages</code></h2>
+      <p><code>--debug-stages[=on-failure|always]</code> reports each stage's resolved digest and platform, every <code>copy_from</code> status with nearby paths for a no-match, and the final-layout milestone. <code>--debug-dir PATH</code> also writes <code>stage-report.json</code>. Matrix builds report per Python version, and the build's exit status is unchanged (PR #338).</p>
+      <p>On a TTY, a read-only browser lists and stats paths. It shows metadata only: no file contents, extended-attribute names without values, no shell, no command execution and no resume.</p>
+      <a class="text-link" href={`${base}docs/build/multi-stage/#debugging-stages`}>Debugging stages</a>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">PACKAGING</p>
+      <h2>Optional <code>yaml</code> extra</h2>
+      <p>YAML structure-test configs need <code>pip install "pycontainer-build[yaml]"</code>. JSON configs need nothing extra, and the core package still has no runtime dependencies. The distribution smoke check allows only requirements gated on a declared extra.</p>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">INTERNALS / #336</p>
+      <h2>One layer-merge path</h2>
+      <p><code>pycontainer inspect</code>, the builder's lower-image view, structure tests and final-image diagnostics share <code>merge_layers</code> and <code>read_merged_file</code>. Merged file reads now apply <code>..</code> after symlink expansion. Unifying the separate stage-source reader is tracked in #339.</p>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">MAINTENANCE / #275</p>
+      <h2>Shared test fixtures</h2>
+      <p>Shared lockfile fixtures moved into <code>tests/conftest.py</code>. Test-only; no user-facing change.</p>
+    </article>
+  </div>
+
+  <div class="release-links">
+    <a class="button primary" href={`${base}docs/reference/structure-tests/`}>Read the structure tests guide</a>
+    <a class="button dark" href={`${repository}/blob/main/CHANGELOG.md#070---2026-12-18`}>Read the changelog</a>
+  </div>
+</ReleaseShell>

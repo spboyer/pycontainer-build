@@ -50,7 +50,7 @@ python -m pip install --no-deps -e .
 uv pip install --no-deps -e .
 
 # Or run a pinned release with uvx (see docs/uv.md for all uv workflows)
-uvx --from git+https://github.com/spboyer/pycontainer-build@v0.6.0 pycontainer build --tag myapp:latest
+uvx --from git+https://github.com/spboyer/pycontainer-build@v0.7.0 pycontainer build --tag myapp:latest
 ```
 
 See [Run pycontainer-build with uv](docs/uv.md) for tool installs, project
@@ -102,6 +102,12 @@ pycontainer build --tag ghcr.io/user/myapp:v1 --push --dry-run
 
 # Preview pruning old versions (dry run by default; --execute to delete)
 pycontainer registry prune ghcr.io/user/myapp --keep 5
+
+# Run container-structure-test checks against the built layout, offline
+pycontainer test --config tests.json
+
+# Explain a failing copy-only stage build (metadata only, nothing executed)
+pycontainer build --tag myapp:latest --debug-stages
 ```
 
 ### Git-derived image tags
@@ -276,6 +282,7 @@ offline preparation, error behavior and the opt-in acceptance test.
 - ✅ **Opt-in local history** — Inspect private build outcomes and phase timings
 - ✅ **Layer inspection** — `pycontainer inspect` reports local image layer sizes, contents, and diffs without a daemon
 - ✅ **Structure tests** — `pycontainer test` runs container-structure-test metadata, file existence and file content checks offline
+- ✅ **Stage diagnostics** — `pycontainer build --debug-stages` reports copy-only stage resolution and copy matches without running anything ([guide](docs/multi-stage.md#debugging-stages))
 - ✅ **Build preview** — `pycontainer preview` compares a planned build with a local or registry image before building
 - ✅ **Deployment artifacts** — Generate Kubernetes, Helm, and Compose
   configuration for an existing image without applying it
