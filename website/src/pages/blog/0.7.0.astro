@@ -71,7 +71,7 @@ Stage diagnostics: build failed
       <h2>What it will not do</h2>
       <p>Anything that needs a running container is out of scope, and it fails loudly rather than being skipped:</p>
       <pre><code>{commandTest}</code></pre>
-      <p><code>licenseTests</code>, <code>globalEnvVars</code> and <code>setup</code>/<code>teardown</code> are rejected the same way. Regular expressions use Python's <code>re</code> rather than Go's RE2, so <code>^</code> and <code>$</code> anchor to the whole file unless you add <code>(?m)</code>. Results reflect the stored layers only; runtime mounts and entrypoint side effects are invisible. Configs are capped at 1 MiB and 1,000 tests, patterns at 1,024 characters, and content reads at 16 MiB per test. See the <a href={`${base}docs/reference/structure-tests/`}>structure tests guide</a>.</p>
+      <p><code>licenseTests</code>, <code>globalEnvVars</code> and <code>setup</code>/<code>teardown</code> are rejected too, as unsupported top-level keys, with the same exit code 2. Regular expressions use Python's <code>re</code> rather than Go's RE2, so <code>^</code> and <code>$</code> anchor to the whole file unless you add <code>(?m)</code>. Results reflect the stored layers only; runtime mounts and entrypoint side effects are invisible. Configs are capped at 1 MiB and 1,000 tests, patterns at 1,024 characters, and content reads at 16 MiB per test. See the <a href={`${base}docs/reference/structure-tests/`}>structure tests guide</a>.</p>
     </section>
 
     <section>

@@ -9,7 +9,7 @@
   <circle cx="62" cy="17" r="6" fill="#28c840"/>
   <text x="380" y="22" fill="#8b93a1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" text-anchor="middle">pycontainer test (offline, no container runtime)</text>
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" fill="#f4efe6">
-    <text x="20" y="66"><tspan fill="#8b93a1">$</tspan> pycontainer test --config tests.json --config missing.json --output image</text>
+    <text x="20" y="66"><tspan fill="#8b93a1">$</tspan> pycontainer test --config tests.json --config entrypoint.json --output image</text>
     <text x="20" y="96" fill="#8b93a1">Image sha256:ef121ebd1610… (linux/amd64)</text>
     <text x="20" y="122"><tspan fill="#4ade80">PASS</tspan> Metadata Test: image metadata matches</text>
     <text x="20" y="146"><tspan fill="#4ade80">PASS</tspan> app module: file existence and attributes match</text>
