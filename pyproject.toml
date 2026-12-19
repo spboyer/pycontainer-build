@@ -64,7 +64,7 @@ where = ["src"]
 
 [tool.ruff]
 target-version = "py311"
-extend-exclude = [".squad", ".github", "website"]
+extend-exclude = [".github", "website"]
 
 [tool.ruff.lint]
 select = ["E", "F", "B", "BLE", "PGH004", "RUF100", "PT", "ERA001", "FIX", "TID"]

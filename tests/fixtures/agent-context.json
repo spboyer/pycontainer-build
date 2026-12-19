@@ -4,36 +4,6 @@
   "sources": {
     "AGENTS.md": "6b2fb026ea22e73e6fcb366cfdf735cbe07612bf5dfab89b27f428aa037ea50d"
   },
-  "squad_sources_note": "Squad 2.0.0 coordinator prompt and skills, loaded through the opt-in Squad agent and not covered by the ablation evidence. Re-review changed text before updating these pins.",
-  "squad_sources": {
-    ".github/agents/squad.agent.md": "4265d3424633b0aab62095d775fbad3917da352d962d01ac0592d0049d31ee69",
-    ".github/skills/agent-collaboration/SKILL.md": "e1943766f6aa5efeb145f22d1583f5b38d4d8a7109ae17f085ec064dada4b9bf",
-    ".github/skills/coordinator-init-mode/SKILL.md": "3e74448a48372968a7d14c43e7461bed1aee968073461341a6e33d57de0f85e1",
-    ".github/skills/coordinator-response-mode/SKILL.md": "0be5f6ac5e3ad7c8b818770a72fa8bf3693196c23c9bba1ae7675caabd73e8c1",
-    ".github/skills/coordinator-source-of-truth/SKILL.md": "d541d499104627392f45319bfdd85d8d77693d4e7c1bed0b616e985bd33fd0b9",
-    ".github/skills/cross-squad-communication/SKILL.md": "c8d7744cd194cf070ba53537586b6a4f19dfe09024b6cc18ffd85bd65f5aed70",
-    ".github/skills/cross-squad/SKILL.md": "8f62616ee39835c8e2954cb9327cf813cf1c6d5f6d8652773c82f042aa076270",
-    ".github/skills/error-recovery/SKILL.md": "a6bc62ea076cfbbd61b8348fc269014a87400c7b69c8d7cb14c1469f0ce87977",
-    ".github/skills/iterative-retrieval/SKILL.md": "a1ac94cbaed7ddbf49cc452f4045521d33a0303458c63c356bd523941ee4f22c",
-    ".github/skills/reflect/SKILL.md": "56a68807c843c9d4c1ab837ce8c91c5469c595443b626c34aabaf820732aeaba",
-    ".github/skills/reviewer-protocol/SKILL.md": "c262486a165fc9f5749c4ab96042dc6e549b43ad8a2d40a5b2ba05a79b4ea8fc",
-    ".github/skills/secret-handling/SKILL.md": "b59ecbc69e0e5d295f0dcf6a90cd555e86c244eaacef786a753fca0e78ea8765",
-    ".github/skills/session-recovery/SKILL.md": "54a7c1feba619de57cc212774406331fd53447d48d565430489a6202a0e6b67a",
-    ".github/skills/squad-help/SKILL.md": "d2696395847e146dffc88668890adbd4104b3a9fe72be3fb47d773511eb9a4f8",
-    ".github/skills/squad-version-check/SKILL.md": "f75495722a6bfc3a5008b03c1c18228f01966e48fc24ee07f3f2521f2bdf52fd",
-    ".github/skills/squad/SKILL.md": "5e4c08f0c9b297b194baf5ad73cafae644fead47a929ef4286cd0c3c58b5c142"
-  },
-  "squad_policy_review": "2026-12-04: Approved P1/P2 executable-rule rollout; governance retains constraint comments/docstrings, requires coded issue-backed reasons and delegates enforcement to Ruff/types/tests.   AGENTS.md and ablation evidence unchanged. 2026-12-04: Approved P4/P5 review-to-check routing (Njord), Mimir repeated-comment rule, Ralph gardening/revert/flake metrics, Verdandi runtime-artifact evidence, Saga feature map and Frigg build-perf tracking; routing and those charters are now pinned. 2026-12-04: Re-reviewed integrated charter guidance, canonical feature-map pointers, and evidence-backed living-standup metric definitions after #280. 2026-12-08: Reviewed role-specific completion evidence gates (adapted from pstack, cursor/plugins@ecaecf2, MIT) added to the Frigg, Mimir, Njord, Saga and Verdandi charters; each is a plain evidence rule with no skill dependency or routing change.",
-  "squad_policy_sources": {
-      ".squad/governance.md": "cecbb26ac93e2efe816595f46ef98b4ad61651c5a5a819f84b2357dcc915aa6f",
-      ".squad/routing.md": "41caa44c4c93ef67e7d9562b2c85110c74993312dc6d1be8fde1f85116dd5571",
-      ".squad/agents/frigg/charter.md": "9162c632619d26daea1d37769a5d4deafdbe8776134915032f31c0c00287a87f",
-      ".squad/agents/mimir/charter.md": "95aee105e8b844eb1aa19b7e2058b9682a0295afc769a405ffaf586b79390cd1",
-      ".squad/agents/njord/charter.md": "7a9832f90915289182930927fac05ec5c685331299266b25788ade47e30049fd",
-      ".squad/agents/ralph/charter.md": "f25f5d244fb47c3932e469f04b4ca3bb6874ea4791854facc0213b71c1a6178a",
-      ".squad/agents/saga/charter.md": "aaa2f421a4790e835c60b0e85c54dd39d2fa24fdee6830f656fa0f3652e663cd",
-      ".squad/agents/verdandi/charter.md": "6276e60ca08b4e71c8eb9bdcfaf8353b44f172dea1f5d07b49a9e4265472e292"
-  },
   "evidence": {
     "confirmation_registered_at": "2026-12-04T03:35:03.779354+00:00",
     "baseline_commit": "ed204cd0c0ff7ea38865d1da602f0822df5aee4a",
