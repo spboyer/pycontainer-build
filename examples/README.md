@@ -21,6 +21,12 @@ A uv project with pycontainer-build pinned as a development dependency and
 built with `uv run pycontainer build --config pyproject.toml --dry-run`. See
 the [uv guide](../docs/uv.md).
 
+### [Structure tests](./structure-tests/)
+
+A container-structure-test config for the FastAPI example image, run offline
+with `pycontainer test --config examples/structure-tests/tests.json`. See the
+[structure tests guide](../docs/structure-tests.md).
+
 ### [FastAPI Application](./fastapi-app/)
 
 A complete FastAPI web application showcasing all integration methods:
