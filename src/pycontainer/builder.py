@@ -4,7 +4,7 @@ from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from types import MemberDescriptorType
-from typing import Any, Optional, List, Dict, Tuple, Literal, overload
+from typing import Any, Callable, Optional, List, Dict, Tuple, Literal, overload
 from .config import (
     BuildConfig, MULTI_PLATFORM_SCAN_ERROR, canonical_registry, _is_generated_label,
     validate_exposed_ports,
@@ -612,13 +612,281 @@ def _verify_image_index(
     for image in images:
         _verify_platform_image(layers_dir, image, check_diff_ids)
 
+
+class StageDiagnostics:
+    """Metadata-only state collected during an opted-in stage build."""
+
+    SCHEMA_VERSION = 1
+    FINAL = "final"
+
+    def __init__(
+        self, config: BuildConfig, mode: Literal["on-failure", "always"],
+        *, python: Optional[str] = None,
+    ):
+        self.config = config
+        self.mode: Literal["on-failure", "always"] = mode
+        self.python = python
+        self._build_phase_finished = False
+        self._post_build_failure = False
+        # A matrix parent only aggregates per-Python children; it owns no stage records.
+        self.matrix = python is None and bool(config.python_versions)
+        self._variants: Dict[str, "StageDiagnostics"] = {}
+        self._active_variant: Optional[str] = None
+        if python is not None:
+            self.state: Dict[str, Any] = {
+                "python": python,
+                "status": "not reached",
+                "failure": None,
+            }
+        else:
+            self.state = {
+                "schemaVersion": self.SCHEMA_VERSION,
+                "mode": mode,
+                "status": "in-progress",
+                "failure": None,
+            }
+        if not self.matrix:
+            self.state["stages"] = []
+            self.state["finalImage"] = {
+                "status": "not reached",
+                "platforms": [],
+            }
+        self._stage_records = {}
+        self._stage_views = {}
+        self._final_views = {}
+        if self.matrix:
+            return
+        copies = {
+            stage.name: [
+                (index, spec)
+                for index, spec in enumerate(config.copy_from)
+                if spec.stage == stage.name
+            ]
+            for stage in config.stages
+        }
+        for platform in config.target_platforms():
+            for stage in config.stages:
+                if not copies[stage.name]:
+                    continue
+                record = {
+                    "name": stage.name,
+                    "base": self._redact(stage.base),
+                    "resolvedDigest": None,
+                    "platform": platform,
+                    "status": "not reached",
+                    "view": "not reached",
+                    "copyFrom": [
+                        {
+                            "index": index,
+                            "src": spec.src,
+                            "dest": spec.dest,
+                            "status": "not reached",
+                            "nearestPaths": [],
+                        }
+                        for index, spec in copies[stage.name]
+                    ],
+                }
+                self.state["stages"].append(record)
+                self._stage_records[(platform, stage.name)] = record
+
+    def should_report(self) -> bool:
+        return (
+            not self._post_build_failure
+            and (self.mode == "always" or self.state["status"] == "failed")
+        )
+
+    def _redact(self, message: str) -> str:
+        text = self.config.redact(message)
+        text = re.sub(
+            r"(?i)(authorization\s*:\s*)[^\r\n]+", r"\1<redacted>", text
+        )
+        text = re.sub(r"(?i)\bbearer\s+[^\s,;]+", "Bearer <redacted>", text)
+        text = re.sub(
+            r"(?i)((?:password|token)\s*[:=]\s*)[^\s,;&]+",
+            r"\1<redacted>",
+            text,
+        )
+        return re.sub(r"(?<=://)[^/@\s]+@", "<redacted>@", text)
+
+    def stage_started(self, platform: str, stage) -> None:
+        record = self._stage_records[(platform, stage.name)]
+        record["status"] = "resolving"
+
+    def stage_resolved(self, platform: str, image) -> None:
+        record = self._stage_records[(platform, image.name)]
+        record["resolvedDigest"] = image.digest
+        record["platform"] = "/".join(
+            image.platform[key]
+            for key in ("os", "architecture", "variant")
+            if key in image.platform
+        )
+        record["status"] = "resolved"
+
+    def stage_view(self, platform: str, stage_name: str, view) -> None:
+        self._stage_views[(platform, stage_name)] = view
+        record = self._stage_records[(platform, stage_name)]
+        record["view"] = "available"
+
+    def copy_outcome(
+        self, platform: str, stage_name: str, copy_index: int, status: str
+    ) -> None:
+        record = self._stage_records[(platform, stage_name)]
+        item = next(copy for copy in record["copyFrom"] if copy["index"] == copy_index)
+        item["status"] = status
+        if status == "no-match":
+            view = self._stage_views.get((platform, stage_name))
+            if view is not None:
+                item["nearestPaths"] = view.nearest(item["src"])
+
+    def copy_conflict(self, platform: str, copy_index: int) -> None:
+        for (record_platform, _stage), record in self._stage_records.items():
+            if record_platform != platform:
+                continue
+            item = next(
+                (copy for copy in record["copyFrom"] if copy["index"] == copy_index),
+                None,
+            )
+            if item is not None:
+                item["status"] = "conflict"
+                return
+
+    def final_layout_started(self, platforms: List[str]) -> None:
+        final = self.state["finalImage"]
+        final["status"] = "writing"
+        final["platforms"] = [
+            {"platform": platform, "digest": None, "status": "not reached"}
+            for platform in platforms
+        ]
+
+    def final_layout_written(self, images: List[PlatformImage]) -> None:
+        final = self.state["finalImage"]
+        final["status"] = "written"
+        final["platforms"] = []
+        for image in images:
+            platform = "/".join(
+                image.platform[key]
+                for key in ("os", "architecture", "variant")
+                if key in image.platform
+            )
+            entry = {
+                "platform": platform,
+                "digest": image.manifest_digest,
+                "status": "available",
+            }
+            final["platforms"].append(entry)
+            try:
+                from .layer_inspect import merge_layers
+
+                filesystem = merge_layers([
+                    (Path(layer.tar_path), layer.media_type) for layer in image.layers
+                ])
+            except (OSError, ValueError, RuntimeError) as error:
+                entry["status"] = "inspection failed"
+                entry["message"] = self._redact(str(error))
+            else:
+                self._final_views[platform] = filesystem
+        self.state["status"] = "succeeded"
+
+    def for_python(self, version: str, config: BuildConfig) -> "StageDiagnostics":
+        """Return the diagnostics scope for one Python matrix child."""
+        child = StageDiagnostics(config, self.mode, python=version)
+        self._variants[version] = child
+        return child
+
+    def variant_started(self, version: str) -> None:
+        self._active_variant = version
+        self._variants[version].state["status"] = "in-progress"
+
+    def variant_finished(self, version: str) -> None:
+        child = self._variants[version]
+        if child.state["status"] == "in-progress":
+            child.state["status"] = "succeeded"
+        self._active_variant = None
+
+    def fail(self, error: BaseException) -> None:
+        if self._build_phase_finished:
+            self._post_build_failure = True
+            return
+        self.state["status"] = "failed"
+        self.state["failure"] = {
+            "type": type(error).__name__,
+            "message": self._redact(str(error)),
+        }
+        if self.matrix:
+            if self._active_variant is not None:
+                self._variants[self._active_variant].fail(error)
+                self._active_variant = None
+            return
+        for stage in self.state["stages"]:
+            if stage["status"] == "resolving":
+                stage["status"] = "failed"
+        if self.state["finalImage"]["status"] == "writing":
+            self.state["finalImage"]["status"] = "failed"
+
+    def succeed(self) -> None:
+        if self.state["status"] == "in-progress":
+            self.state["status"] = "succeeded"
+        self._build_phase_finished = True
+
+    def build_phase_finished(self) -> None:
+        self._build_phase_finished = True
+        if self.state["status"] == "in-progress":
+            self.state["status"] = "succeeded"
+
+    def to_dict(self) -> Dict[str, Any]:
+        report = copy.deepcopy(self.state)
+        if self.matrix:
+            report["variants"] = [child.to_dict() for child in self._variants.values()]
+        return report
+
+    def stage_views(self):
+        return self._stage_views
+
+    def final_views(self):
+        return self._final_views
+
+    def browser_targets(self) -> List[Tuple[str, str, Optional[str], Any]]:
+        """``(name, platform, digest, view)`` per browsable view; ``view`` is None when not reached.
+
+        Matrix children qualify names as ``py<version>/<stage>`` and ``py<version>/final``.
+        """
+        if self.matrix:
+            return [
+                (f"py{version}/{name}", platform, digest, view)
+                for version, child in self._variants.items()
+                for name, platform, digest, view in child.browser_targets()
+            ]
+        targets: List[Tuple[str, str, Optional[str], Any]] = [
+            (record["name"], record["platform"], record["resolvedDigest"],
+             self._stage_views.get(key))
+            for key, record in self._stage_records.items()
+        ]
+        platforms = self.state["finalImage"]["platforms"]
+        targets.extend(
+            (self.FINAL, item["platform"], item["digest"],
+             self._final_views.get(item["platform"]))
+            for item in platforms
+        )
+        if not platforms:
+            targets.append((self.FINAL, "", None, None))
+        return targets
+
+
 class ImageBuilder:
-    def __init__(self, config: BuildConfig, *, output_files=()):
+    def __init__(
+        self, config: BuildConfig, *, output_files=(),
+        stage_diagnostics_mode: Optional[Literal["on-failure", "always"]] = None,
+        stage_diagnostics: Optional[StageDiagnostics] = None,
+    ):
         """``output_files`` are files this build writes, never inputs, even inside the context."""
         self._base_config_blobs=set()
         config.validate_build_platforms()
         config.validate_metadata()
         config.validate_healthcheck()
+        self.stage_diagnostics = stage_diagnostics or (
+            StageDiagnostics(config, stage_diagnostics_mode)
+            if stage_diagnostics_mode is not None else None
+        )
         self._history = (
             BuildHistory(config.history_dir)
             if config.record_history and not config.dry_run
@@ -938,8 +1206,12 @@ class ImageBuilder:
                         self._python_matrix=PythonMatrixBuilder(
                             self.config, history_timer=self._history_timer,
                             release_notes_snapshot=self.release_notes_labels,
+                            stage_diagnostics=self.stage_diagnostics,
                         )
-                        return self._python_matrix.build()
+                        result = self._python_matrix.build()
+                        if self.stage_diagnostics:
+                            self.stage_diagnostics.build_phase_finished()
+                        return result
                     logger.info("DRY RUN: Would build image %s", self.config.redact(self.config.tag))
                     self._show_build_plan()
                     return self.config.tag
@@ -953,14 +1225,19 @@ class ImageBuilder:
                     self._python_matrix=PythonMatrixBuilder(
                         self.config, history_timer=self._history_timer,
                         release_notes_snapshot=self.release_notes_labels,
+                        stage_diagnostics=self.stage_diagnostics,
                     )
                     result=self._python_matrix.build()
+                    if self.stage_diagnostics:
+                        self.stage_diagnostics.build_phase_finished()
                 else:
                     with output_directory_lock(self.config.output_dir):
                         security_fragments=render_security_fragments(
                             self.config.security, self.config.context_dir
                         )
                         result = self._build_image()
+                        if self.stage_diagnostics:
+                            self.stage_diagnostics.build_phase_finished()
                         if self.config.scan:
                             from .scanning import scanned_image
 
@@ -1021,6 +1298,8 @@ class ImageBuilder:
             self._preflight_root_extras()
         if len(platforms)>1:
             self._build_multi_platform(output, layers_dir, refs_dir, platforms)
+            if self.stage_diagnostics:
+                self.stage_diagnostics.final_layout_written(self.platform_images)
             self._write_provenance(output)
             return self.config.tag
 
@@ -1031,6 +1310,8 @@ class ImageBuilder:
         if self.config.analyze_layers:
             self._write_layer_analysis(output, [image])
 
+        if self.stage_diagnostics:
+            self.stage_diagnostics.final_layout_started(platforms)
         oci_layout=build_oci_layout()
         _atomic_write_bytes(
             output/'oci-layout',
@@ -1061,6 +1342,8 @@ class ImageBuilder:
         self.layers=image.layers
         self.index_digest=None
         self.platform_images=[image]
+        if self.stage_diagnostics:
+            self.stage_diagnostics.final_layout_written(self.platform_images)
 
         if getattr(self.config, 'generate_sbom', False):
             sbom_path=output/'sbom.json'
@@ -1205,6 +1488,8 @@ class ImageBuilder:
         if self.config.analyze_layers:
             self._write_layer_analysis(output, images)
 
+        if self.stage_diagnostics:
+            self.stage_diagnostics.final_layout_started(platforms)
         _atomic_write_bytes(
             output/'oci-layout',
             json.dumps(build_oci_layout(),separators=(',',':')).encode(),
@@ -3341,45 +3626,51 @@ class ImageBuilder:
                     parents.add(parent)
         return sorted(parents)
 
-    @staticmethod
-    def _check_copy_destinations(filesystem, entries) -> None:
+    def _check_copy_destinations(self, filesystem, entries) -> None:
         from .stages import DIRECTORY, SYMLINK, StageError
 
         for entry in entries:
-            path = entry.destination.lstrip("/")
-            parts = path.split("/")
-            for index in range(1, len(parts)):
-                ancestor = "/".join(parts[:index])
-                node = filesystem.lookup(ancestor)
-                if node is None:
+            try:
+                path = entry.destination.lstrip("/")
+                parts = path.split("/")
+                for index in range(1, len(parts)):
+                    ancestor = "/".join(parts[:index])
+                    node = filesystem.lookup(ancestor)
+                    if node is None:
+                        continue
+                    if node.entry.kind == SYMLINK:
+                        raise StageError(
+                            f"copy_from[{entry.copy_index}] destination {entry.destination} "
+                            f"is beneath symlink /{ancestor} in the base/dependency image."
+                        )
+                    if node.entry.kind != "dir":
+                        raise StageError(
+                            f"copy_from[{entry.copy_index}] destination {entry.destination} "
+                            f"is beneath non-directory /{ancestor} in the base/dependency image."
+                        )
+                existing = filesystem.lookup(path)
+                if existing is None:
                     continue
-                if node.entry.kind == SYMLINK:
+                incoming_dir = entry.kind == DIRECTORY
+                existing_dir = existing.entry.kind == "dir"
+                if incoming_dir != existing_dir:
                     raise StageError(
                         f"copy_from[{entry.copy_index}] destination {entry.destination} "
-                        f"is beneath symlink /{ancestor} in the base/dependency image."
+                        f"changes existing type from {existing.entry.kind} to {entry.kind}."
                     )
-                if node.entry.kind != "dir":
+                if not incoming_dir and existing.entry.kind not in (
+                    "file", "hardlink", "symlink"
+                ):
                     raise StageError(
                         f"copy_from[{entry.copy_index}] destination {entry.destination} "
-                        f"is beneath non-directory /{ancestor} in the base/dependency image."
+                        f"changes unsupported existing type {existing.entry.kind}."
                     )
-            existing = filesystem.lookup(path)
-            if existing is None:
-                continue
-            incoming_dir = entry.kind == DIRECTORY
-            existing_dir = existing.entry.kind == "dir"
-            if incoming_dir != existing_dir:
-                raise StageError(
-                    f"copy_from[{entry.copy_index}] destination {entry.destination} "
-                    f"changes existing type from {existing.entry.kind} to {entry.kind}."
-                )
-            if not incoming_dir and existing.entry.kind not in (
-                "file", "hardlink", "symlink"
-            ):
-                raise StageError(
-                    f"copy_from[{entry.copy_index}] destination {entry.destination} "
-                    f"changes unsupported existing type {existing.entry.kind}."
-                )
+            except StageError:
+                if self.stage_diagnostics:
+                    self.stage_diagnostics.copy_conflict(
+                        self._target_platform, entry.copy_index
+                    )
+                raise
 
     def _copy_cached_layer(self, layers_dir: Path, key: str):
         cached = (
@@ -3508,7 +3799,10 @@ class ImageBuilder:
         lower_layers: List[OCILayer],
         lower_diff_ids: List[str],
     ):
-        from .stages import check_destination_conflicts, read_entries, resolve_stage
+        from .stages import (
+            DestinationConflictError, check_destination_conflicts, read_entries,
+            resolve_stage,
+        )
 
         stage_images = {}
         platform_images = {}
@@ -3520,6 +3814,8 @@ class ImageBuilder:
             for stage in self.config.stages:
                 if stage.name not in copies_by_stage:
                     continue
+                if self.stage_diagnostics:
+                    self.stage_diagnostics.stage_started(platform, stage)
                 policy = self.config.base_image_trust
                 registry, repository, _ = parse_image_reference(stage.base)
                 if policy is not None and canonical_repository(
@@ -3541,14 +3837,49 @@ class ImageBuilder:
                 )
                 stage_images[stage.name] = image
                 platform_images[stage.name] = image.manifest_digest
+                if self.stage_diagnostics:
+                    self.stage_diagnostics.stage_resolved(platform, image)
+                view_observer: Optional[Callable[[Any], None]] = None
+                copy_observer: Optional[Callable[[int, str], None]] = None
+                diagnostics = self.stage_diagnostics
+                if diagnostics is not None:
+                    observe_stage_view = diagnostics.stage_view
+                    observe_copy = diagnostics.copy_outcome
+
+                    def _observe_view(
+                        view, stage_name=stage.name,
+                        observer=observe_stage_view, target_platform=platform,
+                    ):
+                        observer(target_platform, stage_name, view)
+
+                    def _observe_copy(
+                        copy_index, status, stage_name=stage.name,
+                        observer=observe_copy, target_platform=platform,
+                    ):
+                        observer(
+                            target_platform, stage_name, copy_index, status
+                        )
+
+                    view_observer = _observe_view
+                    copy_observer = _observe_copy
                 copied = stack.enter_context(
                     read_entries(
-                        image, copies_by_stage[stage.name], spool_dir=layers_dir
+                        image,
+                        copies_by_stage[stage.name],
+                        spool_dir=layers_dir,
+                        view_observer=view_observer,
+                        copy_observer=copy_observer,
                     )
                 )
                 all_entries.extend(copied.entries)
             all_entries.sort(key=lambda entry: entry.copy_index)
-            check_destination_conflicts(all_entries)
+            try:
+                check_destination_conflicts(all_entries)
+            except DestinationConflictError as error:
+                if self.stage_diagnostics:
+                    for copy_index in error.copy_indices:
+                        self.stage_diagnostics.copy_conflict(platform, copy_index)
+                raise
             lower_filesystem = self._merged_lower_filesystem(
                 lower_layers, lower_diff_ids
             )

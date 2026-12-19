@@ -1140,6 +1140,11 @@ error handling, and custom-directory inspection.
 - `--no-reproducible` — Disable deterministic builds
 - `--analyze-layers` — Write `layer-analysis.json` with per-layer sizes,
   repeated content and predicted squash savings
+- `--debug-stages[=on-failure|always]` — Report copy-only stage resolution,
+  copy selection and final-layout milestones; the bare flag means
+  `on-failure`. `--debug-dir PATH` writes `PATH/stage-report.json`. TTYs offer a
+  metadata-only browser with no shell, execution, resume, or file contents; see
+  [debugging stages](docs/multi-stage.md#debugging-stages)
 - `--squash` — Opt in to merging the layers pycontainer creates (dependencies
   and application) into one layer; base-image layers are never squashed
 

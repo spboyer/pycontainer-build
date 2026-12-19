@@ -1,4 +1,5 @@
 import io
+import json
 import logging
 import os
 import subprocess
@@ -9,6 +10,7 @@ import pytest
 
 from pycontainer import cli, effective_config
 from pycontainer.builder import ImageBuilder
+from pycontainer.builder import StageDiagnostics
 from pycontainer.security import KUBERNETES_FRAGMENT, render_security_fragments
 
 
@@ -175,6 +177,241 @@ def test_normal_build_keeps_built_output(monkeypatch, capsys):
     _run_cli(monkeypatch, ["build", "--tag", "registry.example/team/app:v1"])
 
     assert capsys.readouterr().out == "Built: registry.example/team/app:v1\n"
+
+
+class _ScriptedInput(io.StringIO):
+    def __init__(self, value="", interrupt=False):
+        super().__init__(value)
+        self.interrupt = interrupt
+
+    def isatty(self):
+        return True
+
+    def readline(self, *args, **kwargs):
+        if self.interrupt:
+            raise KeyboardInterrupt
+        return super().readline(*args, **kwargs)
+
+
+def _debug_builder(monkeypatch, *, error=None):
+    class FakeImageBuilder:
+        def __init__(self, config, **options):
+            self.config = config
+            mode = options.get("stage_diagnostics_mode")
+            self.stage_diagnostics = (
+                StageDiagnostics(config, mode) if mode is not None else None
+            )
+
+        def build(self):
+            if error:
+                raise error
+            return "registry.example/team/app:v1"
+
+    monkeypatch.setattr(cli, "ImageBuilder", FakeImageBuilder)
+
+
+def test_debug_stages_absent_preserves_output_and_creates_no_report(
+    tmp_path, monkeypatch, capsys
+):
+    _debug_builder(monkeypatch)
+
+    _run_cli(monkeypatch, ["build", "--tag", "demo:local"])
+
+    captured = capsys.readouterr()
+    assert captured.out == "Built: registry.example/team/app:v1\n"
+    assert captured.err == ""
+    assert not (tmp_path / "debug").exists()
+
+
+def test_debug_stages_non_tty_writes_json_and_preserves_failure(
+    tmp_path, monkeypatch, capsys
+):
+    failure = SystemExit(7)
+    _debug_builder(monkeypatch, error=failure)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+
+    with pytest.raises(SystemExit) as raised:
+        _run_cli(monkeypatch, [
+            "build",
+            "--tag", "demo:local",
+            "--debug-stages=on-failure",
+            "--debug-dir", str(tmp_path / "debug"),
+        ])
+
+    assert raised.value.code == 7
+    report = json.loads(
+        (tmp_path / "debug" / "stage-report.json").read_text(encoding="utf-8")
+    )
+    assert report["schemaVersion"] == 1
+    assert report["status"] == "failed"
+    assert report["failure"] == {"type": "SystemExit", "message": "7"}
+    assert report["stages"] == []
+    assert report["finalImage"] == {"status": "not reached", "platforms": []}
+    assert "Stage browser" not in capsys.readouterr().out
+
+
+def test_debug_stages_always_reports_success_without_failure(
+    tmp_path, monkeypatch, capsys
+):
+    _debug_builder(monkeypatch)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+
+    _run_cli(monkeypatch, [
+        "build",
+        "--tag", "demo:local",
+        "--debug-stages=always",
+        "--debug-dir", str(tmp_path / "debug"),
+    ])
+
+    report = json.loads(
+        (tmp_path / "debug" / "stage-report.json").read_text(encoding="utf-8")
+    )
+    assert report["status"] == "succeeded"
+    assert report["failure"] is None
+    assert "Stage diagnostics: build succeeded" in capsys.readouterr().err
+
+
+def test_debug_report_replaces_symlink_without_following(tmp_path, monkeypatch):
+    _debug_builder(monkeypatch)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    debug = tmp_path / "debug"
+    debug.mkdir()
+    target = tmp_path / "victim.txt"
+    target.write_text("untouched", encoding="utf-8")
+    report_path = debug / "stage-report.json"
+    try:
+        report_path.symlink_to(target)
+    except OSError:
+        pytest.skip("symlink creation is not permitted")
+
+    _run_cli(monkeypatch, [
+        "build", "--tag", "demo:local", "--debug-stages=always",
+        "--debug-dir", str(debug),
+    ])
+
+    assert target.read_text(encoding="utf-8") == "untouched"
+    assert not report_path.is_symlink()
+    assert json.loads(report_path.read_text(encoding="utf-8"))["status"] == "succeeded"
+    assert list(debug.iterdir()) == [report_path]
+
+
+@pytest.mark.parametrize("error, code", [(None, None), (SystemExit(7), 7)])
+def test_debug_report_write_failure_keeps_build_exit_status(
+    error, code, tmp_path, monkeypatch, capsys
+):
+    _debug_builder(monkeypatch, error=error)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    debug = tmp_path / "debug"
+    (debug / "stage-report.json").mkdir(parents=True)
+    argv = [
+        "build", "--tag", "demo:local", "--debug-stages=always",
+        "--debug-dir", str(debug),
+    ]
+
+    if code is None:
+        _run_cli(monkeypatch, argv)
+    else:
+        with pytest.raises(SystemExit) as raised:
+            _run_cli(monkeypatch, argv)
+        assert raised.value.code == code
+
+    err = capsys.readouterr().err
+    assert "warning: could not write stage diagnostics report" in err
+    assert "is not a regular file or symlink" in err
+    assert list(debug.iterdir()) == [debug / "stage-report.json"]
+
+
+def test_debug_stages_bare_flag_means_on_failure(tmp_path, monkeypatch, capsys):
+    _debug_builder(monkeypatch)
+
+    _run_cli(monkeypatch, [
+        "build", "--tag", "demo:local", "--debug-stages",
+        "--debug-dir", str(tmp_path / "debug"),
+    ])
+
+    assert not (tmp_path / "debug").exists()
+    assert "Stage diagnostics:" not in capsys.readouterr().err
+
+
+def test_debug_stages_tty_offers_read_only_browser(monkeypatch, capsys):
+    _debug_builder(monkeypatch)
+    monkeypatch.setattr(sys, "stdin", _ScriptedInput("stages\nhelp\nexit\n"))
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+
+    _run_cli(monkeypatch, [
+        "build", "--tag", "demo:local", "--debug-stages=always",
+    ])
+
+    output = capsys.readouterr().out
+    assert "Stage browser (metadata only)" in output
+    assert "File contents are unavailable" in output
+    assert "final (not reached)" in output
+
+
+def test_debug_stages_ctrl_c_at_prompt_exits_130(monkeypatch, capsys):
+    _debug_builder(monkeypatch)
+    monkeypatch.setattr(sys, "stdin", _ScriptedInput(interrupt=True))
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+
+    with pytest.raises(SystemExit) as raised:
+        _run_cli(monkeypatch, [
+            "build", "--tag", "demo:local", "--debug-stages=always",
+        ])
+
+    assert raised.value.code == 130
+    assert "Stage browser" in capsys.readouterr().out
+
+
+def test_debug_stages_ctrl_c_while_rendering_exits_130(monkeypatch):
+    _debug_builder(monkeypatch)
+    monkeypatch.setattr(
+        cli, "_render_stage_diagnostics",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+
+    with pytest.raises(SystemExit) as raised:
+        _run_cli(monkeypatch, [
+            "build", "--tag", "demo:local", "--debug-stages=always",
+        ])
+
+    assert raised.value.code == 130
+
+
+def test_debug_stage_failure_redacts_messages_and_auth_headers(
+    tmp_path, monkeypatch
+):
+    config_path = tmp_path / "pycontainer.toml"
+    config_path.write_text(
+        '[build]\n'
+        '[build.build_args]\nTOKEN = "build-secret"\n'
+    )
+    _debug_builder(
+        monkeypatch,
+        error=RuntimeError(
+            "Authorization: Bearer auth-secret token=build-secret "
+            "https://user:registry-secret@example.test/v2"
+        ),
+    )
+
+    with pytest.raises(SystemExit) as raised:
+        _run_cli(monkeypatch, [
+            "build", "--config", str(config_path),
+            "--build-arg", "TOKEN=build-secret",
+            "--debug-stages",
+            "--debug-dir", str(tmp_path / "debug"),
+        ])
+    assert raised.value.code == 2
+
+    report = json.loads(
+        (tmp_path / "debug" / "stage-report.json").read_text(encoding="utf-8")
+    )
+    message = report["failure"]["message"]
+    assert "build-secret" not in message
+    assert "auth-secret" not in message
+    assert "registry-secret" not in message
+    assert "<redacted>" in message
 
 
 def test_dry_run_rejects_invalid_push_target_without_mutation(

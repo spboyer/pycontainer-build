@@ -18,6 +18,7 @@ import hashlib
 import importlib
 import json
 import posixpath
+import re
 import shutil
 import tarfile
 import tempfile
@@ -72,6 +73,14 @@ ClientFactory = Callable[[str, str, Optional[Dict[str, str]]], Any]
 
 class StageError(ValueError):
     """Raised when a stage image cannot be resolved or read safely."""
+
+
+class DestinationConflictError(StageError):
+    """A stage copy collision involving known copy_from entries."""
+
+    def __init__(self, message: str, copy_indices: Tuple[int, ...]):
+        super().__init__(message)
+        self.copy_indices = copy_indices
 
 
 @dataclass(frozen=True)
@@ -144,6 +153,32 @@ class StageCopy:
 
     def __exit__(self, *_exc) -> None:
         self.close()
+
+
+@dataclass(frozen=True)
+class StageEntry:
+    """Metadata-only entry exposed from an already scanned stage view."""
+
+    path: str
+    kind: str
+    mode: int
+    uid: int
+    gid: int
+    mtime: int
+    size: int
+    link: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "path": self.path,
+            "type": self.kind,
+            "mode": f"{self.mode:04o}",
+            "uid": self.uid,
+            "gid": self.gid,
+            "mtime": self.mtime,
+            "size": self.size,
+            **({"linkTarget": self.link} if self.link else {}),
+        }
 
 
 def _stage_label(name: str, reference: str) -> str:
@@ -521,6 +556,84 @@ class _View:
                 raise StageError(f"{what}: parent /{current} is not a directory.")
 
 
+class StageView:
+    """Read-only metadata accessor for the exact stage view used by copy_from."""
+
+    def __init__(self, view: _View):
+        self._view = view
+
+    @staticmethod
+    def _normalize(path: str) -> str:
+        path = path.strip("/")
+        if not path:
+            return ""
+        parts = path.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            raise StageError(f"Stage path {path!r} is not normalized.")
+        return "/".join(parts)
+
+    def _entry(self, path: str, node: _Node) -> StageEntry:
+        return StageEntry(
+            path="/" + path if path else "/",
+            kind=node.kind,
+            mode=node.mode,
+            uid=node.uid,
+            gid=node.gid,
+            mtime=node.mtime,
+            size=node.size,
+            link=node.link,
+        )
+
+    def stat(self, path: str) -> Optional[StageEntry]:
+        normalized = self._normalize(path)
+        if not normalized:
+            return StageEntry("/", DIRECTORY, _IMPLICIT_DIRECTORY_MODE, 0, 0, 0, 0)
+        node = self._view.nodes.get(normalized)
+        return self._entry(normalized, node) if node is not None else None
+
+    def list(self, path: str = "/") -> List[StageEntry]:
+        normalized = self._normalize(path)
+        if normalized and not self._view.is_directory(normalized):
+            raise StageError(f"Stage path /{normalized} is not a directory.")
+        return [
+            self._entry(_join(normalized, name), self._view.nodes[_join(normalized, name)])
+            for name in sorted(self._view.children.get(normalized, ()))
+        ]
+
+    def glob(self, pattern: str) -> List[StageEntry]:
+        normalized = pattern.strip("/")
+        return [
+            self._entry(path, node)
+            for path, node in sorted(self._view.nodes.items())
+            if fnmatch.fnmatchcase(path, normalized)
+        ]
+
+    def nearest(self, source: str, limit: int = 10) -> List[str]:
+        stripped = source.strip("/")
+        parent, _, basename = stripped.rpartition("/")
+        literal = re.sub(r"[\*\?\[].*$", "", basename)
+
+        def score(path: str) -> Tuple[int, int, int]:
+            candidate_parent, _, candidate_base = path.rpartition("/")
+            return (
+                int(candidate_base == basename),
+                int(
+                    bool(parent)
+                    and (path == parent or candidate_parent.startswith(parent))
+                ),
+                len(posixpath.commonprefix([basename, candidate_base]))
+                + len(posixpath.commonprefix([literal, candidate_base])),
+            )
+
+        ranked = sorted(
+            self._view.nodes,
+            key=lambda path: (*score(path), -len(path)),
+            reverse=True,
+        )
+        selected = [path for path in ranked if any(score(path))]
+        return ["/" + path for path in selected[:limit]]
+
+
 def _member_node(
     member: tarfile.TarInfo, layer_index: int, ordinal: int, view: _View, what: str
 ) -> _Node:
@@ -812,10 +925,11 @@ def check_destination_conflicts(entries: Sequence[CopyEntry]) -> None:
     for entry in entries:
         previous = by_destination.get(entry.destination)
         if previous is not None:
-            raise StageError(
+            raise DestinationConflictError(
                 f"copy_from[{previous.copy_index}] ({previous.stage}:{previous.source}) and "
                 f"copy_from[{entry.copy_index}] ({entry.stage}:{entry.source}) both write "
-                f"{entry.destination}."
+                f"{entry.destination}.",
+                (previous.copy_index, entry.copy_index),
             )
         by_destination[entry.destination] = entry
     for entry in entries:
@@ -823,9 +937,10 @@ def check_destination_conflicts(entries: Sequence[CopyEntry]) -> None:
         while ancestor not in ("/", ""):
             blocker = by_destination.get(ancestor)
             if blocker is not None and blocker.kind != DIRECTORY:
-                raise StageError(
+                raise DestinationConflictError(
                     f"copy_from[{blocker.copy_index}] writes non-directory {ancestor}, "
-                    f"but copy_from[{entry.copy_index}] writes {entry.destination} beneath it."
+                    f"but copy_from[{entry.copy_index}] writes {entry.destination} beneath it.",
+                    (blocker.copy_index, entry.copy_index),
                 )
             ancestor = posixpath.dirname(ancestor)
 
@@ -876,6 +991,9 @@ def read_entries(
     image: StageImage,
     copies: Sequence[Tuple[int, CopyFromConfig]],
     spool_dir: Optional[Path] = None,
+    *,
+    view_observer: Optional[Callable[[StageView], None]] = None,
+    copy_observer: Optional[Callable[[int, str], None]] = None,
 ) -> StageCopy:
     """Select, validate and spool the ``copy_from`` entries that read ``image``.
 
@@ -889,20 +1007,28 @@ def read_entries(
         if spec.stage != image.name:
             raise ValueError(f"copy_from[{copy_index}] reads stage {spec.stage!r}, not {image.name!r}.")
     view, member_names = _scan(image)
+    if view_observer is not None:
+        view_observer(StageView(view))
     plans = []
     total = 0
     for copy_index, spec in copies:
-        selection = _select(view, copy_index, spec, image.label)
-        for source in selection.order:
-            node, kind, link_target, mode = _plan_entry(view, selection, source, image.label)
-            if kind == FILE:
-                total += node.size
-                if total > MAX_STAGE_COPY_BYTES:
-                    raise StageError(
-                        f"{image.label} copied content exceeds {MAX_STAGE_COPY_BYTES} bytes."
-                    )
-            plans.append((selection, source, node, kind, link_target, mode))
-
+        try:
+            selection = _select(view, copy_index, spec, image.label)
+            for source in selection.order:
+                node, kind, link_target, mode = _plan_entry(view, selection, source, image.label)
+                if kind == FILE:
+                    total += node.size
+                    if total > MAX_STAGE_COPY_BYTES:
+                        raise StageError(
+                            f"{image.label} copied content exceeds {MAX_STAGE_COPY_BYTES} bytes."
+                        )
+                plans.append((selection, source, node, kind, link_target, mode))
+        except StageError as error:
+            if copy_observer is not None:
+                copy_observer(
+                    copy_index, "no-match" if "matched nothing" in str(error) else "error"
+                )
+            raise
     wanted = {}
     for _selection, _source, node, kind, _link, _mode in plans:
         if kind == FILE and node.content is not None:
@@ -929,7 +1055,16 @@ def read_entries(
             for selection, source, node, kind, link_target, mode in plans
         ]
         check_destination_conflicts(entries)
+    except DestinationConflictError as error:
+        shutil.rmtree(spool, ignore_errors=True)
+        if copy_observer is not None:
+            for copy_index in error.copy_indices:
+                copy_observer(copy_index, "conflict")
+        raise
     except BaseException:
         shutil.rmtree(spool, ignore_errors=True)
         raise
+    if copy_observer is not None:
+        for copy_index, _spec in copies:
+            copy_observer(copy_index, "copied")
     return StageCopy(entries, spool)
