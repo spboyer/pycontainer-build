@@ -147,13 +147,6 @@ retention policy (`GITHUB_RETENTION_DAYS` while a job runs), and authorized
 users can delete them earlier. Offline builds have no remote GitHub log. A CLI
 or UI retrieval failure is not proof that logs were saved elsewhere.
 
-The Squad workflows also pin checkout v7.0.1 and github-script v9. Checkout v7
-blocks unsafe fork checkouts on `pull_request_target` and `workflow_run`; the
-heartbeat intentionally checks out the base ref without a `ref` override.
-GitHub-script v9 no longer supports `require('@actions/github')`: scripts use
-the injected `github` client (or `getOctokit` for additional clients), while
-Node built-ins such as `require('fs')` remain supported.
-
 ## Package releases
 
 The MIT-licensed core is published on `v*.*.*` tags via PyPI Trusted Publishing,
