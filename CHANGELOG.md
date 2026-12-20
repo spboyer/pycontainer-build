@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented here.
 
+## 0.7.1 - 2026-12-20
+
+### Fixed
+
+- Dependency staging from a `uv tool install` or `uvx` environment, which does
+  not include pip, now stops with an actionable error instead of a Python
+  traceback (#344). Before pulling the base image, `build` checks that the
+  builder's Python can import pip using the same isolated interpreter flags as
+  the real install. If it cannot, the CLI prints the fix (`uv tool install
+  --with pip pycontainer-build`, `uvx --with pip ...`, or turn off
+  `include_deps`) once on stderr and exits 2. Builds and dry runs that do not
+  stage dependencies skip the check.
+
+### Documentation
+
+- The uv guide, README, quickstart and configuration templates guide show
+  `--with pip` for uv tool and uvx installs that stage dependencies, including
+  the `fastapi` and `flask` templates, which enable staging by default. The
+  core package still has no runtime dependencies.
+
 ## 0.7.0 - 2026-12-18
 
 ### Added

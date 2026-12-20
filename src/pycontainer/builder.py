@@ -328,6 +328,7 @@ from .dependencies import (
     _LOCKFILE_STAGING_PREFIX,
     PipConfigurationSnapshotError,
     create_console_entrypoints,
+    ensure_pip_available,
     install_locked_requirements,
     install_requirements,
     reject_credentialed_direct_urls,
@@ -1193,6 +1194,8 @@ class ImageBuilder:
                         kind, value = self._dependency_source()
                     except FileNotFoundError:
                         kind = value = None
+                    if kind is not None and not self.dry_run:
+                        ensure_pip_available()
                     if kind == "lock":
                         assert isinstance(value, Path)
                         preflight_lockfile(

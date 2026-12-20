@@ -605,9 +605,11 @@ def test_static_url_build_without_pip_fails_explicitly(tmp_path):
     )
     install = _run_without_pip("install")
 
-    assert build.returncode != 0
-    assert "requires pip" in build.stderr + build.stdout
-    assert "requires pip" in install.stdout, install.stderr
+    assert build.returncode == 2
+    assert "cannot import pip" in build.stderr
+    assert "uv tool install --with pip pycontainer-build" in build.stderr
+    assert "Traceback" not in build.stderr
+    assert "cannot import pip" in install.stdout, install.stderr
 
 
 def test_wheelhouse_installs_require_locked_mode(tmp_path):

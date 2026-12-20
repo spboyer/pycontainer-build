@@ -13,7 +13,7 @@ from .build_args import ARGUMENT_NAME, known_argument_values, redact_values, res
 from .effective_config import (
     ConfigValidationError, NOT_PERFORMED, config_warnings, resolve_build_config,
 )
-from .dependencies import UnsupportedLibcError
+from .dependencies import MissingPipError, UnsupportedLibcError
 from .framework import FrameworkDetectionError
 from .lockfiles import LOCKFILE_KINDS
 from .project import CONDA_FILES, MissingRequirementsFileError, ProjectMetadataError
@@ -1282,6 +1282,10 @@ def main():
             _exit_with_message(
                 parser, f"Build history error: {cfg.redact(str(exc))}\n", 1,
                 suppress_context=cfg._needs_build_argument_redaction(),
+            )
+        except MissingPipError as exc:
+            _exit_with_message(
+                parser, f"error: {cfg.redact(str(exc))}\n", 2, suppress_context=True,
             )
         except (
             FrameworkDetectionError, ProjectMetadataError, MissingRequirementsFileError,

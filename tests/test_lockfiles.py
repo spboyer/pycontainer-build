@@ -2277,6 +2277,7 @@ def test_locked_build_rejects_unverified_base_before_pip(
         return [], base_config
 
     monkeypatch.setattr(builder, "_pull_base_image", pull)
+    monkeypatch.setattr("pycontainer.builder.ensure_pip_available", lambda: None)
     monkeypatch.setattr(
         "pycontainer.dependencies.subprocess.Popen",
         lambda *args, **kwargs: pytest.fail("pip ran before validating the base image"),
@@ -2542,6 +2543,7 @@ feature = [{ name = "feature-dep", marker = "sys_platform == 'linux'" }]
             return popen(command, *args, **kwargs)
 
         monkeypatch.setattr(subprocess, "Popen", record_pip)
+        monkeypatch.setattr("pycontainer.builder.ensure_pip_available", lambda: None)
 
     if missing_transitive:
         with pytest.raises(LockfileError, match="feature-dep.*missing-dep"):

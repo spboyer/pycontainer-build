@@ -154,6 +154,37 @@ class PipConfigurationSnapshotError(Exception):
     """The cached install's pip configuration could not be safely frozen."""
 
 
+class MissingPipError(RuntimeError):
+    """The builder's Python cannot import pip, so dependencies cannot be staged."""
+
+
+_PIP_PROBE_TIMEOUT_SECONDS = 60
+MISSING_PIP_MESSAGE = (
+    "Dependency staging needs pip in the builder's Python environment, but "
+    "`{python}` cannot import pip. uv tool and uvx environments do not include "
+    "pip by default. Fix it with one of:\n"
+    "  uv tool install --with pip pycontainer-build\n"
+    "  uvx --with pip --from pycontainer-build pycontainer-build build ...\n"
+    "or install pip into that Python environment, or turn off dependency "
+    "staging (remove --include-deps or set include_deps = false)."
+)
+
+
+def ensure_pip_available() -> None:
+    """Fail early when the isolated builder interpreter cannot import pip."""
+    # Same interpreter and isolation flags as _run_pip, so the probe cannot disagree with it.
+    result = subprocess.run(
+        [sys.executable, "-E", "-P", "-c", "import pip"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=_PIP_PROBE_TIMEOUT_SECONDS,
+        check=False,
+    )
+    if result.returncode:
+        raise MissingPipError(MISSING_PIP_MESSAGE.format(python=sys.executable))
+
+
 def _base_image_parts(base_image: str) -> Tuple[str, str]:
     reference = base_image.split("@", 1)[0]
     repository, separator, tag = reference.rpartition(":")

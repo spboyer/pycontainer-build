@@ -13,8 +13,8 @@ Use Python 3.11 or newer. Install a released version:
 
 ```bash
 pip install pycontainer-build
-# Or use an isolated CLI tool environment
-uv tool install pycontainer-build
+# Or use an isolated CLI tool environment; --with pip is needed for step 3
+uv tool install --with pip pycontainer-build
 pycontainer --help
 ```
 
@@ -52,7 +52,10 @@ pycontainer build --context examples/fastapi-app --tag demo:local --base-image p
 ```
 
 This pulls the base image and stages the example's dependencies. It needs network
-access and pip in the builder's Python environment. Wheel-only staging is not
+access and pip in the builder's Python environment. uv tool and uvx environments
+do not include pip, so install with `uv tool install --with pip` or run with
+`uvx --with pip`; without pip the build stops before pulling the base image and
+says so. Wheel-only staging is not
 cross-compilation; unsupported packages fail rather than falling back to source
 builds.
 

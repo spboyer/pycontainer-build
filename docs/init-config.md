@@ -45,6 +45,10 @@ The `fastapi` and `flask` templates enable dependency staging, so the build
 needs a supported lockfile, `requirements.txt` or a virtualenv in the context
 containing the required packages (including `uvicorn` or `flask`). `init`
 prints a note when no source is present; it does not validate the source.
+Staging runs pip in the builder's Python environment. uv tool and uvx
+environments do not include pip, so install the builder with
+`uv tool install --with pip pycontainer-build` or run it with
+`uvx --with pip ...`, or pass `--no-include-deps`.
 Entrypoints use `python -m` so they do not depend on console scripts being on
 `PATH`.
 

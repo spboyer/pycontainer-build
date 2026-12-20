@@ -1137,6 +1137,7 @@ def test_local_source_name_does_not_determine_libc(
     )
     with (
         patch("pycontainer.dependencies.subprocess.Popen") as pip,
+        patch("pycontainer.builder.ensure_pip_available"),
         patch("pycontainer.builder.target_libc_config", wraps=target_libc_config) as libc_config,
     ):
         pip.return_value.wait.return_value = 0
@@ -1236,7 +1237,10 @@ def test_local_source_name_does_not_establish_python_abi(
             use_cache=False,
         )
     )
-    with patch("pycontainer.dependencies.subprocess.Popen") as pip:
+    with (
+        patch("pycontainer.dependencies.subprocess.Popen") as pip,
+        patch("pycontainer.builder.ensure_pip_available"),
+    ):
         pip.return_value.wait.return_value = 0
         with pytest.raises(ValueError, match=expected):
             builder.build()
@@ -1302,7 +1306,10 @@ def test_local_source_lockfile_requires_explicit_abi_and_libc(
             output_dir=str(tmp_path / "out"), include_deps=True, use_cache=False,
         )
     )
-    with patch("pycontainer.dependencies.subprocess.Popen") as pip:
+    with (
+        patch("pycontainer.dependencies.subprocess.Popen") as pip,
+        patch("pycontainer.builder.ensure_pip_available"),
+    ):
         with pytest.raises(ValueError, match=expected):
             builder.build()
         pip.assert_not_called()

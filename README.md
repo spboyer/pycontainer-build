@@ -36,8 +36,8 @@ Requires Python 3.11 or newer. Install a released version from PyPI:
 
 ```bash
 pip install pycontainer-build
-# Or install as an isolated CLI tool
-uv tool install pycontainer-build
+# Or install as an isolated CLI tool (--with pip is needed for --include-deps)
+uv tool install --with pip pycontainer-build
 ```
 
 For source development or an immutable Git install:
@@ -50,7 +50,7 @@ python -m pip install --no-deps -e .
 uv pip install --no-deps -e .
 
 # Or run a pinned release with uvx (see docs/uv.md for all uv workflows)
-uvx --from git+https://github.com/spboyer/pycontainer-build@v0.7.0 pycontainer build --tag myapp:latest
+uvx --with pip --from git+https://github.com/spboyer/pycontainer-build@v0.7.1 pycontainer build --tag myapp:latest
 ```
 
 See [Run pycontainer-build with uv](docs/uv.md) for tool installs, project
