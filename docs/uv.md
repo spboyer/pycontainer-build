@@ -15,10 +15,10 @@ Always pin pycontainer-build to a release tag or a verified commit SHA, never a
 moving branch such as `main`. A pin makes builds repeatable and lets you review
 each upgrade.
 
-- **Current PyPI release:** `pycontainer-build==0.7.0`. PyPI publication starts
+- **Current PyPI release:** `pycontainer-build==0.7.1`. PyPI publication starts
   at 0.4.0; earlier versions are not
   on PyPI.
-- **Git tag:** `git+https://github.com/spboyer/pycontainer-build@v0.7.0`.
+- **Git tag:** `git+https://github.com/spboyer/pycontainer-build@v0.7.1`.
 - **Git commit:** `git+https://github.com/spboyer/pycontainer-build@<40-character SHA>`.
   Use a full SHA you have reviewed, not an abbreviated one.
 
@@ -32,13 +32,19 @@ Install once and run `pycontainer` from any directory:
 
 ```bash
 # From PyPI, 0.4.0 or later
-uv tool install pycontainer-build==0.7.0
+uv tool install --with pip pycontainer-build==0.7.1
 
 # Or from a release tag
-uv tool install git+https://github.com/spboyer/pycontainer-build@v0.7.0
+uv tool install --with pip git+https://github.com/spboyer/pycontainer-build@v0.7.1
 
 pycontainer build --tag myapp:latest
 ```
+
+uv tool and uvx environments do not include pip. Dependency staging
+(`--include-deps`, or `include_deps = true` as in the `fastapi` and `flask`
+templates) runs pip in the builder's environment, so add `--with pip` as shown.
+Without it, those builds stop with an error that names this fix. Builds that do
+not stage dependencies work either way.
 
 uv installs both `pycontainer` and `pycontainer-build` (0.4.0 or later) in its
 tool bin directory. Run `uv tool update-shell` if that directory is not on
@@ -52,11 +58,14 @@ it:
 
 ```bash
 # From PyPI, 0.4.0 or later
-uvx --from pycontainer-build==0.7.0 pycontainer-build build --tag myapp:latest
+uvx --with pip --from pycontainer-build==0.7.1 pycontainer-build build --tag myapp:latest
 
 # From a release tag
-uvx --from git+https://github.com/spboyer/pycontainer-build@v0.7.0 pycontainer build --tag myapp:latest
+uvx --with pip --from git+https://github.com/spboyer/pycontainer-build@v0.7.1 pycontainer build --tag myapp:latest
 ```
+
+`--with pip` is needed only when the build stages dependencies; see
+[Global tool](#global-tool).
 
 The distribution is named `pycontainer-build`, so from 0.4.0 the matching
 `pycontainer-build` command lets uvx find it by name. Keep `--from` with an
@@ -69,10 +78,10 @@ Add the builder to a uv-managed project's `dev` dependency group:
 
 ```bash
 # From PyPI, 0.4.0 or later
-uv add --dev pycontainer-build==0.7.0
+uv add --dev pycontainer-build==0.7.1
 
 # Or from a release tag
-uv add --dev "pycontainer-build @ git+https://github.com/spboyer/pycontainer-build@v0.7.0"
+uv add --dev "pycontainer-build @ git+https://github.com/spboyer/pycontainer-build@v0.7.1"
 ```
 
 The git form records a `[tool.uv.sources]` entry. You can also write it by
@@ -83,7 +92,7 @@ hand:
 dev = ["pycontainer-build"]
 
 [tool.uv.sources]
-pycontainer-build = { git = "https://github.com/spboyer/pycontainer-build", tag = "v0.7.0" }
+pycontainer-build = { git = "https://github.com/spboyer/pycontainer-build", tag = "v0.7.1" }
 ```
 
 Use `rev = "<40-character SHA>"` instead of `tag` to pin a verified commit.
@@ -121,7 +130,7 @@ jobs:
         with:
           version: "0.13.6"
       - name: Build image layout
-        run: uvx --from pycontainer-build==0.7.0 pycontainer-build build --tag myapp:${{ github.sha }}
+        run: uvx --from pycontainer-build==0.7.1 pycontainer-build build --tag myapp:${{ github.sha }}
 ```
 
 To avoid relying on PyPI, use the git form with a verified commit:

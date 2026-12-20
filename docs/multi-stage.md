@@ -1,6 +1,6 @@
 # Copy-only multi-stage configuration
 
-**Status: supported for copy-only image builds.** Builds (since v0.5.0, current in v0.7.0) resolve
+**Status: supported for copy-only image builds.** Builds (since v0.5.0, current in v0.7.1) resolve
 digest-pinned stages and copy files, directories and symlinks into the final
 image. Stages do not execute `RUN` steps.
 

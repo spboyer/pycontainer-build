@@ -328,6 +328,7 @@ from .dependencies import (
     _LOCKFILE_STAGING_PREFIX,
     PipConfigurationSnapshotError,
     create_console_entrypoints,
+    ensure_pip_available,
     install_locked_requirements,
     install_requirements,
     reject_credentialed_direct_urls,
@@ -1199,6 +1200,8 @@ class ImageBuilder:
                             Path(self.config.context_dir), value,
                             root_extras=tuple(self.config.root_extras),
                         )
+                    if kind is not None and not self.dry_run:
+                        ensure_pip_available()
                 if self.dry_run:
                     if self.config.python_versions:
                         from .python_matrix import PythonMatrixBuilder

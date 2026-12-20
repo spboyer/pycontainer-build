@@ -1786,6 +1786,7 @@ def test_aspire_and_default_cli_stage_using_verified_base_layer_libc(
         arguments.extend(["--config", str(config_path)])
     monkeypatch.setattr(sys, "argv", arguments)
     if wheel_platform is None:
+        monkeypatch.setattr("pycontainer.builder.ensure_pip_available", lambda: None)
         monkeypatch.setattr(
             subprocess, "Popen", lambda *a, **k: pytest.fail("pip must not run for glibc 2.13")
         )
@@ -3877,3 +3878,109 @@ def test_virtualenv_extras_are_not_ruled_out_by_enumerating_platforms(
             _stage_base_venv(tmp_path, monkeypatch, context)
     else:
         assert _stage_base_venv(tmp_path, monkeypatch, context) is not None
+
+
+def _missing_pip_probe(monkeypatch):
+    run = subprocess.run
+    probes = []
+
+    def fake_run(command, *args, **kwargs):
+        if command[1:] == ["-E", "-P", "-c", "import pip"]:
+            probes.append(command)
+            return subprocess.CompletedProcess(command, 1)
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(dependencies.subprocess, "run", fake_run)
+    return probes
+
+
+def test_missing_pip_exits_2_with_guidance_and_no_traceback(tmp_path, monkeypatch, capsys):
+    from pycontainer import cli
+
+    context = tmp_path / "context"
+    context.mkdir()
+    (context / "app.py").write_text("print('app')\n")
+    (context / "requirements.txt").write_text("six==1.17.0\n")
+    probes = _missing_pip_probe(monkeypatch)
+    monkeypatch.setattr(ImageBuilder, "_pull_base_image", lambda *args: pytest.fail("base pull"))
+    monkeypatch.setattr(sys, "argv", [
+        "pycontainer", "build", "--context", str(context), "--tag", "app:1",
+        "--include-deps", "--no-progress", "--no-cache",
+    ])
+
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+
+    assert error.value.code == 2
+    assert error.value.__suppress_context__
+    assert probes == [[sys.executable, "-E", "-P", "-c", "import pip"]]
+    err = capsys.readouterr().err
+    assert err.count("cannot import pip") == 1
+    assert "uv tool install --with pip pycontainer-build" in err
+    assert "uvx --with pip" in err
+    assert "include_deps = false" in err
+    assert "Traceback" not in err
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"include_deps": True, "dry_run": True}],
+    ids=["no-deps-build", "deps-dry-run"],
+)
+def test_pip_probe_skipped_without_real_dependency_staging(tmp_path, monkeypatch, options):
+    context = tmp_path / "context"
+    context.mkdir()
+    (context / "app.py").write_text("print('app')\n")
+    (context / "requirements.txt").write_text("six==1.17.0\n")
+    probes = _missing_pip_probe(monkeypatch)
+    builder = _builder(tmp_path, monkeypatch, context=context, **options)
+
+    builder.build()
+
+    assert probes == []
+
+
+def test_pip_free_interpreter_fails_cleanly_then_passes_preflight_with_pip(tmp_path):
+    import pip
+
+    environment = tmp_path / "pip-free"
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(environment)],
+        check=True, capture_output=True,
+    )
+    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    purelib = Path(subprocess.run(
+        [str(python), "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip())
+    # Make the checkout importable without installing pip or any dependency.
+    (purelib / "pycontainer_source.pth").write_text(
+        str(Path(__file__).resolve().parents[1] / "src") + "\n"
+    )
+    context = tmp_path / "context"
+    context.mkdir()
+    (context / "app.py").write_text("print('app')\n")
+    (context / "requirements.txt").write_text("six==1.17.0\n")
+    command = [
+        str(python), "-m", "pycontainer.cli", "build", "--context", str(context),
+        "--tag", "app:1", "--base-image", f"oci:{tmp_path / 'missing-base'}",
+        "--include-deps", "--no-progress", "--no-cache",
+    ]
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    env.pop("PYTHONPATH", None)
+
+    missing = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
+
+    assert missing.returncode == 2
+    assert "cannot import pip" in missing.stderr
+    assert "uv tool install --with pip pycontainer-build" in missing.stderr
+    assert "Traceback" not in missing.stderr
+
+    pip_root = tmp_path / "pip-only"
+    shutil.copytree(Path(pip.__file__).parent, pip_root / "pip")
+    (purelib / "pip_only.pth").write_text(str(pip_root) + "\n")
+
+    seeded = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
+
+    assert "cannot import pip" not in seeded.stderr
+    assert "missing-base" in seeded.stderr
