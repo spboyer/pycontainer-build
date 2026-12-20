@@ -1194,14 +1194,14 @@ class ImageBuilder:
                         kind, value = self._dependency_source()
                     except FileNotFoundError:
                         kind = value = None
+                    if kind is not None and not self.dry_run:
+                        ensure_pip_available()
                     if kind == "lock":
                         assert isinstance(value, Path)
                         preflight_lockfile(
                             Path(self.config.context_dir), value,
                             root_extras=tuple(self.config.root_extras),
                         )
-                    if kind is not None and not self.dry_run:
-                        ensure_pip_available()
                 if self.dry_run:
                     if self.config.python_versions:
                         from .python_matrix import PythonMatrixBuilder

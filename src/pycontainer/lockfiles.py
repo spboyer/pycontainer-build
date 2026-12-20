@@ -24,7 +24,13 @@ from ._venv_closure import (
     _canonical_extras,
     _walk as _walk_marker,
 )
-from .dependencies import _MARKER_MACHINES, _read_staged_distributions, validate_target_platform
+from .dependencies import (
+    _MARKER_MACHINES,
+    MISSING_PIP_MESSAGE,
+    MissingPipError,
+    _read_staged_distributions,
+    validate_target_platform,
+)
 from .fs_utils import context_file_path
 from .registry_client import is_loopback_host
 
@@ -70,6 +76,11 @@ _PIPFILE_MARKERS = {
 
 class LockfileError(ValueError):
     """The selected lockfile cannot be used for a reproducible target install."""
+
+
+class LockfileMissingPipError(LockfileError, MissingPipError):
+    """Lockfile parsing or installation needs pip, which the builder cannot import."""
+
 
 
 @dataclass(frozen=True)
@@ -290,7 +301,7 @@ def _lock_reader(context_dir: Path, relative: Path):
     if path.stat().st_size > MAX_LOCKFILE_BYTES:
         raise LockfileError(f"Lockfile exceeds the {MAX_LOCKFILE_BYTES}-byte limit: {path.name}")
     if Marker is None:
-        raise LockfileError("Lockfile staging requires pip in the Python interpreter running pycontainer.")
+        raise LockfileMissingPipError(MISSING_PIP_MESSAGE.format(python=sys.executable))
     reader = {"poetry": _load_poetry, "pipenv": _load_pipenv, "pdm": _load_pdm, "uv": _load_uv}[kind]
     return path, kind, reader
 

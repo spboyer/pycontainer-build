@@ -3894,13 +3894,23 @@ def _missing_pip_probe(monkeypatch):
     return probes
 
 
-def test_missing_pip_exits_2_with_guidance_and_no_traceback(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    "source", ["requirements.txt", "uv.lock"], ids=["requirements", "lockfile"],
+)
+def test_missing_pip_exits_2_with_guidance_and_no_traceback(
+    tmp_path, monkeypatch, capsys, source,
+):
     from pycontainer import cli
 
     context = tmp_path / "context"
     context.mkdir()
     (context / "app.py").write_text("print('app')\n")
-    (context / "requirements.txt").write_text("six==1.17.0\n")
+    (context / source).write_text(
+        "six==1.17.0\n" if source == "requirements.txt" else "version = 1\n"
+    )
+    monkeypatch.setattr(
+        "pycontainer.builder.preflight_lockfile", lambda *a, **k: pytest.fail("lock parsed"),
+    )
     probes = _missing_pip_probe(monkeypatch)
     monkeypatch.setattr(ImageBuilder, "_pull_base_image", lambda *args: pytest.fail("base pull"))
     monkeypatch.setattr(sys, "argv", [

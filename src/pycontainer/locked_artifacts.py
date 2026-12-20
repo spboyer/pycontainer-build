@@ -9,6 +9,7 @@ import hashlib
 import http.client
 import socket
 import ssl
+import sys
 import tempfile
 import time
 import urllib.error
@@ -19,11 +20,12 @@ from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
 from .dependencies import (
     INSTALL_TIMEOUT_SECONDS,
     MAX_STAGED_BYTES,
+    MISSING_PIP_MESSAGE,
     _LOCKFILE_STAGING_PREFIX,
     install_requirements,
     target_wheel_platforms,
 )
-from .lockfiles import LockedFile, LockedPackage, LockfileError
+from .lockfiles import LockedFile, LockedPackage, LockfileError, LockfileMissingPipError
 from .registry_client import NoRedirect
 
 # The core has no runtime dependencies: importing this module (via the builder) must work
@@ -37,8 +39,6 @@ except ImportError:  # pragma: no cover - exercised when only pip is installed
         from pip._vendor.packaging.utils import parse_wheel_filename
     except ImportError:
         compatible_tags = cpython_tags = parse_wheel_filename = None
-
-_REQUIRES_PIP = "Lockfile staging requires pip in the Python interpreter running pycontainer."
 
 DOWNLOAD_TIMEOUT_SECONDS = 60
 _CHUNK_SIZE = 1024 * 1024
@@ -152,7 +152,7 @@ def install_locked_artifacts(
 ) -> Tuple[LockedFile, ...]:
     """Fetch and verify each package's recorded wheel, then install only those wheels."""
     if cpython_tags is None:
-        raise LockfileError(_REQUIRES_PIP)
+        raise LockfileMissingPipError(MISSING_PIP_MESSAGE.format(python=sys.executable))
     packages = list(packages)
     platforms = target_wheel_platforms(
         os_name, arch, base_image, base_config,

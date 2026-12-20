@@ -130,11 +130,11 @@ jobs:
         with:
           version: "0.13.6"
       - name: Build image layout
-        run: uvx --from pycontainer-build==0.7.1 pycontainer-build build --tag myapp:${{ github.sha }}
+        run: uvx --with pip --from pycontainer-build==0.7.1 pycontainer-build build --tag myapp:${{ github.sha }}
 ```
 
 To avoid relying on PyPI, use the git form with a verified commit:
-`uvx --from git+https://github.com/spboyer/pycontainer-build@<40-character SHA> pycontainer build ...`.
+`uvx --with pip --from git+https://github.com/spboyer/pycontainer-build@<40-character SHA> pycontainer build ...`.
 For registry pushes and authentication, see [GitHub Actions](github-actions.md)
 and [Authentication](AUTHENTICATION.md).
 
