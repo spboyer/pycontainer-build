@@ -340,6 +340,23 @@ accepts only intentional skips, and preserves the existing fork-PR runtime
 exception. A manually selected keyless preflight or signing matrix must also
 succeed. Cache-portability jobs remain non-gating.
 
+To reproduce the portability check locally, run these commands from the
+repository root. `uv` installs the checkout in editable mode before running
+the module. The check uses a synthetic base image and a relocated copy of the
+example app; it does not contact a registry or start a container.
+
+```shell
+scratch=$(mktemp -d)
+uv run --no-project --with-editable . python -m scripts.check_cache_portability populate \
+  --context examples/fastapi-app --cache-dir "$scratch/cache" \
+  --output-dir "$scratch/source-output" --report "$scratch/source.json"
+cp -Rp examples/fastapi-app "$scratch/relocated-app"
+uv run --no-project --with-editable . python -m scripts.check_cache_portability verify \
+  --context "$scratch/relocated-app" --cache-dir "$scratch/cache" \
+  --output-dir "$scratch/restored-output" --source-report "$scratch/source.json" \
+  --report "$scratch/restored.json"
+```
+
 Main benchmark trends skip documentation/website-only changes; explicit manual
 benchmark and registry-integration inputs retain their behavior. The pinned
 setup-uv action already caches uv downloads on hosted PR/main runners; no second
