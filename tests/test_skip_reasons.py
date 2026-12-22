@@ -97,6 +97,30 @@ sample = "pytest.skip()"
     assert [line for line, _ in imperative_violations(source)] == [2, 3, 4, 6]
 
 
+def test_imperative_guards_distinguish_runtime_conditions_from_fixed_ones():
+    source = """\
+if unsupported:
+    pytest.skip(f" {reason} ")
+if unsupported:
+    pytest.skip(f"Feature is unavailable: {reason}")
+pytest.skip("Unsupported platform") if unsupported else None
+unsupported and pytest.skip("Unsupported platform")
+supported or pytest.skip("Unsupported platform")
+True and pytest.skip("Unconditional")
+while not supported:
+    pytest.skip("Unsupported platform")
+match sys.platform:
+    case "win32":
+        pytest.skip("Not supported on Windows")
+    case _:
+        pytest.xfail("Expected outside Windows")
+match sys.platform:
+    case _:
+        pytest.xfail("Needs an issue or a runtime guard")
+"""
+    assert [line for line, _ in imperative_violations(source)] == [2, 8, 18]
+
+
 def test_repository_imperative_skip_reasons():
     root = Path(__file__).parent
     violations = [

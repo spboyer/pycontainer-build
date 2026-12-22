@@ -53,10 +53,12 @@ def _reason(expression: ast.expr | None) -> str:
     if isinstance(expression, ast.Constant) and isinstance(expression.value, str):
         return expression.value.strip()
     if isinstance(expression, ast.JoinedStr):
-        return "".join(
-            part.value if isinstance(part, ast.Constant) and isinstance(part.value, str) else "{}"
+        parts = [
+            part.value if isinstance(part, ast.Constant) and isinstance(part.value, str) else ""
             for part in expression.values
-        ).strip()
+        ]
+        if any(part.strip() for part in parts):
+            return "\0".join(parts)
     return ""
 
 
@@ -102,8 +104,20 @@ def imperative_violations(source: str) -> list[tuple[int, str]]:
     def guarded(node: ast.AST) -> bool:
         while node in parents:
             parent = parents[node]
-            if isinstance(parent, ast.If) and node is not parent.test and _conditional(parent.test):
+            if isinstance(parent, (ast.If, ast.IfExp, ast.While)) and node is not parent.test and _conditional(parent.test):
                 return True
+            if isinstance(parent, ast.BoolOp) and node in parent.values[1:]:
+                before = parent.values[:parent.values.index(node)]
+                if _conditional(ast.BoolOp(op=parent.op, values=before)):
+                    return True
+            if isinstance(parent, ast.match_case) and node in parent.body:
+                # A non-catch-all pattern or an explicit guard can reject a match.
+                catch_all = isinstance(parent.pattern, ast.MatchAs) and parent.pattern.pattern is None
+                if not catch_all or (parent.guard is not None and _conditional(parent.guard)):
+                    return True
+                match = parents[parent]
+                if isinstance(match, ast.Match) and match.cases[0] is not parent:
+                    return True
             if isinstance(parent, ast.ExceptHandler) and parent.type is not None and node is not parent.type:
                 return True
             if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
