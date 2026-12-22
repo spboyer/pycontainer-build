@@ -459,7 +459,9 @@ def _verify_cosign(
         raise TrustVerificationError("Cosign returned no verified signatures.")
     for result in results:
         critical = result.get("critical") if isinstance(result, dict) else None
-        image = critical.get("image") if isinstance(critical, dict) else None
+        if not isinstance(critical, dict):
+            raise TrustVerificationError("Cosign returned invalid verification evidence.")
+        image = critical.get("image")
         if not isinstance(image, dict) or image.get("docker-manifest-digest") != digest:
             raise TrustVerificationError("Cosign evidence does not match the base-image digest.")
         if bundle:
