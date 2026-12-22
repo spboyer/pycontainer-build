@@ -283,6 +283,12 @@ uv run --locked --group test python -m pytest tests -q
 The cache regressions cover same-size/same-mtime content edits, layer-affecting
 settings, shared blobs, corruption, and concurrent process writers.
 
+The Windows lock polling test replaces sleep and checks retries through
+acquisition; the native contention test checks that nonblocking acquisition
+fails immediately. The scanner polling test uses a fake clock to check prompt
+completion and that expiry kills and reaps the child, alongside a separate
+real-subprocess test.
+
 Run the marked tests only when network access is intended, and bound execution
 time:
 
