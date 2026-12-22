@@ -2,6 +2,7 @@
 import pytest
 
 from lockfile_helpers import _SimpleIndex
+from skip_policy import pytest_collection_modifyitems as pytest_collection_modifyitems
 
 
 @pytest.fixture

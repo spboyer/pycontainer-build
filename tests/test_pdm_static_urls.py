@@ -30,7 +30,7 @@ from pycontainer.lockfiles import (
 from test_dependency_staging import BASE_CONFIG, _builder, _write_named_wheel
 from test_lockfiles import _ambient_pip, _layer_names, _named_wheel
 
-trustme = pytest.importorskip("trustme")
+trustme = pytest.importorskip("trustme", reason="the loopback package index uses a temporary TLS CA")
 
 PY311 = target_environment("linux", "amd64", "3.11", "3.11.8")
 GLIBC_217 = ["manylinux_2_17_x86_64", "manylinux2014_x86_64"]

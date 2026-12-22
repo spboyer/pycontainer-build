@@ -709,7 +709,7 @@ def test_url_credential_detection(url, expected):
 
 
 def test_pip_pinning_self_test_ignores_allowed_host_aliases(monkeypatch):
-    pytest.importorskip("pip")
+    pytest.importorskip("pip", reason="the HTTPS pinning probe runs pip in this environment")
     from pycontainer import _pip_target
 
     monkeypatch.setenv("PIP_TIMEOUT", "10")
