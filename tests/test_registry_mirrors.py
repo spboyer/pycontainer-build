@@ -211,7 +211,7 @@ def mirror_auth(monkeypatch):
 
 @pytest.fixture
 def mirror_ca(tmp_path):
-    trustme = pytest.importorskip("trustme")
+    trustme = pytest.importorskip("trustme", reason="the HTTPS mirror fixture uses a temporary TLS CA")
     ca = trustme.CA()
     server_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     ca.issue_cert("127.0.0.1").configure_cert(server_context)

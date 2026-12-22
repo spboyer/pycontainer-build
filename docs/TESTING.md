@@ -4,6 +4,15 @@
 
 Pytest fixtures shared across test modules live in `tests/conftest.py`.
 
+Give every `skip`, `skipif`, `xfail`, and `pytest.importorskip()` a nonempty
+reason. Use a runtime or platform condition for a conditional marker; a
+constant condition or an unconditional skip or xfail needs an issue reference
+in its reason. For imperative skips, guard the call with the runtime check or
+include an issue reference. For `importorskip`, explain why the test needs the
+optional import or cite the tracking issue in an adjacent comment. Collection
+checks markers before opt-in deselection, and the
+source audit checks imperative calls without running optional tests.
+
 ### Dependency grouping evidence (#33, 2026-12-16)
 
 On Windows, CPython 3.14.4, uv 0.13.9 and pip 26.3, the grouped dependency

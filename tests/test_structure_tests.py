@@ -334,7 +334,7 @@ fileContentTests:
 
 
 def test_yaml_config_matches_json_shapes(tmp_path, image_dir):
-    pytest.importorskip("yaml")
+    pytest.importorskip("yaml", reason="YAML structure-test configs require PyYAML")
     yaml_tests = load_config(_config(tmp_path, YAML_CONFIG, "tests.yml"))
     report = run_tests(yaml_tests, load_image(image_dir))
     assert [(r["name"], r["status"]) for r in report["results"]] == [
@@ -350,7 +350,7 @@ def test_yaml_config_matches_json_shapes(tmp_path, image_dir):
     ('- 1\n', "must contain a mapping"),
 ])
 def test_yaml_rejects_non_plain_documents(tmp_path, body, message):
-    pytest.importorskip("yaml")
+    pytest.importorskip("yaml", reason="YAML structure-test configs require PyYAML")
     assert message in _config_error(tmp_path, body, "tests.yaml")
 
 

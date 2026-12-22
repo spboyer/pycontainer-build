@@ -34,7 +34,7 @@ from pycontainer.registry_client import (
     is_loopback_host,
 )
 
-trustme = pytest.importorskip("trustme")
+trustme = pytest.importorskip("trustme", reason="the HTTPS transport tests use a temporary TLS CA")
 
 SERVER_TIMEOUT_SECONDS = 10
 SERVER_POLL_INTERVAL_SECONDS = 0.01

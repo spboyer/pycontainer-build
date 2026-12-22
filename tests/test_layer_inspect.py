@@ -774,7 +774,7 @@ def test_rejects_zstd_without_runtime_support(tmp_path):
 
 
 def test_zstd_layers_on_supported_runtime(tmp_path):
-    zstd = pytest.importorskip("compression.zstd")
+    zstd = pytest.importorskip("compression.zstd", reason="zstd layers require Python 3.14+")
     layer = tar(("z", b"zstd"))
     image = layout(tmp_path, zstd.compress(layer), compress=False,
                    media_type="application/vnd.oci.image.layer.v1.tar+zstd", diff_ids=[sha(layer)])
