@@ -131,7 +131,10 @@ digest unless `--no-progress` is set; programmatic callers can read
 `builder.signed_ref` after this point.
 
 Cosign v2 uses its digest-derived `.sig` tag by default; Cosign v3 uses its
-bundle/referrers behavior. Notation is instructed to prefer native OCI
+bundle/referrers behavior. To use a v3-default signed image as a trusted base,
+explicitly select the [bundle base-image trust policy](base-image-trust.md#cosign).
+It verifies the signer and digest, not a signed repository name. Notation is
+instructed to prefer native OCI
 referrers and use the standard referrers-tag fallback when necessary. Use the
 same provider's verification and discovery configuration as the signer.
 Requested tags in the digest-derived `sha256-<digest>` namespace, including

@@ -2,6 +2,9 @@
 
 Issue: #17. Status: implemented in #213.
 
+This records the original design. For the later Cosign v3 opt-in and its
+different repository guarantee, see [Base image trust](../base-image-trust.md#cosign).
+
 ## Problem
 
 Required base-image trust delegated signature discovery to verifier
