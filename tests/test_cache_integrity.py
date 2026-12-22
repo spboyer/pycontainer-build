@@ -1,4 +1,5 @@
 """Regression tests for cache identity and persistence guarantees."""
+import errno
 import hashlib
 import logging
 import multiprocessing
@@ -6,9 +7,12 @@ import os
 import tarfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import ANY, Mock, call
 
 import pytest
 
+from pycontainer import fs_utils
 from pycontainer.builder import ImageBuilder
 from pycontainer.cache import CacheIndexError, CacheIntegrityError, LayerCache
 from pycontainer.config import BuildConfig
@@ -48,9 +52,29 @@ def _acquire_contended_lock(lock_path, waiting, acquired):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows byte-range locking")
-def test_empty_windows_lock_reports_nonblocking_contention(tmp_path):
+def test_windows_lock_retries_contention_then_acquires(tmp_path, monkeypatch):
     import msvcrt
 
+    contention = OSError(errno.EACCES, "contended")
+    locking = Mock(side_effect=[contention, contention, None, None])
+    sleep = Mock()
+    monkeypatch.setattr(msvcrt, "locking", locking)
+    monkeypatch.setattr(fs_utils, "time", SimpleNamespace(sleep=sleep))
+
+    acquire = call(ANY, msvcrt.LK_NBLCK, 1)
+    with file_lock(tmp_path / "index.lock"):
+        assert locking.call_args_list == [acquire, acquire, acquire]
+
+    assert locking.call_args_list[-1] == call(ANY, msvcrt.LK_UNLCK, 1)
+    assert sleep.call_count == 2
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows byte-range locking")
+def test_empty_windows_lock_reports_nonblocking_contention(tmp_path, monkeypatch):
+    import msvcrt
+
+    sleep = Mock(side_effect=AssertionError("Nonblocking lock must not sleep"))
+    monkeypatch.setattr(fs_utils, "time", SimpleNamespace(sleep=sleep))
     lock_path = tmp_path / "index.lock"
     with lock_path.open("a+b") as holder:
         msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, 1)
@@ -63,6 +87,7 @@ def test_empty_windows_lock_reports_nonblocking_contention(tmp_path):
             holder.seek(0)
             msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, 1)
 
+    sleep.assert_not_called()
     with file_lock(lock_path, blocking=False):
         pass
     assert lock_path.read_bytes() == b"\0"

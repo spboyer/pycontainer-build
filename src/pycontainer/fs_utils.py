@@ -456,6 +456,7 @@ def file_lock(path, *, blocking=True):
             import msvcrt
 
             lock.seek(0)
+            # Poll the nonblocking CRT lock so blocking callers retry only contention.
             while True:
                 try:
                     msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
