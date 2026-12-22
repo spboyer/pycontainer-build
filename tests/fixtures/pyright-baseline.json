@@ -144,8 +144,6 @@
     "src/pycontainer/file_rules.py|reportArgumentType|865acd5c8bd1e5f4399b50917559c8eb85a917129e8b59ac16671dc5db6f272a": 1,
     "src/pycontainer/file_rules.py|reportArgumentType|f060f234da75e3bda68490af3ff27d6770d68955126f66b5023e405500d26791": 1,
     "src/pycontainer/file_rules.py|reportCallIssue|30c5781859eddbd86c2d1aa7a5a91f202a8ff31bcc292d88f7422ddcbbb4fd9b": 1,
-    "src/pycontainer/fs_utils.py|reportArgumentType|6747cbb5e88dee624b47ef874f892edbdab50f3c163c24ef8b367bbadca59532": 1,
-    "src/pycontainer/fs_utils.py|reportArgumentType|cbd72b0be5c0786009629cc8559de7b9880c03455a0b01fa6ded0fcdda6fcbfc": 1,
     "src/pycontainer/image_validation.py|reportArgumentType|466a32ed12c8583786347cfa1c6a554c1a5aa3eddd7ff30b84d44ae9a3d970dc": 1,
     "src/pycontainer/image_validation.py|reportGeneralTypeIssues|ea2a681c9a68faacffb710dd46cf419f9ad7bca7978f05d1125a74bd748e6f22": 1,
     "src/pycontainer/image_validation.py|reportIndexIssue|fdbf1c5e0742fd5eefad545d6305e7721b63686e77460389fcb8a9c5a44a2af2": 1,
