@@ -28,7 +28,7 @@ Build OCI container images from Python projects directly in Visual Studio Code â
 ### From VSIX
 
 ```bash
-code --install-extension vscode-pycontainer-0.7.1.vsix
+code --install-extension vscode-pycontainer-0.9.0.vsix
 ```
 
 ## Usage
@@ -275,7 +275,7 @@ npm run compile
 npm run package
 ```
 
-This creates `vscode-pycontainer-0.7.1.vsix`.
+This creates `vscode-pycontainer-0.9.0.vsix`.
 
 ### Testing
 

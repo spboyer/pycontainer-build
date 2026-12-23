@@ -1,0 +1,41 @@
+---
+import ReleaseShell from '../../components/ReleaseShell.astro';
+import { base, repository } from '../../../site.config.mjs';
+
+const policy = `[build]
+base_image = "registry.example.com/team/python:stable"
+
+[build.base_image_trust]
+provider = "cosign"
+repository = "registry.example.com/team/python"
+signature_format = "bundle"
+key = "/path/to/trusted-signing-public-key.pem"`;
+---
+
+<ReleaseShell title="Verify Cosign v3 bundles with an explicit policy" description="How to opt in to Cosign v3 bundle verification without changing legacy trust behavior." pathname="blog/0.9.0/">
+  <article class="release-prose">
+    <header class="release-hero">
+      <p class="eyebrow">RELEASE WALKTHROUGH / 2026-12-23</p>
+      <h1>Verify Cosign v3 bundles.<br /><em>Opt in explicitly.</em></h1>
+      <p class="release-deck">Cosign v3 publishes bundles by default. With v0.9.0 you can verify those bundles for a registry base image without changing the policy for existing builds.</p>
+    </header>
+
+    <section>
+      <h2>Select a format and pin a signer</h2>
+      <p>Use a trusted Cosign executable and an independently authenticated public key, or pin an exact certificate identity and issuer. Here is a public-key policy; replace the example repository and key path with your own:</p>
+      <pre><code>{policy}</code></pre>
+      <p>The builder resolves the base to a digest, discovers Sigstore bundle referrers, then verifies the bundle locally with Cosign. Discovery uses the fallback index tag only if the initial referrers request returns HTTP 404. The builder never switches between bundle and legacy signatures when verification fails.</p>
+    </section>
+
+    <section>
+      <h2>Know which claims you are verifying</h2>
+      <p>Bundle verification checks the signer and digest, and restricts discovery to your configured repository. It does not verify a signed repository claim. Leave <code>signature_format</code> unset if your policy requires the legacy signed-repository check. A dry run only validates configuration; it does not verify a signature.</p>
+      <p>The release exercised Cosign v3.1.7 against a loopback OCI registry and public GHCR. That evidence does not establish compatibility with hosted private registries. See the <a href={`${base}docs/reference/base-image-trust/#cosign`}>base image trust guide</a> for the policy and verifier requirements.</p>
+    </section>
+
+    <div class="release-links">
+      <a class="button primary" href={`${base}releases/0.9.0/`}>Open release notes</a>
+      <a class="button dark" href={`${repository}/releases/tag/v0.9.0`}>GitHub release</a>
+    </div>
+  </article>
+</ReleaseShell>
