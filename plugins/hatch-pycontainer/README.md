@@ -22,7 +22,7 @@ pip install hatch hatch-pycontainer
 
 For source development or before the separately released plugin is published,
 install both packages from a repository checkout. The plugin accepts core 0.3.1
-through 0.7.x. Because Hatch builds in an isolated environment, the project's
+through 0.9.x. Because Hatch builds in an isolated environment, the project's
 `build-system.requires` must also point at that checkout:
 
 ```bash

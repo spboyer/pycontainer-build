@@ -1,6 +1,6 @@
 [project]
 name = "poetry-pycontainer"
-version = "0.7.1"
+version = "0.9.0"
 description = "Poetry plugin for building OCI container images with pycontainer-build"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -19,7 +19,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "pycontainer-build>=0.3.1,<0.8.0",
+    "pycontainer-build>=0.3.1,<0.10.0",
     "poetry>=1.2.0,<3.0.0",
     "cleo>=2.0.0,<3.0.0",
 ]

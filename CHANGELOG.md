@@ -4,12 +4,25 @@ All notable changes to this project are documented here.
 
 ## Unreleased
 
+## 0.9.0 - 2026-12-23
+
+Version 0.8.0 was [skipped](https://github.com/spboyer/pycontainer-build/issues/346).
+
 ### Added
 
 - Add opt-in Cosign v3 bundle verification for registry base images (#335).
   `signature_format = "bundle"` uses OCI referrers or their fallback index tag
   and verifies the signer and digest, not signed repository provenance. The
   default legacy `.sig` policy retains its exact signed-repository check.
+
+### Verification and maintenance
+
+- Verify Windows file-lock retries and scanner timeout and termination with
+  focused tests without changing either wait policy (#276).
+- Require actionable reasons for pytest skips and expected failures, including
+  optional imports, without running opt-in integration tests by default (#277).
+- Run the cache portability script against the installed checkout and ratchet
+  down the existing static-analysis baseline (#278).
 
 ## 0.7.1 - 2026-12-20
 
