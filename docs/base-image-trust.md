@@ -51,9 +51,34 @@ key = "/path/to/signing-public-key.pem"
 
 The key and identity/issuer modes are mutually exclusive. Cosign claim,
 transparency-log and signed-certificate-timestamp checks are not disabled.
-The signed Cosign payload must also name the exact configured repository;
-signatures with an absent or different `docker-reference` are rejected even
-when their digest matches.
+Select the signature format with `signature_format` in the same policy table:
+
+| Policy | Discovery | Signed claims required | Cosign versions exercised |
+| --- | --- | --- | --- |
+| `signature_format = "legacy"` (default) | `sha256-<digest>.sig` | Exact repository and digest | v2.6.1 and v3.1.4 |
+| `signature_format = "bundle"` (since v0.9.0) | OCI 1.1 Sigstore v0.3 bundle referrers | Digest, not repository provenance | v3.1.7 |
+
+Use the bundle policy to verify the default output of Cosign v3.1.x:
+
+```toml
+[build]
+base_image = "registry.example.com/team/python:stable"
+
+[build.base_image_trust]
+provider = "cosign"
+repository = "registry.example.com/team/python"
+signature_format = "bundle"
+key = "/path/to/signing-public-key.pem"
+```
+
+The bundle policy binds the image digest to the configured key or exact
+certificate identity and issuer. It fetches evidence only from the exact policy
+repository, but a default v3 bundle does **not** sign the repository name.
+Cosign's local-image `docker-reference` is the layout path, not repository
+provenance. Keep the legacy policy if you require a signed repository claim.
+If both formats coexist, only the configured format is considered: missing,
+invalid or untrusted evidence never falls back to the other format.
+
 Optionally set `trust_root` to a trusted Sigstore trusted-root JSON file;
 otherwise Cosign uses its normal trust-root configuration. The builder copies
 provided trust material into a temporary directory and invokes the verifier
@@ -62,17 +87,19 @@ with an allowlisted environment: operating-system essentials plus
 `SSL_CERT_DIR`. Inherited `COSIGN_*`, `SIGSTORE_*`, cloud and registry
 credential variables are not passed.
 
-pycontainer discovers the signature itself (see
-[Private registries](#private-registries)): it fetches the
-`sha256-<digest>.sig` signature manifest and its blobs, then runs
-`cosign verify --local-image` against an isolated OCI layout. Signatures stored
-only as Sigstore bundle referrers (without the `.sig` tag) are not discovered
-and fail closed. Its isolated trust cache may require access to Sigstore's public trust data on
-each build unless an appropriate `trust_root` is configured. Cosign
-v3.1.4 has been exercised by the opt-in checks below; other versions are not
-guaranteed compatible. On Windows, an unqualified verifier is searched on
-`PATH` without implicitly searching the current directory; use a trusted
-`PATH` or an explicit trusted executable path.
+pycontainer discovers the signature itself (see [Private registries](#private-registries))
+and runs `cosign verify --local-image` against an isolated OCI layout. Bundle
+discovery filters on `application/vnd.dev.sigstore.bundle.v0.3+json`, uses the
+bounded OCI referrers API, and falls back to the `sha256-<digest>` index tag
+only on an initial HTTP 404. This fallback stays within the bundle format.
+The builder validates referrer manifests, subject descriptors, and bundle
+blob digests and sizes before invoking Cosign. Cosign must verify a signature
+bundle for the exact subject; an unrelated attestation is not a signature.
+The verifier does not contact the registry; the isolated trust cache may still
+need Sigstore's public trust data unless an appropriate `trust_root` is
+configured. Other versions are not guaranteed compatible. On Windows, an
+unqualified verifier is searched on `PATH` without implicitly searching the
+current directory; use a trusted `PATH` or an explicit trusted executable path.
 
 ## Notation
 
@@ -156,8 +183,9 @@ signature evidence fails before any base config or layer is fetched.
 
 This has been exercised with real Cosign and Notation verifiers against real
 public signatures served by a local TLS registry requiring Basic or scoped
-Bearer authentication (see below). No hosted private registry (for example
-ACR, ECR, GAR or GHCR with private access) has been exercised.
+Bearer authentication (see below). Cosign v3 bundle discovery has also been
+exercised with public GHCR referrers-tag evidence. No hosted private registry
+(for example ACR, ECR, GAR or GHCR with private access) has been exercised.
 Hermetic tests also exercise both discovery paths through a TLS loopback registry
 with a scoped Bearer challenge and synthetic credentials; verifier results in
 those tests are simulated. Multi-platform tests also check destination-credential
@@ -188,6 +216,7 @@ example runs all checks; use actual absolute paths to your verified files:
 ```powershell
 $env:PYTHONPATH = "src"
 $env:PYCONTAINER_COSIGN_BIN = "C:\verified\cosign.exe"
+$env:PYCONTAINER_COSIGN_V3_BIN = "C:\verified\cosign-v3.1.7.exe"
 $env:PYCONTAINER_COSIGN_TEST_KEY = "C:\verified\quay.pub"
 $env:PYCONTAINER_COSIGN_WRONG_KEY = "C:\verified\other.pub"
 $env:PYCONTAINER_NOTATION_BIN = "C:\verified\notation.exe"
@@ -212,6 +241,13 @@ Quay Cosign and MCR Notation signatures into a TLS loopback registry using
 synthetic Basic or scoped Bearer credentials. It then runs the real verifiers
 through the builder and checks that unauthenticated reads fail and that the
 verifier arguments and environment contain no credentials.
+
+`test_real_cosign_bundle_keyless` uses the pinned GHCR Cosign v3.1.7 release
+image index with its published Sigstore bundles. It verifies the configured
+identity and confirms a different identity fails before any base blob is
+read. The separately exercised local Distribution prototype used Cosign
+v3.1.7's default Sigstore v0.3 bundle via the referrers tag and Cosign v2.6.1's
+default legacy `.sig` tag, with each format verified in a local layout.
 
 Positive verification after signer expiry is exercised only with the local
 timestamped COSE fixture above. No registry-hosted signature from an expired

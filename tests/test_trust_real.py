@@ -27,6 +27,10 @@ QUAY = (
     "quay.io/travier/cosign-example",
     "sha256:54d03addad384bd8c179f82eb861701fdf89b4b3abf7a3d9a3242fa6f8d124cb",
 )
+COSIGN_GHCR = (
+    "ghcr.io/sigstore/cosign/cosign",
+    "sha256:14c59b6bf8c81a92558aef3628978860e0ca4997797cff8d1bb363d61266134d",
+)
 MCR = (
     "mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi",
     "sha256:f3690435712e2a141c8b8f7db3d8480831204151763c40fab3a4b41d9fb67cb7",
@@ -132,6 +136,21 @@ def test_real_cosign_wrong_key_fails_before_blobs(tmp_path, monkeypatch):
         "key": str(Path(key)),
     }
     _exercise_builder(tmp_path, monkeypatch, QUAY, policy, reject=True)
+
+
+@pytest.mark.parametrize("wrong_identity", [False, True])
+def test_real_cosign_bundle_keyless(tmp_path, monkeypatch, wrong_identity):
+    policy = {
+        "provider": "cosign", "repository": COSIGN_GHCR[0],
+        "binary": _require_environment("PYCONTAINER_COSIGN_V3_BIN"),
+        "signature_format": "bundle",
+        "identity": (
+            "wrong@example.com" if wrong_identity
+            else "keyless@projectsigstore.iam.gserviceaccount.com"
+        ),
+        "issuer": "https://accounts.google.com",
+    }
+    _exercise_builder(tmp_path, monkeypatch, COSIGN_GHCR, policy, reject=wrong_identity)
 
 
 def _exercise_notation_builder(tmp_path, monkeypatch, image, policy, *, reject=False):
@@ -254,7 +273,7 @@ def test_real_verifier_with_authenticated_private_registry(
     from pycontainer import trust_notation
 
     if paginated and provider != "notation":
-        pytest.skip("Cosign uses tag-based signature discovery")
+        pytest.skip("This legacy Cosign fixture uses tag-based discovery; pagination applies to Notation here.")
     if provider == "cosign":
         image = QUAY
         policy = {"provider": "cosign", "repository": QUAY[0],

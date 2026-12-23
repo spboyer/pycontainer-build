@@ -11,8 +11,10 @@ import urllib.parse
 from pathlib import Path
 from typing import Dict
 
+from .artifact import Descriptor, EMPTY_CONFIG, EMPTY_DIGEST, parse_artifact_manifest
 from .blob_store import BlobIntegrityError, digest_filename
-from .registry_client import RegistryRequestError, parse_image_reference
+from .oci import OCI_INDEX_MEDIA_TYPE, OCI_MANIFEST_MEDIA_TYPE
+from .registry_client import MAX_REFERRER_DESCRIPTORS, RegistryRequestError, parse_image_reference
 
 
 VERIFIER_TIMEOUT_SECONDS = 180
@@ -21,6 +23,9 @@ MAX_TRUST_MATERIAL_BYTES = 4 * 1024 * 1024
 MAX_COSIGN_SIGNATURE_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_COSIGN_SIGNATURE_BLOB_BYTES = 1024 * 1024
 MAX_COSIGN_SIGNATURES = 64
+MAX_COSIGN_BUNDLE_REFERRERS = 16
+_COSIGN_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
+_COSIGN_BUNDLE_SIGNATURE_TYPE = "https://sigstore.dev/cosign/sign/v1"
 _COSIGN_SIGNATURE_MEDIA = {
     "application/vnd.oci.image.manifest.v1+json",
     "application/vnd.docker.distribution.manifest.v2+json",
@@ -81,7 +86,7 @@ def validate_trust_policy(policy: Dict[str, str]) -> None:
         raise ValueError("base_image_trust.provider must be 'cosign' or 'notation'.")
     allowed = {"provider", "repository", "binary", "auth_realm"}
     allowed |= (
-        {"key", "identity", "issuer", "trust_root"}
+        {"key", "identity", "issuer", "trust_root", "signature_format"}
         if provider == "cosign"
         else {"identity", "signer_fingerprint", "trust_root", "tsa_root"}
     )
@@ -111,6 +116,8 @@ def validate_trust_policy(policy: Dict[str, str]) -> None:
     if identity and "*" in identity:
         raise ValueError("base_image_trust.identity must be exact, not a wildcard.")
     if provider == "cosign":
+        if policy.get("signature_format", "legacy") not in {"legacy", "bundle"}:
+            raise ValueError("Cosign base_image_trust.signature_format must be 'legacy' or 'bundle'.")
         key = policy.get("key")
         issuer = policy.get("issuer")
         if key and (identity or issuer):
@@ -263,10 +270,7 @@ def _bounded_descriptor(value, label: str, max_size: int, media_types=None) -> d
     return value
 
 
-def _stage_cosign_layout(
-    client, layout: Path, digest: str, manifest: dict, manifest_bytes: bytes
-) -> None:
-    """Fetch tag-schema Cosign evidence through the strict registry client."""
+def _stage_legacy_cosign_signature(client, blobs: Path, digest: str) -> dict:
     found = client.pull_optional_manifest_bytes(
         f"sha256-{digest[7:]}.sig", MAX_COSIGN_SIGNATURE_MANIFEST_BYTES
     )
@@ -296,40 +300,103 @@ def _stage_cosign_layout(
         )
         for layer in layers
     ]
-    blobs = layout / "blobs" / "sha256"
-    blobs.mkdir(parents=True)
     for descriptor in {item["digest"]: item for item in descriptors}.values():
         if not client.pull_blob(
             descriptor["digest"], blobs / descriptor["digest"][7:], descriptor["size"]
         ):
             raise TrustVerificationError("Cosign signature blob could not be fetched.")
-    (blobs / digest[7:]).write_bytes(manifest_bytes)
     (blobs / signatures_digest[7:]).write_bytes(signatures_bytes)
+    return {
+        "mediaType": media_type, "size": len(signatures_bytes), "digest": signatures_digest,
+        "annotations": {"kind": "dev.cosignproject.cosign/sigs"},
+    }
+
+
+def _cosign_bundle_referrers(client, digest: str) -> dict[str, int]:
+    found = client.pull_referrers(
+        digest, _COSIGN_BUNDLE_MEDIA_TYPE, MAX_COSIGN_SIGNATURE_MANIFEST_BYTES,
+    )
+    if found is None:
+        found = client.pull_optional_manifest_bytes(
+            f"sha256-{digest[7:]}", MAX_COSIGN_SIGNATURE_MANIFEST_BYTES,
+        )
+    if found is None:
+        raise TrustVerificationError("No Cosign bundle signature evidence was found for the base-image digest.")
+    index = found[0]
+    manifests = index.get("manifests")
+    if (
+        type(index.get("schemaVersion")) is not int or index["schemaVersion"] != 2
+        or index.get("mediaType") != OCI_INDEX_MEDIA_TYPE
+        or not isinstance(manifests, list) or len(manifests) > MAX_REFERRER_DESCRIPTORS
+    ):
+        raise TrustVerificationError("Cosign bundle referrers index is invalid or too large.")
+    candidates = {}
+    for item in manifests:
+        if not isinstance(item, dict):
+            raise TrustVerificationError("Cosign bundle referrers index has an invalid descriptor.")
+        if item.get("artifactType") != _COSIGN_BUNDLE_MEDIA_TYPE:
+            continue
+        descriptor = _bounded_descriptor(
+            item, "bundle referrer", MAX_COSIGN_SIGNATURE_MANIFEST_BYTES, {OCI_MANIFEST_MEDIA_TYPE},
+        )
+        if candidates.setdefault(descriptor["digest"], descriptor["size"]) != descriptor["size"]:
+            raise TrustVerificationError("Cosign bundle referrers index has conflicting descriptors.")
+        if len(candidates) > MAX_COSIGN_BUNDLE_REFERRERS:
+            raise TrustVerificationError("Too many Cosign bundle referrers to verify.")
+    if not candidates:
+        raise TrustVerificationError("No Cosign bundle signature evidence was found for the base-image digest.")
+    return candidates
+
+
+def _stage_cosign_bundles(client, blobs: Path, subject: Descriptor) -> None:
+    candidates = _cosign_bundle_referrers(client, subject.digest)
+    for digest, size in candidates.items():
+        _, _, data = client.pull_manifest_bytes(digest, expected_digest=digest, expected_size=size)
+        artifact = parse_artifact_manifest(data)
+        if (
+            artifact.subject is None
+            or (artifact.subject.digest, artifact.subject.media_type, artifact.subject.size)
+            != (subject.digest, subject.media_type, subject.size)
+        ):
+            raise TrustVerificationError("Cosign bundle referrer does not match the base-image subject.")
+        payload = artifact.payload
+        if (
+            artifact.artifact_type != _COSIGN_BUNDLE_MEDIA_TYPE
+            or payload.media_type != _COSIGN_BUNDLE_MEDIA_TYPE
+            or not 0 < payload.size <= MAX_COSIGN_SIGNATURE_BLOB_BYTES
+        ):
+            raise TrustVerificationError("Cosign bundle referrer has an invalid payload.")
+        if not client.pull_blob(payload.digest, blobs / payload.digest[7:], payload.size):
+            raise TrustVerificationError("Cosign bundle blob could not be fetched.")
+        (blobs / digest[7:]).write_bytes(data)
+    (blobs / EMPTY_DIGEST[7:]).write_bytes(EMPTY_CONFIG)
+
+
+def _stage_cosign_layout(
+    client, layout: Path, digest: str, manifest: dict, manifest_bytes: bytes, *, bundle: bool,
+) -> None:
     subject_media = manifest.get("mediaType")
     if subject_media not in _INDEX_MEDIA + _IMAGE_MEDIA:
         raise TrustVerificationError("Base-image subject has no supported media type.")
-    subject_kind = (
+    subject = Descriptor(subject_media, digest, len(manifest_bytes))
+    entry = subject.to_dict()
+    entry["annotations"] = {"kind": (
         "dev.cosignproject.cosign/imageIndex"
         if subject_media in _INDEX_MEDIA
         else "dev.cosignproject.cosign/image"
-    )
+    )}
+    entries = [entry]
+    blobs = layout / "blobs" / "sha256"
+    blobs.mkdir(parents=True)
+    if bundle:
+        _stage_cosign_bundles(client, blobs, subject)
+    else:
+        entries.append(_stage_legacy_cosign_signature(client, blobs, digest))
+    (blobs / digest[7:]).write_bytes(manifest_bytes)
     index = {
         "schemaVersion": 2,
-        "mediaType": "application/vnd.oci.image.index.v1+json",
-        "manifests": [
-            {
-                "mediaType": subject_media,
-                "size": len(manifest_bytes),
-                "digest": digest,
-                "annotations": {"kind": subject_kind},
-            },
-            {
-                "mediaType": media_type,
-                "size": len(signatures_bytes),
-                "digest": signatures_digest,
-                "annotations": {"kind": "dev.cosignproject.cosign/sigs"},
-            },
-        ],
+        "mediaType": OCI_INDEX_MEDIA_TYPE,
+        "manifests": entries,
     }
     (layout / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}', encoding="utf-8")
     (layout / "index.json").write_text(json.dumps(index), encoding="utf-8")
@@ -339,10 +406,11 @@ def _verify_cosign(
     policy: Dict[str, str], repository: str, digest: str,
     manifest: dict, manifest_bytes: bytes, client,
 ) -> None:
+    bundle = policy.get("signature_format") == "bundle"
     with tempfile.TemporaryDirectory(prefix="pycontainer-trust-") as directory:
         root = Path(directory)
         layout = root / "layout"
-        _stage_cosign_layout(client, layout, digest, manifest, manifest_bytes)
+        _stage_cosign_layout(client, layout, digest, manifest, manifest_bytes, bundle=bundle)
         command = [
             policy.get("binary", "cosign"),
             "verify",
@@ -352,6 +420,8 @@ def _verify_cosign(
             "--insecure-ignore-sct=false",
             "--output=json",
         ]
+        if bundle:
+            command.append("--offline=true")
         if "key" in policy:
             key = root / "key.pem"
             _copy_material(policy["key"], key)
@@ -392,6 +462,11 @@ def _verify_cosign(
         image = critical.get("image") if isinstance(critical, dict) else None
         if not isinstance(image, dict) or image.get("docker-manifest-digest") != digest:
             raise TrustVerificationError("Cosign evidence does not match the base-image digest.")
+        if bundle:
+            # Cosign fills docker-reference from the local layout path, not a signed claim.
+            if not isinstance(critical, dict) or critical.get("type") != _COSIGN_BUNDLE_SIGNATURE_TYPE:
+                raise TrustVerificationError("Cosign did not verify an image signature bundle.")
+            continue
         identity = critical.get("identity")
         if (
             not isinstance(identity, dict)

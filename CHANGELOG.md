@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here.
 
+## Unreleased
+
+### Added
+
+- Add opt-in Cosign v3 bundle verification for registry base images (#335).
+  `signature_format = "bundle"` uses OCI referrers or their fallback index tag
+  and verifies the signer and digest, not signed repository provenance. The
+  default legacy `.sig` policy retains its exact signed-repository check.
+
 ## 0.7.1 - 2026-12-20
 
 ### Fixed
