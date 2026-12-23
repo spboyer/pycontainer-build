@@ -211,7 +211,7 @@ def context_exclude_paths(
     Each of ``output_files`` that resolves inside the context is excluded as one literal path,
     even before it exists; one outside the context adds nothing.
     """
-    excludes = list(DEFAULT_CONTEXT_EXCLUDES) if exclude_defaults else []
+    excludes: list[str] = list(DEFAULT_CONTEXT_EXCLUDES) if exclude_defaults else []
     context = Path(os.path.abspath(context_dir))
     for generated_path in (output_dir, cache_dir):
         if generated_path is None:
@@ -456,6 +456,7 @@ def file_lock(path, *, blocking=True):
             import msvcrt
 
             lock.seek(0)
+            # Poll the nonblocking CRT lock so blocking callers retry only contention.
             while True:
                 try:
                     msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)

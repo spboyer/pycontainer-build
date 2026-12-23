@@ -3,8 +3,10 @@ import json
 import logging
 import os
 import sys
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -515,6 +517,32 @@ def test_report_cannot_overwrite_image_metadata(tmp_path, monkeypatch, scanner, 
         builder.build()
     assert error.value.category == "report"
     assert json.loads((tmp_path / "output" / "index.json").read_text())["schemaVersion"] == 2
+
+
+@pytest.mark.parametrize("completes", [True, False], ids=["completes", "expires"])
+def test_process_polling_without_sleep(tmp_path, monkeypatch, completes):
+    from pycontainer import scanning
+
+    process = Mock(stdout=BytesIO(b"output"), stderr=BytesIO(), returncode=0)
+    process.poll.side_effect = [None, 0, 0] if completes else [None] * 4
+    clock = Mock(side_effect=[100, 101, 102, 103])
+    sleep = Mock()
+    monkeypatch.setattr(scanning.subprocess, "Popen", Mock(return_value=process))
+    monkeypatch.setattr(scanning, "time", SimpleNamespace(monotonic=clock, sleep=sleep))
+    monkeypatch.setattr(scanning, "SCAN_TIMEOUT_SECONDS", 2)
+
+    config = tmp_path / "unused.json"
+    if completes:
+        assert scanning._run("grype", [], config, {}, "scanner") == b"output"
+        sleep.assert_called_once()
+        process.kill.assert_not_called()
+    else:
+        with pytest.raises(scanning.ScanError, match="^Vulnerability scan scanner error: process timeout$"):
+            scanning._run("grype", [], config, {}, "scanner")
+        assert sleep.call_count == 2
+        assert process.method_calls[-2:] == [call.kill(), call.wait()]
+
+    process.wait.assert_called_once_with()
 
 
 def test_process_timeout_and_output_limit(tmp_path, monkeypatch, scanner):

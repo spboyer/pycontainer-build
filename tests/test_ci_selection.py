@@ -122,6 +122,14 @@ def test_every_core_job_uses_selection_and_summary():
     assert "paths:" not in WORKFLOW
 
 
+@pytest.mark.parametrize("command", ["populate", "verify"])
+def test_cache_portability_installs_checkout_before_running_script(command):
+    block = job_block(f"cache-portability-{command}")
+    install = re.search(r"^\s+run: python -m pip install -e \.$", block, re.M)
+    invocation = re.search(rf"^\s+python -m scripts\.check_cache_portability {command}\b", block, re.M)
+    assert install and invocation and install.end() < invocation.start()
+
+
 def check_gate(monkeypatch, *, core="true", fork=False, results=None,
                registry=False, benchmark=False, keyless="off", selection_result="success"):
     needs = {

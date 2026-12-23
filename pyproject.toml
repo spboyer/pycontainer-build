@@ -76,9 +76,11 @@ ignore = ["E501", "PT006", "PT009", "PT012", "PT018", "FIX001", "FIX002"]
 # TODO/FIXME issue links are checked by tests/test_analysis_policy.py.
 
 [tool.ruff.lint.per-file-ignores]
-# Existing lint debt; ratchet down in https://github.com/spboyer/pycontainer-build/issues/278.
-# These are file/rule exceptions, not permission to add inline blanket suppressions.
+# Reviewed rollout debt: https://github.com/spboyer/pycontainer-build/issues/278.
+# The standalone benchmark and its workers use checkout sources and synthetic I/O.
+# Preserve existing zip behavior until its pairing invariants are reviewed.
 "benchmarks/run_build_benchmarks.py" = ["B905", "E402", "TID251"]
+# Existing exception handling at plugin and core integration boundaries, plus legacy import/style debt.
 "plugins/hatch-pycontainer/src/hatch_pycontainer/hooks.py" = ["B904", "BLE001"]
 "plugins/poetry-pycontainer/src/poetry_pycontainer/plugin.py" = ["BLE001"]
 "src/pycontainer/__init__.py" = ["F401"]
@@ -96,7 +98,6 @@ ignore = ["E501", "PT006", "PT009", "PT012", "PT018", "FIX001", "FIX002"]
 "src/pycontainer/effective_config.py" = ["E731"]
 "src/pycontainer/framework.py" = ["B904", "F402"]
 "src/pycontainer/fs_utils.py" = ["E702"]
-"src/pycontainer/layer_inspect.py" = ["F401"]
 "src/pycontainer/local_image.py" = ["B905"]
 "src/pycontainer/lockfiles.py" = ["B018"]
 "src/pycontainer/oci.py" = ["E701", "E741"]
@@ -104,6 +105,7 @@ ignore = ["E501", "PT006", "PT009", "PT012", "PT018", "FIX001", "FIX002"]
 "src/pycontainer/registry_client.py" = ["B018", "TID251"]
 "src/pycontainer/sbom.py" = ["B904"]
 "src/pycontainer/squash.py" = ["B007"]
+# Legacy fixture/test style and exception assertions that still need narrower matches.
 "tests/test_auth.py" = ["E401", "E402"]
 "tests/test_base_image.py" = ["B905", "E712", "F401"]
 "tests/test_base_trust.py" = ["PT011"]

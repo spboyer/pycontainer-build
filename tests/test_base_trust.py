@@ -13,6 +13,7 @@ import pytest
 from pycontainer import builder as builder_module
 from pycontainer import base_trust
 from pycontainer import registry_client as registry_module
+from pycontainer.artifact import Descriptor, build_artifact_manifest
 from pycontainer.auth import RegistryAuth
 from pycontainer.base_trust import TrustVerificationError, verify_base_image
 from pycontainer.blob_store import BlobIntegrityError
@@ -28,6 +29,8 @@ MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 CONFIG = "application/vnd.oci.image.config.v1+json"
 LAYER = "application/vnd.oci.image.layer.v1.tar"
 SIMPLESIGNING = "application/vnd.dev.cosign.simplesigning.v1+json"
+BUNDLE = "application/vnd.dev.sigstore.bundle.v0.3+json"
+BUNDLE_SIGNATURE = "https://sigstore.dev/cosign/sign/v1"
 
 
 def _encoded(value):
@@ -139,6 +142,38 @@ class _Registry:
         assert len(content) == expected_size
         Path(destination).write_bytes(content)
         return True
+
+
+class _BundleRegistry(_Registry):
+    def __init__(self, *, api_available=True, subject_digest=None):
+        super().__init__(index=True)
+        bundle = b'{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}'
+        bundle_digest = _digest(bundle)
+        self.signature_blobs[bundle_digest] = bundle
+        referrer = build_artifact_manifest(
+            BUNDLE, Descriptor(BUNDLE, bundle_digest, len(bundle)),
+            Descriptor(INDEX, subject_digest or self.root_digest, len(self.root_bytes)),
+        )
+        self.bundle_digest = bundle_digest
+        self.referrer_digest = _digest(referrer)
+        self.manifests[self.referrer_digest] = referrer
+        self.index = {"schemaVersion": 2, "mediaType": INDEX, "manifests": [
+            {"digest": self.referrer_digest, "size": len(referrer),
+             "mediaType": MANIFEST, "artifactType": BUNDLE},
+            {"artifactType": "application/vnd.example.unrelated"},
+        ]}
+        self.api_available = api_available
+
+    def pull_referrers(self, subject_digest, artifact_type, max_bytes):
+        self.events.append(("referrers", subject_digest, artifact_type))
+        return (self.index, _encoded(self.index)) if self.api_available else None
+
+    def pull_optional_manifest_bytes(self, reference, max_bytes):
+        if reference == self.root_digest.replace(":", "-"):
+            self.events.append(("optional-manifest", reference))
+            raw = _encoded(self.index)
+            return self.index, _digest(raw), raw
+        return super().pull_optional_manifest_bytes(reference, max_bytes)
 
 
 def _builder(tmp_path, policy=None, base_image="registry.example/team/base:latest"):
@@ -596,6 +631,88 @@ def test_cosign_keyless_checks_claims_transparency_and_exact_identity(monkeypatc
     assert "GITHUB_TOKEN" not in environment
     assert environment["REGISTRY_AUTH_FILE"] != "untrusted-auth.json"
     assert environment["DOCKER_CONFIG"] != os.environ.get("DOCKER_CONFIG")
+
+
+@pytest.mark.parametrize("api_available", [True, False])
+def test_cosign_bundle_opt_in_stages_referrer_and_ignores_unsigned_reference(
+    monkeypatch, api_available,
+):
+    client = _BundleRegistry(api_available=api_available)
+    calls = []
+
+    def run(command, environment):
+        calls.append(command)
+        layout = Path(command[-1])
+        blobs = layout / "blobs" / "sha256"
+        index = json.loads((layout / "index.json").read_bytes())
+        assert [item["digest"] for item in index["manifests"]] == [client.root_digest]
+        assert (blobs / client.referrer_digest[7:]).read_bytes() == client.manifests[client.referrer_digest]
+        assert (blobs / client.bundle_digest[7:]).read_bytes() == client.signature_blobs[client.bundle_digest]
+        assert "--offline=true" in command
+        assert "--certificate-identity=builder@example.com" in command
+        assert "--certificate-oidc-issuer=https://issuer.example" in command
+        assert not any("registry.example" in argument for argument in command)
+        evidence = _cosign_evidence(client.root_digest, str(layout))
+        evidence[0]["critical"]["type"] = BUNDLE_SIGNATURE
+        return _encoded(evidence)
+
+    monkeypatch.setattr(base_trust, "_run_cosign", run)
+    policy = _policy(signature_format="bundle")
+    verify_base_image(policy, policy["repository"], client.root_digest, client.root, client.root_bytes, client)
+    assert len(calls) == 1
+    expected = [("referrers", client.root_digest, BUNDLE)]
+    if not api_available:
+        expected.append(("optional-manifest", client.root_digest.replace(":", "-")))
+    assert client.events == expected + [
+        ("manifest", client.referrer_digest), ("blob", client.bundle_digest),
+    ]
+
+
+@pytest.mark.parametrize(("problem", "error"), [
+    ("wrong-subject", "base-image subject"),
+    ("empty-listing", "No Cosign bundle signature"),
+    ("referrers-error", "unauthorized"),
+    ("conflicting-size", "conflicting descriptors"),
+    ("invalid-payload", "invalid payload"),
+])
+def test_cosign_bundle_discovery_fails_closed_before_verifier(monkeypatch, problem, error):
+    client = _BundleRegistry(subject_digest="sha256:" + "a" * 64 if problem == "wrong-subject" else None)
+    if problem == "empty-listing":
+        client.index["manifests"].clear()
+    elif problem == "referrers-error":
+        def fail(*args):
+            raise registry_module.RegistryRequestError("unauthorized")
+        monkeypatch.setattr(client, "pull_referrers", fail)
+    elif problem == "conflicting-size":
+        descriptor = client.index["manifests"][0]
+        client.index["manifests"].append(dict(descriptor, size=1))
+    elif problem == "invalid-payload":
+        descriptor = client.index["manifests"][0]
+        referrer = json.loads(client.manifests[descriptor["digest"]])
+        referrer["layers"][0]["mediaType"] = SIMPLESIGNING
+        raw = _encoded(referrer)
+        client.manifests[_digest(raw)] = raw
+        descriptor.update(digest=_digest(raw), size=len(raw))
+    monkeypatch.setattr(base_trust, "_run_cosign", lambda *args: pytest.fail("verifier ran"))
+    policy = _policy(signature_format="bundle")
+    with pytest.raises(TrustVerificationError, match=error):
+        verify_base_image(policy, policy["repository"], client.root_digest, client.root, client.root_bytes, client)
+    assert not any(event[0] in {"optional-manifest", "blob"} for event in client.events)
+
+
+@pytest.mark.parametrize("problem", ["wrong-digest", "legacy"])
+def test_cosign_bundle_requires_verified_bundle_claim(monkeypatch, problem):
+    client = _BundleRegistry()
+    policy = _policy(signature_format="bundle")
+    output = _cosign_evidence(client.root_digest, policy["repository"])
+    if problem != "legacy":
+        output[0]["critical"]["type"] = BUNDLE_SIGNATURE
+    if problem == "wrong-digest":
+        output[0]["critical"]["image"]["docker-manifest-digest"] = client.child_digest
+
+    monkeypatch.setattr(base_trust, "_run_cosign", lambda *args: _encoded(output))
+    with pytest.raises(TrustVerificationError):
+        verify_base_image(policy, policy["repository"], client.root_digest, client.root, client.root_bytes, client)
 
 
 def test_cosign_public_key_is_snapshotted_before_verification(tmp_path, monkeypatch):

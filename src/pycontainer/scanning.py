@@ -175,6 +175,7 @@ def _run(executable, args, config_file, environment, category):
             reader.start()
         deadline = time.monotonic() + SCAN_TIMEOUT_SECONDS
         try:
+            # Poll for process exit, the deadline, and overflow signaled by the pipe readers.
             while process.poll() is None:
                 if time.monotonic() > deadline:
                     raise ScanError(category, "process timeout")
