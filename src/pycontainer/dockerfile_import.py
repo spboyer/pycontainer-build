@@ -1,11 +1,12 @@
 """Import a Dockerfile into pycontainer-build configuration (stdlib only)."""
 import json
+import os
 import re
 import shlex
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 TABLE_NAME = "tool.pycontainer"
 DEFAULT_SHELL = ["/bin/sh", "-c"]
@@ -41,6 +42,35 @@ UNSUPPORTED_ADVICE = {
     "MAINTAINER": "deprecated; add a maintainer entry under [tool.pycontainer.labels] if needed",
 }
 
+DIAGNOSTIC_KINDS = {
+    "PCI-SYNTAX-IGNORED": "info",
+    "PCI-ARG-ESCAPED-DOLLAR": "unverified",
+    "PCI-ARG-UNDEFINED": "unverified",
+    "PCI-ARG-DEFAULT-EXPANSION": "unverified",
+    "PCI-ARG-NO-DEFAULT": "lossy",
+    "PCI-MULTI-STAGE": "unsupported",
+    "PCI-NON-FINAL-INSTRUCTION": "unsupported",
+    "PCI-FROM-UNDEFINED-ARG": "lossy",
+    "PCI-FROM-STAGE": "unsupported",
+    "PCI-FROM-SCRATCH": "unsupported",
+    "PCI-FROM-PLATFORM-UNDEFINED": "unverified",
+    "PCI-UNDEFINED-VARIABLE": "lossy",
+    "PCI-ARG-INHERITANCE": "unverified",
+    "PCI-EXPOSE-UDP": "unsupported",
+    "PCI-EXPOSE-INVALID": "lossy",
+    "PCI-SHELL-FORM": "info",
+    "PCI-SHELL-DISTROLESS": "unverified",
+    "PCI-SHELL-INVALID": "lossy",
+    "PCI-SHELL-PARTIAL": "lossy",
+    "PCI-STOPSIGNAL-INVALID": "unsupported",
+    "PCI-STOPSIGNAL-MAPPED": "info",
+    "PCI-VOLUME-EMPTY": "lossy",
+    "PCI-VOLUME-INVALID": "lossy",
+    "PCI-VOLUME-METADATA": "info",
+    "PCI-INSTRUCTION-UNSUPPORTED": "unsupported",
+    "PCI-INSTRUCTION-UNKNOWN": "unsupported",
+}
+
 
 @dataclass
 class Instruction:
@@ -65,11 +95,29 @@ class ParsedDockerfile:
     stages: List[Stage]
 
 
+@dataclass(frozen=True)
+class Diagnostic:
+    code: str
+    severity: str
+    kind: str
+    line: Optional[int]
+    instruction: Optional[str]
+    message: str
+    json_message: str
+
+
 @dataclass
 class ImportResult:
     config: Dict[str, object]
-    warnings: List[str]
-    notes: List[str]
+    diagnostics: List[Diagnostic]
+
+    @property
+    def warnings(self) -> List[str]:
+        return [item.message for item in self.diagnostics if item.severity == "warning"]
+
+    @property
+    def notes(self) -> List[str]:
+        return [item.message for item in self.diagnostics if item.severity == "note"]
 
 
 def parse_dockerfile(text: str) -> ParsedDockerfile:
@@ -267,17 +315,28 @@ def import_dockerfile(
     current_shell = validate_shell(shell, "shell") if shell is not None else list(DEFAULT_SHELL)
     parsed = parse_dockerfile(text)
     overrides = dict(build_args or {})
-    warnings: List[str] = []
-    notes: List[str] = []
+    diagnostics: List[Diagnostic] = []
     config: Dict[str, object] = {}
 
+    def _diag(
+        code: str, location: Optional[Tuple[int, str]], message: str, *,
+        severity: str = "warning", json_message: Optional[str] = None,
+    ) -> None:
+        line, instruction = location if location is not None else (None, None)
+        diagnostics.append(Diagnostic(
+            code, severity, DIAGNOSTIC_KINDS[code], line, instruction, message,
+            message if json_message is None else json_message,
+        ))
+
     if "syntax" in parsed.directives:
-        notes.append(f"Parser directive syntax={parsed.directives['syntax']} was read and ignored.")
+        _diag("PCI-SYNTAX-IGNORED", None,
+              f"Parser directive syntax={parsed.directives['syntax']} was read and ignored.",
+              severity="note")
 
     def warn_unverified_arg_escape(ins: Instruction, key: str) -> None:
         escape = parsed.directives.get("escape", "\\")
         if strict_diagnostics and key not in overrides and f"{escape}$" in ins.args:
-            warnings.append(
+            _diag("PCI-ARG-ESCAPED-DOLLAR", (ins.line, ins.name),
                 f"Line {ins.line}: ARG {key} has an escaped dollar; default translation "
                 "is not verified. Supply --build-arg."
             )
@@ -289,41 +348,49 @@ def import_dockerfile(
             if strict_diagnostics and val is not None and key not in overrides:
                 expanded, missing = substitute(val, global_vars)
                 for name in missing:
-                    warnings.append(f"Line {ins.line}: ARG {key} references undefined variable {name}.")
+                    _diag("PCI-ARG-UNDEFINED", (ins.line, ins.name),
+                          f"Line {ins.line}: ARG {key} references undefined variable {name}.")
                 if not missing and expanded != val:
-                    warnings.append(
+                    _diag("PCI-ARG-DEFAULT-EXPANSION", (ins.line, ins.name),
                         f"Line {ins.line}: ARG {key} default expansion is not verified; "
                         "supply --build-arg."
                     )
             global_vars[key] = overrides.get(key, val if val is not None else "")
             if (val is None or (strict_diagnostics and ins.args.strip() == key)) and key not in overrides:
-                warnings.append(f"Line {ins.line}: ARG {key} has no default; treated as empty.")
+                _diag("PCI-ARG-NO-DEFAULT", (ins.line, ins.name),
+                      f"Line {ins.line}: ARG {key} has no default; treated as empty.")
 
     final = parsed.stages[-1]
+    from_location = (final.line, "FROM")
     if len(parsed.stages) > 1:
         names = ", ".join(s.name or f"#{i}" for i, s in enumerate(parsed.stages[:-1]))
-        warnings.append(
+        _diag("PCI-MULTI-STAGE", from_location,
             f"Multi-stage build: only the final stage (line {final.line}) is imported; "
-            f"earlier stages ({names}) are not built or copied from."
+            f"earlier stages ({names}) are not built or copied from.",
+            json_message=f"Multi-stage build: only the final stage (line {final.line}) is imported; "
+                         "earlier stages are not built or copied from.",
         )
         for stage in parsed.stages[:-1]:
             for ins in stage.instructions:
                 if ins.name in UNSUPPORTED_ADVICE:
-                    warnings.append(
+                    _diag("PCI-NON-FINAL-INSTRUCTION", (ins.line, ins.name),
                         f"Line {ins.line}: {ins.name} in non-final stage ignored."
                     )
 
     base, missing = substitute(final.base, global_vars)
     for name in missing:
-        warnings.append(f"Line {final.line}: FROM references undefined ARG {name}.")
+        _diag("PCI-FROM-UNDEFINED-ARG", from_location,
+              f"Line {final.line}: FROM references undefined ARG {name}.")
     earlier = {s.name for s in parsed.stages[:-1] if s.name}
     if base in earlier:
-        warnings.append(
+        _diag("PCI-FROM-STAGE", from_location,
             f"Line {final.line}: FROM {base} references an earlier stage; "
-            "set base_image manually to a registry image."
+            "set base_image manually to a registry image.",
+            json_message=f"Line {final.line}: FROM references an earlier stage; "
+                         "set base_image manually to a registry image.",
         )
     elif base.lower() == "scratch":
-        warnings.append(
+        _diag("PCI-FROM-SCRATCH", from_location,
             f"Line {final.line}: FROM scratch is not supported; "
             "base_image must be a registry image."
         )
@@ -333,7 +400,7 @@ def import_dockerfile(
         platform, missing = substitute(final.platform, global_vars)
         if strict_diagnostics:
             for name in missing:
-                warnings.append(
+                _diag("PCI-FROM-PLATFORM-UNDEFINED", from_location,
                     f"Line {final.line}: FROM --platform could not resolve ARG {name}; "
                     "use a literal platform."
                 )
@@ -351,16 +418,18 @@ def import_dockerfile(
     def expand(ins: Instruction, value: str) -> str:
         out, miss = substitute(value, variables)
         for name in miss:
-            warnings.append(f"Line {ins.line}: {ins.name} references undefined variable {name}.")
+            _diag("PCI-UNDEFINED-VARIABLE", (ins.line, ins.name),
+                  f"Line {ins.line}: {ins.name} references undefined variable {name}.")
         return out
 
     for ins in final.instructions:
         name = ins.name
+        location = (ins.line, name)
         if name == "ARG":
             for key, val in _parse_key_values(ins.args):
                 warn_unverified_arg_escape(ins, key)
                 if strict_diagnostics and ins.args.strip() == key and key not in overrides:
-                    warnings.append(
+                    _diag("PCI-ARG-INHERITANCE", location,
                         f"Line {ins.line}: ARG {key} has no explicit default; "
                         "stage ARG inheritance is not verified. Supply --build-arg."
                     )
@@ -370,12 +439,14 @@ def import_dockerfile(
                     stage_args[key], missing = substitute(val, variables)
                     if strict_diagnostics:
                         for item in missing:
-                            warnings.append(f"Line {ins.line}: ARG {key} references undefined variable {item}.")
+                            _diag("PCI-ARG-UNDEFINED", location,
+                                  f"Line {ins.line}: ARG {key} references undefined variable {item}.")
                 elif key in global_vars:
                     stage_args[key] = global_vars[key]
                 else:
                     stage_args[key] = ""
-                    warnings.append(f"Line {ins.line}: ARG {key} has no default; treated as empty.")
+                    _diag("PCI-ARG-NO-DEFAULT", location,
+                          f"Line {ins.line}: ARG {key} has no default; treated as empty.")
                 variables[key] = stage_args[key]
         elif name == "ENV":
             for key, val in _parse_key_values(expand(ins, ins.args)):
@@ -393,22 +464,27 @@ def import_dockerfile(
             for token in expand(ins, ins.args).split():
                 port, _, proto = token.partition("/")
                 if proto.lower() == "udp":
-                    warnings.append(f"Line {ins.line}: EXPOSE {token} is UDP; only TCP ports are imported.")
+                    _diag("PCI-EXPOSE-UDP", location,
+                          f"Line {ins.line}: EXPOSE {token} is UDP; only TCP ports are imported.",
+                          json_message=f"Line {ins.line}: EXPOSE specifies UDP; only TCP ports are imported.")
                 elif re.fullmatch(r"\d+", port):
                     if int(port) not in ports:
                         ports.append(int(port))
                 else:
-                    warnings.append(f"Line {ins.line}: EXPOSE {token} is not a numeric port; skipped.")
+                    _diag("PCI-EXPOSE-INVALID", location,
+                          f"Line {ins.line}: EXPOSE {token} is not a numeric port; skipped.",
+                          json_message=f"Line {ins.line}: EXPOSE has a non-numeric port; skipped.")
         elif name in ("CMD", "ENTRYPOINT"):
             key = "cmd" if name == "CMD" else "entrypoint"
             config[key] = _command_list(ins.args, current_shell)
             if _exec_form(ins.args) is None:
-                notes.append(
+                _diag("PCI-SHELL-FORM", location,
                     f"Line {ins.line}: {name} shell form converted to {current_shell} + command "
-                    "(text kept verbatim; the shell must exist in the target image)."
+                    "(text kept verbatim; the shell must exist in the target image).",
+                    severity="note",
                 )
                 if "distroless" in str(config.get("base_image", "")).lower():
-                    warnings.append(
+                    _diag("PCI-SHELL-DISTROLESS", location,
                         f"Line {ins.line}: {name} shell form needs {current_shell[0]}, which "
                         "distroless images usually lack; use exec form instead."
                     )
@@ -416,12 +492,12 @@ def import_dockerfile(
             try:
                 current_shell = validate_shell(_exec_form(ins.args), "SHELL")
             except ValueError:
-                warnings.append(
+                _diag("PCI-SHELL-INVALID", location,
                     f"Line {ins.line}: SHELL must be a JSON array of strings with a non-empty "
                     "executable; ignored."
                 )
             else:
-                warnings.append(
+                _diag("PCI-SHELL-PARTIAL", location,
                     f"Line {ins.line}: SHELL {current_shell} applied only to later shell-form "
                     "CMD/ENTRYPOINT conversion; RUN is not executed, and the shell is not "
                     "recorded in the image config or inherited by images built from it."
@@ -430,32 +506,38 @@ def import_dockerfile(
             value = expand(ins, ins.args).strip()
             signal = _import_stop_signal(value)
             if signal is None:
-                warnings.append(
-                    f"Line {ins.line}: STOPSIGNAL {value!r} is not a recognized Linux signal; skipped."
+                _diag("PCI-STOPSIGNAL-INVALID", location,
+                    f"Line {ins.line}: STOPSIGNAL {value!r} is not a recognized Linux signal; skipped.",
+                    json_message=f"Line {ins.line}: STOPSIGNAL is not a recognized Linux signal; skipped.",
                 )
             else:
                 config["stop_signal"] = signal
                 if signal != value:
-                    notes.append(f"Line {ins.line}: STOPSIGNAL {value} mapped to {signal}.")
+                    _diag("PCI-STOPSIGNAL-MAPPED", location,
+                          f"Line {ins.line}: STOPSIGNAL {value} mapped to {signal}.",
+                          severity="note",
+                          json_message=f"Line {ins.line}: STOPSIGNAL mapped to {signal}.")
         elif name == "VOLUME":
             paths = _volume_paths(expand(ins, ins.args))
             if not paths:
-                warnings.append(f"Line {ins.line}: VOLUME has no paths; skipped.")
+                _diag("PCI-VOLUME-EMPTY", location, f"Line {ins.line}: VOLUME has no paths; skipped.")
                 continue
             for path in paths:
                 candidate = path.rstrip("/") or path
                 try:
                     validate_volume(candidate)
                 except ValueError:
-                    warnings.append(
+                    _diag("PCI-VOLUME-INVALID", location,
                         f"Line {ins.line}: VOLUME {path!r} is not a normalized absolute, "
-                        "non-root container path (relative or unsafe); skipped."
+                        "non-root container path (relative or unsafe); skipped.",
+                        json_message=f"Line {ins.line}: VOLUME has a relative or unsafe path; skipped.",
                     )
                     continue
                 if candidate not in volumes:
                     volumes.append(candidate)
-            notes.append(
-                f"Line {ins.line}: VOLUME imported as image metadata only; no mount is created."
+            _diag("PCI-VOLUME-METADATA", location,
+                f"Line {ins.line}: VOLUME imported as image metadata only; no mount is created.",
+                severity="note",
             )
         elif name == "USER":
             value, unresolved = substitute(ins.args, variables)
@@ -472,14 +554,15 @@ def import_dockerfile(
                 raise ValueError(f"Line {ins.line}: USER is invalid: {exc}") from None
             config["user"] = value
         elif name == "MAINTAINER":
-            warnings.append(f"Line {ins.line}: MAINTAINER unsupported: {UNSUPPORTED_ADVICE[name]}.")
+            _diag("PCI-INSTRUCTION-UNSUPPORTED", location,
+                  f"Line {ins.line}: MAINTAINER unsupported: {UNSUPPORTED_ADVICE[name]}.")
         elif name in UNSUPPORTED_ADVICE:
             detail = UNSUPPORTED_ADVICE[name]
             if name in ("COPY", "ADD") and re.search(r"--from=", ins.args):
                 detail = "copying from another stage or image is not supported; " + detail
-            warnings.append(f"Line {ins.line}: {name} unsupported: {detail}.")
+            _diag("PCI-INSTRUCTION-UNSUPPORTED", location, f"Line {ins.line}: {name} unsupported: {detail}.")
         else:
-            warnings.append(f"Line {ins.line}: unknown instruction {name} ignored.")
+            _diag("PCI-INSTRUCTION-UNKNOWN", location, f"Line {ins.line}: unknown instruction {name} ignored.")
 
     if workdir_set:
         config["workdir"] = workdir
@@ -491,7 +574,7 @@ def import_dockerfile(
         config["exposed_ports"] = ports
     if volumes:
         config["volumes"] = volumes
-    return ImportResult(config, warnings, notes)
+    return ImportResult(config, diagnostics)
 
 
 def _toml_value(value: object) -> str:
@@ -601,6 +684,53 @@ def format_report(result: ImportResult, source: str) -> str:
     return "\n".join(lines)
 
 
+def _same_file(first: Path, second: Path) -> bool:
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except FileNotFoundError:
+        return False
+
+
+def _write_diagnostics(
+    path: Path, result: ImportResult, source: str, strict: bool, outcome: str,
+    build_args: Iterable[Tuple[str, str]],
+) -> None:
+    replacements = {value: f"<build-arg:{key}>" for key, value in build_args if value}
+    # Match longer values first and never re-process a placeholder.
+    pattern = re.compile("|".join(map(re.escape, sorted(replacements, key=len, reverse=True)))) \
+        if replacements else None
+
+    def redact(message: str) -> str:
+        return pattern.sub(lambda match: replacements[match[0]], message) if pattern else message
+
+    payload = {
+        "schema": "pycontainer.import-diagnostics",
+        "version": 1,
+        "source": redact(source),
+        "strict": strict,
+        "outcome": outcome,
+        "summary": {"notes": len(result.notes), "warnings": len(result.warnings)},
+        "diagnostics": [
+            {
+                "code": item.code,
+                "severity": item.severity,
+                "kind": item.kind,
+                "line": item.line,
+                "instruction": redact(item.instruction) if item.instruction is not None else None,
+                "message": redact(item.json_message),
+            }
+            for item in result.diagnostics
+        ],
+    }
+    try:
+        path.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=False) + "\n",
+                        encoding="utf-8", newline="\n")
+    except OSError as exc:
+        raise ValueError(f"Could not write import diagnostics: {exc}") from exc
+
+
 def run_import_streams(
     dockerfile: Path,
     output: Optional[Path],
@@ -610,8 +740,20 @@ def run_import_streams(
     *,
     strict: bool = False,
     toml_only: bool = False,
+    diagnostics_json: Optional[Path] = None,
+    diagnostics_build_args: Optional[List[Tuple[str, str]]] = None,
 ) -> Tuple[str, str, int]:
     """Run the import; return (stdout, stderr, exit code)."""
+    if diagnostics_json is not None:
+        for other, label in ((dockerfile, "the Dockerfile"), (output, "--output")):
+            if other is None:
+                continue
+            try:
+                collision = _same_file(diagnostics_json, other)
+            except (OSError, RuntimeError) as exc:
+                raise ValueError(f"Could not compare --diagnostics-json with {label}: {exc}") from exc
+            if collision:
+                raise ValueError(f"--diagnostics-json and {label} must name different files.")
     if not dockerfile.is_file():
         raise FileNotFoundError(f"Dockerfile not found: {dockerfile}")
     result = import_dockerfile(
@@ -620,16 +762,26 @@ def run_import_streams(
     )
     report = format_report(result, str(dockerfile))
 
+    def write_diagnostics(outcome: str) -> None:
+        if diagnostics_json is not None:
+            _write_diagnostics(
+                diagnostics_json, result, str(dockerfile), strict, outcome,
+                (build_args or {}).items() if diagnostics_build_args is None else diagnostics_build_args,
+            )
+
     if strict and result.warnings:
+        write_diagnostics("strict-failed")
         message = f"{report}\n\nStrict mode: warnings found; configuration not emitted or written."
         return ("", message, 3) if toml_only else (message, "", 3)
 
     snippet = render_toml(result.config)
     if output is None:
+        write_diagnostics("emitted")
         if toml_only:
             return snippet, report, 0
         return f"{report}\n\n{snippet}", "", 0
     if output.exists() and not force:
+        write_diagnostics("refused")
         if toml_only:
             return "", f"{report}\n\nRefusing to overwrite existing {output}; use --force to merge.", 1
         return (
@@ -638,18 +790,23 @@ def run_import_streams(
             "",
             1,
         )
-    if output.exists():
-        existing = output.read_text(encoding="utf-8")
-        if "build" in tomllib.loads(existing):
-            raise ValueError(
-                f"{output} already defines [build]; refusing to add [tool.pycontainer] "
-                "because a config file must use exactly one pycontainer table. "
-                "Move the settings by hand or write to a new file."
-            )
-        content = merge_into_pyproject(existing, snippet)
-    else:
-        content = snippet
-    output.write_text(content, encoding="utf-8")
+    outcome = "refused"
+    try:
+        if output.exists():
+            existing = output.read_text(encoding="utf-8")
+            if "build" in tomllib.loads(existing):
+                raise ValueError(
+                    f"{output} already defines [build]; refusing to add [tool.pycontainer] "
+                    "because a config file must use exactly one pycontainer table. "
+                    "Move the settings by hand or write to a new file."
+                )
+            content = merge_into_pyproject(existing, snippet)
+        else:
+            content = snippet
+        output.write_text(content, encoding="utf-8")
+        outcome = "written"
+    finally:
+        write_diagnostics(outcome)
     message = f"{report}\n\nWrote {output}"
     return ("", message, 0) if toml_only else (message, "", 0)
 

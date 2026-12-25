@@ -11,6 +11,7 @@ import pytest
 
 from pycontainer import cli
 from pycontainer.dockerfile_import import (
+    DIAGNOSTIC_KINDS,
     import_dockerfile,
     merge_into_pyproject,
     parse_dockerfile,
@@ -642,6 +643,148 @@ def test_strict_parse_error_still_exits_two(tmp_path, monkeypatch, capsys):
     assert captured.out == ""
     assert "FROM" in captured.err
     assert not output.exists()
+
+
+def test_diagnostics_json_v1(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    syntax = 'frontend/é"\\custom'
+    text = f"# syntax={syntax}\nARG PORT\nFROM python:3.12\nHEALTHCHECK NONE\nEXPOSE 53/udp\nMYSTERY hi\n"
+    Path("Dockerfile").write_text(text, encoding="utf-8")
+    report = Path("diagnostics.json")
+    report.write_text("stale report", encoding="utf-8")
+    assert _run_cli(monkeypatch, ["import", "Dockerfile", "--strict", "--diagnostics-json", str(report)]) == 3
+    payload = report.read_bytes()
+    assert payload.endswith(b"\n") and not payload.endswith(b"\r\n")
+    assert 'é\\"\\\\custom'.encode() in payload
+    assert json.loads(payload) == {
+        "schema": "pycontainer.import-diagnostics",
+        "version": 1,
+        "source": "Dockerfile",
+        "strict": True,
+        "outcome": "strict-failed",
+        "summary": {"notes": 1, "warnings": 4},
+        "diagnostics": [
+            {"code": "PCI-SYNTAX-IGNORED", "severity": "note", "kind": "info",
+             "line": None, "instruction": None,
+             "message": f"Parser directive syntax={syntax} was read and ignored."},
+            {"code": "PCI-ARG-NO-DEFAULT", "severity": "warning", "kind": "lossy",
+             "line": 2, "instruction": "ARG",
+             "message": "Line 2: ARG PORT has no default; treated as empty."},
+            {"code": "PCI-INSTRUCTION-UNSUPPORTED", "severity": "warning", "kind": "unsupported",
+             "line": 4, "instruction": "HEALTHCHECK",
+             "message": "Line 4: HEALTHCHECK unsupported: health checks are not supported; "
+                        "configure them in your runtime."},
+            {"code": "PCI-EXPOSE-UDP", "severity": "warning", "kind": "unsupported",
+             "line": 5, "instruction": "EXPOSE",
+             "message": "Line 5: EXPOSE specifies UDP; only TCP ports are imported."},
+            {"code": "PCI-INSTRUCTION-UNKNOWN", "severity": "warning", "kind": "unsupported",
+             "line": 6, "instruction": "MYSTERY",
+             "message": "Line 6: unknown instruction MYSTERY ignored."},
+        ],
+    }
+
+
+def test_diagnostics_json_omits_build_arg_values(tmp_path, monkeypatch, capsys):
+    sentinel = "DO-NOT-ECHO-THIS"
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(
+        f"ARG BASE\nFROM python:3.12 AS {sentinel}\nFROM $BASE\n"
+        f"ARG {sentinel}\nARG EARLIER_VALUE\nARG SECRET\n"
+        "EXPOSE $SECRET\nSTOPSIGNAL $SECRET\nVOLUME $SECRET\n",
+        encoding="utf-8",
+    )
+    report = tmp_path / "diagnostics.json"
+    assert _run_cli(monkeypatch, [
+        "import", str(dockerfile), "--strict", "--diagnostics-json", str(report),
+        "--build-arg", f"BASE={sentinel}", "--build-arg", "SECRET=EARLIER_VALUE",
+        "--build-arg", f"SECRET={sentinel} two-paths",
+    ]) == 3
+    assert sentinel in capsys.readouterr().out
+    raw = report.read_text(encoding="utf-8")
+    assert sentinel not in raw and "two-paths" not in raw and "EARLIER_VALUE" not in raw
+    assert "<build-arg:BASE>" in raw and "<build-arg:SECRET>" in raw
+    assert {item["code"] for item in json.loads(raw)["diagnostics"]} >= {
+        "PCI-MULTI-STAGE", "PCI-FROM-STAGE", "PCI-ARG-INHERITANCE",
+        "PCI-EXPOSE-INVALID", "PCI-STOPSIGNAL-INVALID", "PCI-VOLUME-INVALID",
+    }
+
+
+@pytest.mark.parametrize("output_format", ["text", "toml"])
+@pytest.mark.parametrize(
+    ("text", "original", "flags", "expected_code", "outcome"),
+    [
+        (SAMPLE, None, [], 0, "emitted"),
+        (SAMPLE, b"old", [], 1, "refused"),
+        (SAMPLE, None, ["--strict"], 3, "strict-failed"),
+        (SAMPLE, b"old", ["--strict", "--force"], 3, "strict-failed"),
+        ("FROM python:3.12\nCMD echo hi\n", b"[project]\n", ["--strict", "--force"], 0, "written"),
+        ("FROM python:3.12\n", b"[build]\n", ["--force"], 2, "refused"),
+        ("RUN echo missing-from\n", None, ["--strict"], 2, None),
+    ],
+)
+def test_diagnostics_json_preserves_streams_and_output(
+    tmp_path, monkeypatch, capsysbinary, output_format, text, original, flags, expected_code, outcome
+):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(text, encoding="utf-8")
+    output = tmp_path / "pyproject.toml"
+    report = tmp_path / "diagnostics.json"
+    args = ["import", str(dockerfile), "--format", output_format, *flags]
+    if original is not None:
+        output.write_bytes(original)
+    if outcome != "emitted":
+        args += ["--output", str(output)]
+
+    assert _run_cli(monkeypatch, args) == expected_code
+    captured = capsysbinary.readouterr()
+    config = output.read_bytes() if output.exists() else None
+    if original is not None:
+        output.write_bytes(original)
+
+    assert _run_cli(monkeypatch, [*args, "--diagnostics-json", str(report)]) == expected_code
+    assert capsysbinary.readouterr() == captured
+    assert (output.read_bytes() if output.exists() else None) == config
+    if outcome is None:
+        assert not report.exists()
+    else:
+        payload = json.loads(report.read_bytes())
+        assert payload["outcome"] == outcome
+        assert payload["strict"] == ("--strict" in flags)
+        assert all(DIAGNOSTIC_KINDS[item["code"]] == item["kind"] for item in payload["diagnostics"])
+    if expected_code != 0:
+        assert config == original
+
+
+@pytest.mark.parametrize("alias", ["identical", "normalized", "symlink", "hardlink"])
+@pytest.mark.parametrize("target_name", ["Dockerfile", "pyproject.toml"])
+def test_diagnostics_json_rejects_file_alias(tmp_path, monkeypatch, capsys, alias, target_name):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(SAMPLE, encoding="utf-8")
+    output = tmp_path / "pyproject.toml"
+    output.write_bytes(b"[project]\n")
+    target = tmp_path / target_name
+    original = target.read_bytes()
+    report = target
+    if alias == "normalized":
+        folder = tmp_path / "folder"
+        folder.mkdir()
+        report = folder / ".." / target.name
+    elif alias in {"symlink", "hardlink"}:
+        report = tmp_path / "report.json"
+        try:
+            if alias == "symlink":
+                report.symlink_to(target)
+            else:
+                os.link(target, report)
+        except OSError as exc:
+            pytest.skip(f"Cannot create {alias} on the test filesystem: {exc}")
+    assert _run_cli(monkeypatch, [
+        "import", str(dockerfile), "-o", str(output), "--strict", "--force",
+        "--diagnostics-json", str(report),
+    ]) == 2
+    assert "must name different files" in capsys.readouterr().err
+    assert target.read_bytes() == original
+    assert output.read_bytes() == b"[project]\n"
 
 
 def test_imported_config_is_consumed_by_build_cli(tmp_path, monkeypatch):

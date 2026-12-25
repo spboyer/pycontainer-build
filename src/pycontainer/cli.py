@@ -795,6 +795,7 @@ def main():
     imp.add_argument("--build-arg",action="append",default=[],metavar="KEY=VALUE",help="Value for a Dockerfile ARG (repeatable)")
     imp.add_argument("--shell",metavar="JSON",help='Shell for shell-form CMD/ENTRYPOINT conversion as a JSON array, e.g. \'["/bin/bash", "-c"]\' (default: ["/bin/sh", "-c"]); a later Dockerfile SHELL still applies')
     imp.add_argument("--format",choices=("text","toml"),default="text",help="text (default): report and snippet; toml: TOML on stdout unless --output, report on stderr")
+    imp.add_argument("--diagnostics-json",metavar="PATH",help="Write a separate versioned JSON import diagnostics report")
     imp.add_argument("--strict",action="store_true",help="Fail on import warnings before writing or emitting configuration (exit 3)")
     # --- end import subcommand ---
     ins=sub.add_parser("inspect",help="Inspect the layers of a local OCI layout or docker-save archive")
@@ -954,12 +955,15 @@ def main():
                 key,separator,_=item.partition("=")
                 if not separator or not ARGUMENT_NAME.fullmatch(key):
                     parser.error("--build-arg requires KEY=VALUE with a valid argument name.")
-        build_args=dict(a.partition("=")[::2] for a in args.build_arg)
+        build_arg_items=[a.partition("=")[::2] for a in args.build_arg]
+        build_args=dict(build_arg_items)
         try:
             shell=parse_shell_option(args.shell) if args.shell is not None else None
             stdout,stderr,code=run_import_streams(
                 Path(args.dockerfile),Path(args.output) if args.output else None,args.force,build_args,shell,
                 strict=args.strict,toml_only=args.format=="toml",
+                diagnostics_json=Path(args.diagnostics_json) if args.diagnostics_json is not None else None,
+                diagnostics_build_args=build_arg_items,
             )
         except (FileNotFoundError,ValueError) as exc:
             parser.error(str(exc))
