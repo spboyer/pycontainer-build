@@ -1,0 +1,26 @@
+---
+import ReleaseShell from '../../components/ReleaseShell.astro';
+import { base, repository } from '../../../site.config.mjs';
+
+const command = 'pycontainer import Dockerfile --strict --output pyproject.toml --diagnostics-json diagnostics.json';
+---
+
+<ReleaseShell title="Read Dockerfile import diagnostics from scripts" description="Use a separate, versioned JSON report when migrating a Dockerfile." pathname="blog/0.10.0/">
+  <article class="release-prose">
+    <header class="release-hero">
+      <p class="eyebrow">RELEASE WALKTHROUGH / 2026-12-25</p>
+      <h1>Read import diagnostics.<br /><em>Keep existing output.</em></h1>
+      <p class="release-deck">Use an opt-in JSON report to track unsupported or lossy Dockerfile instructions in CI.</p>
+    </header>
+    <section>
+      <h2>Write the report beside the build definition</h2>
+      <pre><code>{command}</code></pre>
+      <p>Keep the report path separate from the TOML output. The JSON report records the outcome and stable diagnostic codes, even when strict mode refuses to write a configuration. A clean report is not proof that the generated configuration produces an equivalent image.</p>
+      <p>See the <a href={`${base}docs/build/dockerfile-import/#machine-readable-diagnostics`}>schema and outcomes</a> before adding a CI gate.</p>
+    </section>
+    <div class="release-links">
+      <a class="button primary" href={`${base}releases/0.10.0/`}>Open release notes</a>
+      <a class="button dark" href={`${repository}/releases/tag/v0.10.0`}>GitHub release</a>
+    </div>
+  </article>
+</ReleaseShell>

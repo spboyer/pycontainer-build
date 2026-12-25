@@ -24,7 +24,7 @@ poetry self add poetry-pycontainer
 
 For source development or before plugin publication, install both packages from
 a repository checkout into Poetry's own environment. The plugin accepts core
-0.3.1 through 0.9.x:
+0.3.1 through 0.10.x:
 
 ```bash
 poetry self add /path/to/pycontainer-build
