@@ -1,0 +1,29 @@
+---
+import ReleaseShell from '../../components/ReleaseShell.astro';
+import { base, repository } from '../../../site.config.mjs';
+---
+
+<ReleaseShell title="v0.10.0 release notes" description="Opt-in Dockerfile import diagnostics and clearer filesystem and BuildKit compatibility boundaries." pathname="releases/0.10.0/">
+  <header class="release-hero">
+    <p class="eyebrow">FEATURE RELEASE / 2026-12-25</p>
+    <h1>v0.10.0<br /><em>Compatibility and diagnostics.</em></h1>
+    <p class="release-deck">Read Dockerfile migration diagnostics in CI without changing your existing import commands. Normal builds stay daemon-free.</p>
+  </header>
+  <div class="release-grid">
+    <article class="release-card">
+      <p class="eyebrow">DOCKERFILE MIGRATION</p>
+      <h2>Opt-in JSON reports</h2>
+      <p>Use <code>--diagnostics-json PATH</code> for a separate, versioned report with stable diagnostic codes. Default output and strict-mode behavior are unchanged.</p>
+      <a class="text-link" href={`${base}docs/build/dockerfile-import/#machine-readable-diagnostics`}>Dockerfile import guide</a>
+    </article>
+    <article class="release-card">
+      <p class="eyebrow">COMPATIBILITY</p>
+      <h2>Know what has not changed</h2>
+      <p>The <a href={`${base}docs/reference/filesystem-parity/`}>filesystem parity contract</a> describes both readers as they work today. The <a href={`${base}docs/integrations/buildkit-frontend/`}>BuildKit contract</a> is a design only; no frontend or BuildKit-compatible result ships.</p>
+    </article>
+  </div>
+  <div class="release-links">
+    <a class="button primary" href={`${base}blog/0.10.0/`}>Read the diagnostics walkthrough</a>
+    <a class="button dark" href={`${repository}/blob/main/CHANGELOG.md#0100---2026-12-25`}>Read the changelog</a>
+  </div>
+</ReleaseShell>

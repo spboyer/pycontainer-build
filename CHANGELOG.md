@@ -4,6 +4,24 @@ All notable changes to this project are documented here.
 
 ## Unreleased
 
+## 0.10.0 - 2026-12-25
+
+### Added
+
+- Write opt-in, versioned JSON diagnostics with `pycontainer import
+  --diagnostics-json PATH` ([#360](https://github.com/spboyer/pycontainer-build/pull/360)).
+  Default output and strict-mode behavior are unchanged; a clean report does
+  not prove Dockerfile equivalence.
+
+### Documentation and verification
+
+- Document and characterize where the OCI stage and inspection readers agree
+  and differ, without changing either reader
+  ([#361](https://github.com/spboyer/pycontainer-build/pull/361)).
+- Publish a design contract for a possible single-platform BuildKit frontend
+  ([#362](https://github.com/spboyer/pycontainer-build/pull/362)). No frontend,
+  BuildKit-compatible result, or daemon dependency ships.
+
 ## 0.9.0 - 2026-12-23
 
 Version 0.8.0 was [skipped](https://github.com/spboyer/pycontainer-build/issues/346).
