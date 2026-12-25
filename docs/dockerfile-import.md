@@ -11,7 +11,7 @@ pycontainer import Dockerfile -o pyproject.toml --force
 pycontainer import Dockerfile --build-arg PY=3.12
 pycontainer import Dockerfile --shell '["/bin/bash", "-c"]'
 pycontainer import Dockerfile --format toml > imported.toml
-pycontainer import Dockerfile --strict --output pyproject.toml
+pycontainer import Dockerfile --strict --output pyproject.toml --diagnostics-json diagnostics.json
 ```
 
 ## Output formats and strict mode
@@ -30,8 +30,8 @@ UTF-8 directly. Without `--strict`, imports with warnings can still produce
 partial configuration.
 
 `--strict` exits with status 3 if any warnings are recorded. It emits the
-report but no TOML, and checks for warnings before inspecting, creating or
-overwriting `--output`, including when `--force` is used. Notes alone do not
+report but no TOML, and checks for warnings before attempting to write or
+merge `--output`, including when `--force` is used. Notes alone do not
 fail strict mode. The report goes to stdout in `text` mode and stderr in
 `toml` mode. Shell redirection can create or truncate its destination before
 pycontainer runs, even on strict failure; use `--output` when that matters.
@@ -57,7 +57,7 @@ equivalence, supported syntax, or a working runtime.
 
 ## Output safety
 
-- Without `--output`, pycontainer does not write a file.
+- Without `--output`, pycontainer does not write a configuration file.
 - If the output file exists and `--force` is not given, it is left untouched,
   and the command exits with status 1. In `text` mode, the report and snippet
   are printed on stdout; in `toml` mode, stdout is empty and the refusal is
@@ -70,6 +70,50 @@ equivalence, supported syntax, or a working runtime.
   pycontainer table.
 - Existing inline `tool.pycontainer` definitions cannot be merged; `--force`
   fails without changing the file. Convert them to tables before retrying.
+
+## Machine-readable diagnostics
+
+Add `--diagnostics-json PATH` to write a separate UTF-8 JSON file with a
+trailing newline. The report replaces any existing file at `PATH`, regardless
+of `--force`. It cannot name the same file as the Dockerfile or `--output`,
+including through a normalized path, symlink or hard link. The JSON goes to neither stdout nor
+stderr; the existing text and TOML streams are unchanged.
+
+The report identifies itself with `"schema": "pycontainer.import-diagnostics"`
+and `"version": 1`. `source` is the Dockerfile path, `strict` is a boolean, and
+`summary` counts `notes` and `warnings`. `outcome` describes what happened to
+the configuration:
+
+| Outcome | Configuration |
+| --- | --- |
+| `emitted` | Sent to stdout |
+| `written` | Written to `--output` |
+| `refused` | Not written, including an existing output without `--force` or an unsafe merge |
+| `strict-failed` | Neither emitted nor written, even with `--force` |
+
+The JSON is available for these outcomes once the Dockerfile has been imported,
+including strict failures and overwrite refusals. If the Dockerfile cannot be
+read or imported, or the report path aliases the Dockerfile or configuration
+output, no JSON is written.
+
+Each entry in `diagnostics` has a stable `code`, `severity` (`note` or
+`warning`), `kind` (see below), a one-based `line` and uppercase `instruction`
+(both `null` for a file-level diagnostic), and a human-readable `message`.
+Use `code`, not `message`, for automation. JSON messages can omit interpolated
+values; literal matches for supplied `--build-arg` values in report text are
+replaced with `<build-arg:NAME>`. This applies only to the JSON, not to the
+existing migration report or generated configuration.
+
+| Kind | Codes |
+| --- | --- |
+| `info` | `PCI-SYNTAX-IGNORED`, `PCI-SHELL-FORM`, `PCI-STOPSIGNAL-MAPPED`, `PCI-VOLUME-METADATA` |
+| `lossy` | `PCI-ARG-NO-DEFAULT`, `PCI-FROM-UNDEFINED-ARG`, `PCI-UNDEFINED-VARIABLE`, `PCI-EXPOSE-INVALID`, `PCI-SHELL-INVALID`, `PCI-SHELL-PARTIAL`, `PCI-VOLUME-EMPTY`, `PCI-VOLUME-INVALID` |
+| `unsupported` | `PCI-MULTI-STAGE`, `PCI-NON-FINAL-INSTRUCTION`, `PCI-FROM-STAGE`, `PCI-FROM-SCRATCH`, `PCI-EXPOSE-UDP`, `PCI-STOPSIGNAL-INVALID`, `PCI-INSTRUCTION-UNSUPPORTED`, `PCI-INSTRUCTION-UNKNOWN` |
+| `unverified` | `PCI-ARG-ESCAPED-DOLLAR`, `PCI-ARG-UNDEFINED`, `PCI-ARG-DEFAULT-EXPANSION`, `PCI-FROM-PLATFORM-UNDEFINED`, `PCI-ARG-INHERITANCE`, `PCI-SHELL-DISTROLESS` |
+
+A strict pass, even with no diagnostics, does not prove Dockerfile
+equivalence. The report does not add translation for multi-stage builds,
+`ARG` semantics or `COPY`.
 
 ## Building from the imported settings
 
