@@ -59,6 +59,7 @@ export const groups = [
       ['docs/base-image-trust.md', 'docs/reference/base-image-trust', 'Base image trust'],
       ['docs/validation.md', 'docs/reference/validation', 'Validate OCI images'],
       ['docs/structure-tests.md', 'docs/reference/structure-tests', 'Structure tests'],
+      ['docs/filesystem-parity.md', 'docs/reference/filesystem-parity', 'Filesystem parity'],
       ['docs/vulnerability-scanning.md', 'docs/reference/scanning', 'Vulnerability scanning'],
       ['docs/security-fragments.md', 'docs/reference/security', 'Runtime security fragments'],
       ['docs/system-packages.md', 'docs/reference/system-packages', 'System packages'],
