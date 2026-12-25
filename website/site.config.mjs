@@ -42,6 +42,7 @@ export const groups = [
     label: 'Integrations',
     pages: [
       ['docs/github-actions.md', 'docs/integrations/github-actions', 'GitHub Actions'],
+      ['docs/buildkit-frontend.md', 'docs/integrations/buildkit-frontend', 'BuildKit frontend contract'],
       ['docs/uv.md', 'docs/integrations/uv', 'uv'],
       ['docs/ci/gitlab.md', 'docs/integrations/gitlab', 'GitLab CI'],
       ['docs/ci/circleci.md', 'docs/integrations/circleci', 'CircleCI'],
