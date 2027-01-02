@@ -702,16 +702,28 @@ def test_staged_package_metadata_errors_are_explicit_for_sbom(tmp_path):
 
 @pytest.mark.parametrize("function", ["main", "ma\u00efn"])
 @pytest.mark.parametrize("squash", [False, True])
+@pytest.mark.parametrize("context_mode", ["absolute", "relative", "dot"])
 def test_requirements_install_stages_importable_target_wheel_and_sbom(
-    tmp_path, monkeypatch, function, squash
+    tmp_path, monkeypatch, function, squash, context_mode
 ):
-    context = tmp_path / "context"
-    context.mkdir()
+    context = tmp_path / "examples" / "context"
+    context.mkdir(parents=True)
     (context / "app.py").write_text("print('app')\n")
-    _write_wheel(context / "wheelhouse", function=function)
+    wheel = _write_wheel(context / "wheelhouse", function=function)
     (context / "requirements.txt").write_text(
-        "--no-index\n--find-links ./wheelhouse\nfixture-dep==1.0\n"
+        "--no-index\n--find-links ./wheelhouse\n-r configs/deps.txt\n"
     )
+    (context / "configs").mkdir()
+    (context / "configs" / "deps.txt").write_text(
+        f"-c constraints.txt\nfixture-dep==1.0 --hash=sha256:{hashlib.sha256(wheel.read_bytes()).hexdigest()}\n"
+    )
+    (context / "configs" / "constraints.txt").write_text("fixture-dep==1.0\n")
+    if context_mode == "relative":
+        monkeypatch.chdir(tmp_path)
+        context = context.relative_to(tmp_path)
+    elif context_mode == "dot":
+        monkeypatch.chdir(context)
+        context = Path(".")
     builder = _builder(
         tmp_path,
         monkeypatch,
@@ -929,6 +941,30 @@ def test_symlinked_requirements_validate_nested_files_relative_to_link(tmp_path)
         pytest.skip(f"File symlinks unavailable: {error}")
     with pytest.raises(ValueError, match="cannot override target install option"):
         validate_requirements(requirements, tmp_path)
+
+
+def test_relative_context_install_preserves_requirements_symlink_parent(tmp_path, monkeypatch):
+    context = tmp_path / "context"
+    shared = context / "shared"
+    shared.mkdir(parents=True)
+    _write_wheel(context / "wheelhouse")
+    target = shared / "actual.txt"
+    target.write_text("--no-index\n--find-links ./wheelhouse\n-r nested.txt\n")
+    (context / "nested.txt").write_text("fixture-dep==1.0\n")
+    (shared / "nested.txt").write_text("not-available==1.0\n")
+    requirements = context / "requirements.txt"
+    try:
+        requirements.symlink_to(target)
+    except OSError as error:
+        pytest.skip(f"File symlinks unavailable: {error}")
+    monkeypatch.chdir(tmp_path)
+    site_packages = tmp_path / "stage" / "site"
+    files = install_requirements(
+        Path("context/requirements.txt"), site_packages, Path("context"),
+        "linux", "amd64", "3.11", "python:3.11-slim-bookworm", BASE_CONFIG,
+    )
+    assert set(files) == {requirements, context / "nested.txt"}
+    assert staged_packages(site_packages) == [("fixture-dep", "1.0")]
 
 
 def test_repeated_symlink_target_does_not_skip_nested_requirement_validation(tmp_path):
