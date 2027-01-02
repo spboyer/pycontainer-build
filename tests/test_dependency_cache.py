@@ -422,10 +422,14 @@ def test_oversized_input_snapshot_is_an_explicit_miss(tmp_path, monkeypatch, cap
     assert not _dependency_keys(tmp_path / "cache")
 
 
+@pytest.mark.parametrize("relative_context", [False, True])
 def test_unverifiable_pip_configuration_snapshot_is_an_explicit_miss(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, relative_context
 ):
     context = _project(tmp_path)
+    if relative_context:
+        monkeypatch.chdir(tmp_path)
+        context = context.relative_to(tmp_path)
     monkeypatch.setattr(
         dependency_cache,
         "ambient_pip_settings",

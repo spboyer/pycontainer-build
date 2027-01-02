@@ -57,11 +57,16 @@ def _config(tmp_path, context, **options):
     )
 
 
-def test_statement_records_installed_wheel_bytes_and_observed_base_digests(tmp_path, monkeypatch):
+@pytest.mark.parametrize("relative_context", [False, True])
+def test_statement_records_installed_wheel_bytes_and_observed_base_digests(
+    tmp_path, monkeypatch, relative_context
+):
     context = _context(tmp_path)
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(ImageBuilder, "_pull_base_image", _observed_base)
     builder = ImageBuilder(_config(
-        tmp_path, context, include_deps=True, generate_sbom=True,
+        tmp_path, context.relative_to(tmp_path) if relative_context else context,
+        include_deps=True, generate_sbom=True,
         env={"API_TOKEN": SECRET}, labels={"secret": SECRET},
     ))
 

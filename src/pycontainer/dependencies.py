@@ -545,6 +545,8 @@ def install_requirements(
         if message != str(exc):
             raise ValueError(message) from None
         raise
+    # Pip runs from context_dir; keep the caller's absolute, lexical requirements path.
+    requirements = Path(os.path.abspath(requirements))
     _, requirement_files, hash_pinned = _scan_requirements(
         requirements, requirements_context or context_dir, log_redact=log_redact
     )
